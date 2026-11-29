@@ -217,15 +217,9 @@ fn partitioning_auto_uses_partition_path_helper_for_nvme_devices() {
     let plan = ai::core::services::partitioning::PartitioningService::build_plan(&state, device);
     let joined = plan.commands.join("\n");
 
-    assert!(
-        joined.contains("mkfs.fat -F 32 /dev/nvme0n1p1"),
-        "{joined}"
-    );
+    assert!(joined.contains("mkfs.fat -F 32 /dev/nvme0n1p1"), "{joined}");
     assert!(joined.contains("mkswap /dev/nvme0n1p2"), "{joined}");
-    assert!(
-        joined.contains("mkfs.btrfs -f /dev/nvme0n1p3"),
-        "{joined}"
-    );
+    assert!(joined.contains("mkfs.btrfs -f /dev/nvme0n1p3"), "{joined}");
 }
 
 #[test]

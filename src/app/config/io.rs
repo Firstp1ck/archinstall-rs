@@ -516,13 +516,8 @@ impl AppState {
             _ => 2,
         };
         self.pre_mounted_cache_instant = None;
-        self.disks_selected_device = loaded_selected_device.and_then(|p| {
-            if self.disks_devices.iter().any(|d| d.path == p) {
-                Some(p)
-            } else {
-                None
-            }
-        });
+        self.disks_selected_device =
+            loaded_selected_device.filter(|p| self.disks_devices.iter().any(|d| &d.path == p));
         // Populate cached disk details by matching the path
         if let Some(ref sel_path) = self.disks_selected_device {
             if let Some(dev) = self.disks_devices.iter().find(|d| &d.path == sel_path) {

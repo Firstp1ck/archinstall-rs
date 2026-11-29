@@ -163,36 +163,36 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
         push_section_lines(&mut sections, "Disk Encryption", &diskenc_items);
     }
 
-    let swap_items = vec![format!(
-        "{}",
-        if app.swap_enabled {
+    let swap_items = vec![
+        (if app.swap_enabled {
             "Enabled"
         } else {
             "Disabled"
-        }
-    )];
+        })
+        .to_string(),
+    ];
     push_section_lines(&mut sections, "Swap", &swap_items);
 
-    let boot_items = vec![format!(
-        "{}",
-        match app.bootloader_index {
+    let boot_items = vec![
+        (match app.bootloader_index {
             0 => "systemd-boot",
             1 => "grub",
             2 => crate::app::bootloader::EFISTUB_SLUG_LABEL,
             _ => "limine",
-        }
-    )];
+        })
+        .to_string(),
+    ];
     push_section_lines(&mut sections, "Bootloader", &boot_items);
 
     if app.bootloader_index != 1 {
-        let uki_items = vec![format!(
-            "{}",
-            if app.uki_enabled {
+        let uki_items = vec![
+            (if app.uki_enabled {
                 "Enabled"
             } else {
                 "Disabled"
-            }
-        )];
+            })
+            .to_string(),
+        ];
         push_section_lines(&mut sections, "Unified Kernel Images", &uki_items);
     }
 

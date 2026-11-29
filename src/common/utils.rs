@@ -166,10 +166,10 @@ pub fn detect_ram_mib() -> u64 {
         for line in contents.lines() {
             if let Some(rest) = line.strip_prefix("MemTotal:") {
                 let trimmed = rest.trim();
-                if let Some(kb_str) = trimmed.strip_suffix(" kB") {
-                    if let Ok(kb) = kb_str.trim().parse::<u64>() {
-                        return kb / 1024;
-                    }
+                if let Some(kb_str) = trimmed.strip_suffix(" kB")
+                    && let Ok(kb) = kb_str.trim().parse::<u64>()
+                {
+                    return kb / 1024;
                 }
             }
         }

@@ -186,13 +186,12 @@ impl SystemService {
         }
 
         // Login manager (if set and not none) - desktop-only
-        if desktop_mode {
-            if let Some(lm) = state.selected_login_manager.clone()
-                && !lm.is_empty()
-                && lm != "none"
-            {
-                package_set.insert(lm);
-            }
+        if desktop_mode
+            && let Some(lm) = state.selected_login_manager.clone()
+            && !lm.is_empty()
+            && lm != "none"
+        {
+            package_set.insert(lm);
         }
 
         // Desktop environment packages (only for selected environments) - desktop-only

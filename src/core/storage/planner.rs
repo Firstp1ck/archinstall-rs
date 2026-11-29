@@ -142,7 +142,7 @@ impl StoragePlanner {
         partitions.push(PlannedPartition {
             number: part_num,
             role: PartitionRole::Root,
-            start: root_start.into(),
+            start: root_start,
             end: "100%".into(),
             filesystem: FilesystemSpec {
                 fstype: "btrfs".into(),

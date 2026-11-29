@@ -107,7 +107,7 @@ impl SysConfigService {
         let openssh_in_server_pkgs = state
             .selected_server_packages
             .get("sshd")
-            .map_or(false, |set| set.contains("openssh"));
+            .is_some_and(|set| set.contains("openssh"));
         let openssh_in_additional_pkgs = state
             .additional_packages
             .iter()

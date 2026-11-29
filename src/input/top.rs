@@ -122,12 +122,10 @@ pub fn handle_event(app: &mut AppState, ev: Event) -> bool {
                 }
             }
             // Open command line (Locales)
-            KeyCode::Char(':') => {
-                if app.focus == Focus::Content {
-                    app.debug_log("handle_event: entering cmdline");
-                    app.cmdline_open = true;
-                    app.cmdline_buffer.clear();
-                }
+            KeyCode::Char(':') if app.focus == Focus::Content => {
+                app.debug_log("handle_event: entering cmdline");
+                app.cmdline_open = true;
+                app.cmdline_buffer.clear();
             }
             _ => {}
         },
