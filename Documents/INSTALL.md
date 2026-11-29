@@ -53,11 +53,16 @@ Notes:
 - If no prebuilt binary is present, `boot.sh` can download the latest release automatically.
 - If a GUI cannot be prepared, the helper exits with an error (no half-started state).
 
-Dry-run (no disk changes) with verbose logs:
+Pass installer flags as arguments, or through `INSTALLER_FLAGS` set *before* `./boot.sh`. Both forms can be combined; `INSTALLER_FLAGS` comes first. Dry-run (no disk changes) with verbose logs:
 
 ```bash
-ARCHINSTALL_DRY_RUN_LOG=/tmp/ai-dry.log ./boot.sh INSTALLER_FLAGS="--dry-run --debug"
+ARCHINSTALL_DRY_RUN_LOG=/tmp/ai-dry.log ./boot.sh --dry-run --debug
+# or
+ARCHINSTALL_DRY_RUN_LOG=/tmp/ai-dry.log INSTALLER_FLAGS="--dry-run --debug" ./boot.sh
 ```
+
+- `./boot.sh INSTALLER_FLAGS=...` (the assignment after the script) is an argument, not an environment variable; `boot.sh` rejects it and prints the correct forms.
+- Dry-run still opens the normal TUI: configure the sections and start the install as usual. Instead of running commands, the installer writes the planned commands to `ARCHINSTALL_DRY_RUN_LOG`, or to `dry-run.log` in its working directory (the directory you started `boot.sh` from) when that variable is unset.
 
 ## Pre-built binary (script)
 

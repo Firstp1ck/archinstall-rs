@@ -34,10 +34,23 @@ log "==== archinstall-rs boot helper starting at $(date -Iseconds) ===="
 log "ENV: TERM=${TERM:-} COLORTERM=${COLORTERM:-} DISPLAY=${DISPLAY:-} WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-}"
 echo "Starting archinstall-rs… see $LOG_FILE for details" >&2
 
-# Default wrapper and flags
+# Installer flags come from INSTALLER_FLAGS (env) and/or positional args:
+#   INSTALLER_FLAGS="--dry-run --debug" ./boot.sh
+#   ./boot.sh --dry-run --debug
+for arg in "$@"; do
+  if [[ "$arg" == INSTALLER_FLAGS=* ]]; then
+    # A trailing NAME=value is an argument, not an assignment, so it would be
+    # forwarded verbatim and the installer would silently start in live mode.
+    echo "Error: '$arg' was passed as an argument, not as an environment variable." >&2
+    echo "Use one of:" >&2
+    echo "  INSTALLER_FLAGS=\"${arg#*=}\" ./boot.sh" >&2
+    echo "  ./boot.sh ${arg#*=}" >&2
+    exit 2
+  fi
+done
+
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 WRAPPER="$SCRIPT_DIR/run-tui.sh"
-# No flags by default; set INSTALLER_FLAGS explicitly when desired (e.g., "--dry-run --debug")
 INSTALLER_FLAGS=${INSTALLER_FLAGS:-}
 
 # Optional sizing knobs (columns/rows) and font size; override when invoking boot.sh
@@ -58,6 +71,14 @@ for cand in \
   fi
 done
 log "Using installer wrapper: $WRAPPER"
+
+# Every launcher runs this through `bash -lc`, so the wrapper path and positional
+# args are %q-quoted. INSTALLER_FLAGS stays unquoted on purpose: it has always been
+# parsed as shell words, and callers may rely on quoting inside it.
+LAUNCH_CMD="$(printf '%q' "$WRAPPER")"
+[[ -n "$INSTALLER_FLAGS" ]] && LAUNCH_CMD+=" $INSTALLER_FLAGS"
+(( $# > 0 )) && LAUNCH_CMD+=" $(printf '%q ' "$@")"
+log "Installer command: $LAUNCH_CMD"
 
 # Ensure the prebuilt binary exists; download latest release if missing.
 ensure_binary() {
@@ -109,7 +130,7 @@ maybe_launch_graphical() {
               --override font_family='JetBrains Mono' \
               --override initial_window_width="${AI_TERM_COLS}"c \
               --override initial_window_height="${AI_TERM_ROWS}"c \
-              -e bash -lc "$WRAPPER $INSTALLER_FLAGS" ) && exit 0 || true
+              -e bash -lc "$LAUNCH_CMD" ) && exit 0 || true
           ;;
         alacritty)
           tmpcfg="/tmp/alacritty-archinstall.yml"
@@ -122,13 +143,13 @@ maybe_launch_graphical() {
 "  dimensions:" \
 "    columns: ${AI_TERM_COLS}" \
 "    lines: ${AI_TERM_ROWS}" > "$tmpcfg"
-          ( alacritty --config-file "$tmpcfg" -e bash -lc "$WRAPPER $INSTALLER_FLAGS" ) && exit 0 || true
+          ( alacritty --config-file "$tmpcfg" -e bash -lc "$LAUNCH_CMD" ) && exit 0 || true
           ;;
         xterm)
-          ( xterm -fa 'JetBrains Mono' -fs "${AI_FONT_SIZE}" -geometry "${AI_TERM_COLS}"x"${AI_TERM_ROWS}" -e bash -lc "$WRAPPER $INSTALLER_FLAGS" ) && exit 0 || true
+          ( xterm -fa 'JetBrains Mono' -fs "${AI_FONT_SIZE}" -geometry "${AI_TERM_COLS}"x"${AI_TERM_ROWS}" -e bash -lc "$LAUNCH_CMD" ) && exit 0 || true
           ;;
         *)
-          ( "$term" -e bash -lc "$WRAPPER $INSTALLER_FLAGS" ) && exit 0 || true
+          ( "$term" -e bash -lc "$LAUNCH_CMD" ) && exit 0 || true
           ;;
       esac
     fi
@@ -158,7 +179,7 @@ else
       export COLORTERM=${COLORTERM:-truecolor}
       log "Starting Wayland (cage) with foot..."
       echo "Launching Wayland/foot…" >&2
-      exec cage -s -- foot -e bash -lc "$WRAPPER $INSTALLER_FLAGS"
+      exec cage -s -- foot -e bash -lc "$LAUNCH_CMD"
     fi
 
     qrun pacman -S --needed --noconfirm xorg-server xorg-xinit xterm ttf-jetbrains-mono || true
@@ -167,7 +188,7 @@ else
       export COLORTERM=${COLORTERM:-truecolor}
       log "Starting Xorg (xinit) with xterm (JetBrains Mono)..."
       echo "Launching Xorg/xterm…" >&2
-      exec xinit /usr/bin/xterm -fa 'JetBrains Mono' -fs "${AI_FONT_SIZE}" -geometry "${AI_TERM_COLS}"x"${AI_TERM_ROWS}" -e bash -lc "$WRAPPER $INSTALLER_FLAGS" -- :1
+      exec xinit /usr/bin/xterm -fa 'JetBrains Mono' -fs "${AI_FONT_SIZE}" -geometry "${AI_TERM_COLS}"x"${AI_TERM_ROWS}" -e bash -lc "$LAUNCH_CMD" -- :1
     fi
   fi
 fi
