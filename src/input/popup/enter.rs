@@ -354,9 +354,14 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
         }
         Some(PopupKind::UserEditUsername) => {
             let value = app.custom_input_buffer.trim().to_string();
-            if !value.is_empty() && !crate::app::AppState::is_ascii_lowercase_only(&value) {
+            let invalid = if value.is_empty() {
+                None
+            } else {
+                crate::core::credentials::username_error(&value)
+            };
+            if let Some(e) = invalid {
                 app.useredit_reopen_after_info = true;
-                app.open_info_popup("Username must contain only lowercase ASCII characters".into());
+                app.open_info_popup(e);
             } else if app.selected_user_index < app.users.len() {
                 if let Some(u) = app.users.get_mut(app.selected_user_index) {
                     u.username = value;
@@ -481,6 +486,10 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
             if app.root_password != app.root_password_confirm {
                 app.rootpass_reopen_after_info = true;
                 app.open_info_popup("Root passwords do not match".into());
+            } else if let Some(e) = crate::core::credentials::password_error(&app.root_password) {
+                app.root_password.clear();
+                app.root_password_confirm.clear();
+                app.open_info_popup(e);
             } else {
                 app.info_message.clear();
                 app.close_popup();
@@ -488,9 +497,14 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
         }
         Some(PopupKind::UserAddUsername) => {
             let value = app.custom_input_buffer.trim().to_string();
-            if !value.is_empty() && !crate::app::AppState::is_ascii_lowercase_only(&value) {
+            let invalid = if value.is_empty() {
+                None
+            } else {
+                crate::core::credentials::username_error(&value)
+            };
+            if let Some(e) = invalid {
                 app.username_reopen_after_info = true;
-                app.open_info_popup("Username must contain only lowercase ASCII characters".into());
+                app.open_info_popup(e);
             } else {
                 app.draft_user_username = value;
                 app.custom_input_buffer.clear();
@@ -512,6 +526,10 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
             if app.draft_user_password != app.draft_user_password_confirm {
                 app.userpass_reopen_after_info = true;
                 app.open_info_popup("User passwords do not match".into());
+            } else if let Some(e) =
+                crate::core::credentials::password_error(&app.draft_user_password)
+            {
+                app.open_info_popup(e);
             } else {
                 app.info_message.clear();
                 app.close_popup();
@@ -964,5 +982,40 @@ mod tests {
         assert_eq!(app.disk_encryption_password, "same");
         assert_eq!(app.disk_encryption_password_confirm, "same");
         assert!(!app.diskenc_reopen_after_info);
+    }
+
+    #[test]
+    fn username_input_accepts_portable_names_and_rejects_others() {
+        let mut app = AppState::new(true);
+        submit(&mut app, PopupKind::UserAddUsername, "build-bot2");
+        assert_eq!(app.draft_user_username, "build-bot2");
+        assert_eq!(app.popup_kind, Some(PopupKind::UserAddPassword));
+
+        let mut app = AppState::new(true);
+        submit(&mut app, PopupKind::UserAddUsername, "eve:x");
+        assert_eq!(app.popup_kind, Some(PopupKind::Info));
+        assert!(app.draft_user_username.is_empty());
+    }
+
+    #[test]
+    fn root_password_with_shell_metacharacters_is_kept_verbatim() {
+        let pw = "a$ `id` $(x) \\ \" ' :b";
+        let mut app = AppState::new(true);
+        submit(&mut app, PopupKind::RootPassword, pw);
+        submit(&mut app, PopupKind::RootPasswordConfirm, pw);
+        assert_eq!(app.root_password, pw);
+        assert_eq!(app.root_password_confirm, pw);
+        assert!(!app.popup_open);
+    }
+
+    #[test]
+    fn root_password_with_line_break_is_rejected_at_confirm() {
+        let pw = "x\nroot:y";
+        let mut app = AppState::new(true);
+        submit(&mut app, PopupKind::RootPassword, pw);
+        submit(&mut app, PopupKind::RootPasswordConfirm, pw);
+        assert_eq!(app.popup_kind, Some(PopupKind::Info));
+        assert!(app.root_password.is_empty());
+        assert!(app.root_password_confirm.is_empty());
     }
 }

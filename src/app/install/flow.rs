@@ -2,6 +2,7 @@ use crate::app::{AppState, PopupKind};
 use crate::common::InstallLogMsg;
 use crate::common::install_cmd::InstallCmd;
 use crate::common::install_stdout::pump_install_stdout;
+use crate::core::credentials;
 use crate::core::services::network::NetworkService;
 use crate::core::services::sysconfig::SysConfigService;
 use crate::core::services::system::SystemService;
@@ -352,9 +353,8 @@ impl AppState {
                                 break 'outer;
                             }
                         };
-                        if let Err(e) = cmd.write_passphrase_to_stdin(&mut child) {
-                            any_error =
-                                Some(format!("Failed to pass LUKS passphrase: {red} ({e})"));
+                        if let Err(e) = cmd.write_secret_to_stdin(&mut child) {
+                            any_error = Some(format!("Failed to write stdin: {red} ({e})"));
                             send(&tx, any_error.as_ref().unwrap().clone());
                             dbg(&format!("stdin error: {red} ({e})"));
                             break 'outer;
@@ -556,11 +556,23 @@ impl AppState {
             issues.push("Root password is not set.".into());
         } else if self.root_password != self.root_password_confirm {
             issues.push("Root passwords do not match.".into());
+        } else if let Some(e) = credentials::password_error(&self.root_password) {
+            issues.push(format!("Root password: {e}."));
         }
 
         // At least one user must be configured
         if self.users.is_empty() {
             issues.push("At least one user account must be added.".into());
+        }
+        // Names and passwords become `user:password` chpasswd lines and useradd arguments.
+        // Empty names are skipped by the user-setup plan, so they are not reported here.
+        for user in self.users.iter().filter(|u| !u.username.trim().is_empty()) {
+            if let Some(e) = credentials::username_error(&user.username) {
+                issues.push(format!("User '{}': {e}.", user.username));
+            }
+            if let Some(e) = credentials::password_error(&user.password) {
+                issues.push(format!("User '{}' password: {e}.", user.username));
+            }
         }
 
         // Timezone must be non-empty
@@ -709,11 +721,7 @@ impl AppState {
 
         sections.push((
             "System configuration".into(),
-            SysConfigService::build_plan(self, &storage_plan)
-                .commands
-                .into_iter()
-                .map(InstallCmd::shell)
-                .collect(),
+            SysConfigService::build_plan(self, &storage_plan).commands,
         ));
         sections.push((
             "Network configuration".into(),
@@ -741,11 +749,7 @@ impl AppState {
         ));
         sections.push((
             "User setup".into(),
-            crate::core::services::usersetup::UserSetupService::build_plan(self)
-                .commands
-                .into_iter()
-                .map(InstallCmd::shell)
-                .collect(),
+            crate::core::services::usersetup::UserSetupService::build_plan(self).commands,
         ));
         // Log assembled sections summary
         let summary: String = sections
@@ -1033,5 +1037,55 @@ mod tests {
         state.disk_encryption_password = "secret".into();
         state.disk_encryption_password_confirm = "secret".into();
         assert_eq!(luks_issue(&state), None);
+    }
+
+    fn credential_issues(state: &AppState) -> Vec<String> {
+        state
+            .validate_install_requirements()
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("User '") || l.contains("Root password"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn user(name: &str, password: &str) -> crate::core::types::UserAccount {
+        crate::core::types::UserAccount {
+            username: name.into(),
+            password: password.into(),
+            password_hash: None,
+            is_sudo: false,
+        }
+    }
+
+    #[test]
+    fn validation_accepts_shell_metacharacters_and_colons_in_passwords() {
+        let mut state = AppState::new(true);
+        let pw = "a$ `id` $(x) \\ \" ' :b";
+        state.root_password = pw.into();
+        state.root_password_confirm = pw.into();
+        state.users.push(user("eve", pw));
+        state.users.push(user("build-bot2", ""));
+        assert_eq!(credential_issues(&state), Vec::<String>::new());
+    }
+
+    #[test]
+    fn validation_rejects_chpasswd_line_breaks_and_invalid_usernames() {
+        let mut state = AppState::new(true);
+        state.root_password = "x\nroot:y".into();
+        state.root_password_confirm = "x\nroot:y".into();
+        state.users.push(user("Eve:x", "ok"));
+        state.users.push(user("bob", "p\r"));
+        let issues = credential_issues(&state);
+        assert_eq!(issues.len(), 3, "{issues:?}");
+        assert!(issues[0].starts_with("- Root password: "), "{issues:?}");
+        assert!(
+            issues[1].starts_with("- User 'Eve:x': Username"),
+            "{issues:?}"
+        );
+        assert!(
+            issues[2].starts_with("- User 'bob' password: "),
+            "{issues:?}"
+        );
     }
 }

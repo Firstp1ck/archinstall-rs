@@ -2885,6 +2885,7 @@ mod tests {
                     assert_eq!(passphrase, expected_pw);
                     opens += 1;
                 }
+                InstallCmd::Chpasswd { .. } => panic!("storage plan must not set passwords"),
             }
         }
         assert!(

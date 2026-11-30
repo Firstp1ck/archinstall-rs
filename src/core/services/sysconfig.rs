@@ -1,14 +1,15 @@
+use crate::common::install_cmd::InstallCmd;
 use crate::core::services::bootloader::{BootloaderService, kernel_artifacts};
 use crate::core::state::AppState;
 use crate::core::storage::StoragePlan;
 
 #[derive(Clone, Debug)]
 pub struct SysConfigPlan {
-    pub commands: Vec<String>,
+    pub commands: Vec<InstallCmd>,
 }
 
 impl SysConfigPlan {
-    pub fn new(commands: Vec<String>) -> Self {
+    pub fn new(commands: Vec<InstallCmd>) -> Self {
         Self { commands }
     }
 }
@@ -17,7 +18,7 @@ pub struct SysConfigService;
 
 impl SysConfigService {
     pub fn build_plan(state: &AppState, storage_plan: &StoragePlan) -> SysConfigPlan {
-        let mut cmds: Vec<String> = Vec::new();
+        let mut cmds: Vec<InstallCmd> = Vec::new();
         let encrypted = storage_plan.has_encryption();
         let uki = BootloaderService::uki_requested(state);
         let boot_options_script = BootloaderService::boot_options_script(encrypted);
@@ -25,10 +26,10 @@ impl SysConfigService {
         const MKINITCPIO_P: &str = "out=$(mkinitcpio -P 2>&1); rc=$?; printf '%s\\n' \"$out\"; if [ \"$rc\" -ne 0 ]; then if printf '%s\\n' \"$out\" | grep -q '^==> ERROR:'; then exit \"$rc\"; fi; if printf '%s\\n' \"$out\" | grep -q 'WARNING: errors were encountered during the build'; then echo 'mkinitcpio returned warnings-only non-zero exit; continuing install' >&2; else exit \"$rc\"; fi; fi";
 
         // Helper: wrap a command to run inside the target system via arch-chroot
-        fn chroot_cmd(inner: &str) -> String {
+        fn chroot_cmd(inner: &str) -> InstallCmd {
             // Escape single quotes for safe embedding within single-quoted bash -lc
             let escaped = inner.replace("'", "'\\''");
-            format!("arch-chroot /mnt bash -lc '{escaped}'")
+            InstallCmd::shell(format!("arch-chroot /mnt bash -lc '{escaped}'"))
         }
 
         // Timezone and hardware clock
@@ -93,12 +94,16 @@ impl SysConfigService {
 
         // Enable NetworkManager if chosen
         if state.network_mode_index == 2 {
-            cmds.push("systemctl --root=/mnt enable NetworkManager".into());
+            cmds.push(InstallCmd::shell(
+                "systemctl --root=/mnt enable NetworkManager",
+            ));
         }
 
         // Enable NTP if chosen (avoid timedatectl in chroot)
         if state.ats_enabled {
-            cmds.push("systemctl --root=/mnt enable systemd-timesyncd".into());
+            cmds.push(InstallCmd::shell(
+                "systemctl --root=/mnt enable systemd-timesyncd",
+            ));
         }
 
         // Enable SSH daemon when the active profile selects the SSH server type
@@ -111,19 +116,16 @@ impl SysConfigService {
             .iter()
             .any(|p| p.name == "openssh");
         if wants_sshd && (openssh_in_server_pkgs || openssh_in_additional_pkgs) {
-            cmds.push("systemctl --root=/mnt enable sshd".into());
+            cmds.push(InstallCmd::shell("systemctl --root=/mnt enable sshd"));
         }
 
-        // Root password (set only if provided and confirmed)
+        // Root password (set only if provided and confirmed). Dry-run plans the same step;
+        // only the runner decides whether to execute it.
         if !state.root_password.is_empty() && state.root_password == state.root_password_confirm {
-            if state.dry_run {
-                let cmd = "echo \"root:<REDACTED>\" | chpasswd";
-                cmds.push(chroot_cmd(cmd));
-            } else {
-                let pw_escaped = state.root_password.replace('"', "\\\"");
-                let cmd = format!("echo \"root:{pw_escaped}\" | chpasswd");
-                cmds.push(chroot_cmd(&cmd));
-            }
+            cmds.push(InstallCmd::Chpasswd {
+                target_root: "/mnt".into(),
+                entries: vec![("root".into(), state.root_password.clone())],
+            });
         }
 
         // AUR setup (optional)

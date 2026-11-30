@@ -1,12 +1,13 @@
+use crate::common::install_cmd::InstallCmd;
 use crate::core::state::AppState;
 
 #[derive(Clone, Debug)]
 pub struct UserSetupPlan {
-    pub commands: Vec<String>,
+    pub commands: Vec<InstallCmd>,
 }
 
 impl UserSetupPlan {
-    pub fn new(commands: Vec<String>) -> Self {
+    pub fn new(commands: Vec<InstallCmd>) -> Self {
         Self { commands }
     }
 }
@@ -15,12 +16,12 @@ pub struct UserSetupService;
 
 impl UserSetupService {
     pub fn build_plan(state: &AppState) -> UserSetupPlan {
-        let mut cmds: Vec<String> = Vec::new();
+        let mut cmds: Vec<InstallCmd> = Vec::new();
         // TODO: Support zsh/fish shells and user groups selection in UI (v0.3.0).
 
-        fn chroot_cmd(inner: &str) -> String {
+        fn chroot_cmd(inner: &str) -> InstallCmd {
             let escaped = inner.replace("'", "'\\''");
-            format!("arch-chroot /mnt bash -lc '{escaped}'")
+            InstallCmd::shell(format!("arch-chroot /mnt bash -lc '{escaped}'"))
         }
 
         // Create users and set passwords
@@ -37,20 +38,12 @@ impl UserSetupService {
                 user.username, add_args
             )));
 
-            // Set password (redact in dry-run)
+            // Dry-run plans the same step; only the runner decides whether to execute it.
             if !user.password.is_empty() {
-                if state.dry_run {
-                    cmds.push(chroot_cmd(&format!(
-                        "echo \"{0}:<REDACTED>\" | chpasswd",
-                        user.username
-                    )));
-                } else {
-                    let pw_escaped = user.password.replace('"', "\\\"");
-                    cmds.push(chroot_cmd(&format!(
-                        "echo \"{0}:{1}\" | chpasswd",
-                        user.username, pw_escaped
-                    )));
-                }
+                cmds.push(InstallCmd::Chpasswd {
+                    target_root: "/mnt".into(),
+                    entries: vec![(user.username.clone(), user.password.clone())],
+                });
             }
         }
 
@@ -65,7 +58,9 @@ impl UserSetupService {
         // Only the active profile installs a login manager, so only it may enable one.
         let login_manager = state.active_profile().login_manager;
         if let Some(lm) = &login_manager {
-            cmds.push(format!("systemctl --root=/mnt enable {lm}"));
+            cmds.push(InstallCmd::shell(format!(
+                "systemctl --root=/mnt enable {lm}"
+            )));
         }
 
         // Debug summary

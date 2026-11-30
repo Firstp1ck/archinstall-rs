@@ -4,6 +4,14 @@ fn make_state() -> ai::app::AppState {
     ai::app::AppState::new(true)
 }
 
+/// Each step as the install log prints it, one per line.
+fn logged(cmds: &[ai::common::install_cmd::InstallCmd]) -> String {
+    cmds.iter()
+        .map(|c| c.for_log())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn set_luks_passphrase(state: &mut ai::app::AppState) {
     state.disk_encryption_password = "test-pass".into();
     state.disk_encryption_password_confirm = "test-pass".into();
@@ -92,13 +100,13 @@ fn usersetup_redacts_passwords_in_dry_run() {
     });
 
     let plan = ai::core::services::usersetup::UserSetupService::build_plan(&state);
-    let joined = plan.commands.join("\n");
+    let joined = logged(&plan.commands);
     assert!(
         joined.contains("useradd -m -s /bin/bash -G wheel eve"),
         "{joined}"
     );
     assert!(
-        joined.contains("echo \"eve:<REDACTED>\" | chpasswd"),
+        joined.contains("arch-chroot '/mnt' chpasswd (stdin: eve:<REDACTED>)"),
         "{joined}"
     );
     assert!(!joined.contains("verysecret"), "{joined}");
@@ -112,7 +120,7 @@ fn sysconfig_enables_networkmanager_when_selected() {
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
         .expect("auto plan should compile");
     let plan = ai::core::services::sysconfig::SysConfigService::build_plan(&state, &storage_plan);
-    let joined = plan.commands.join("\n");
+    let joined = logged(&plan.commands);
     assert!(
         joined.contains("systemctl --root=/mnt enable NetworkManager"),
         "{joined}"
@@ -133,7 +141,7 @@ fn sysconfig_enables_sshd_when_selected() {
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
         .expect("auto plan should compile");
     let plan = ai::core::services::sysconfig::SysConfigService::build_plan(&state, &storage_plan);
-    let joined = plan.commands.join("\n");
+    let joined = logged(&plan.commands);
 
     assert!(
         joined.contains("systemctl --root=/mnt enable sshd"),
@@ -156,7 +164,7 @@ fn sysconfig_does_not_enable_sshd_if_openssh_not_planned() {
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
         .expect("auto plan should compile");
     let plan = ai::core::services::sysconfig::SysConfigService::build_plan(&state, &storage_plan);
-    let joined = plan.commands.join("\n");
+    let joined = logged(&plan.commands);
 
     assert!(
         !joined.contains("systemctl --root=/mnt enable sshd"),
@@ -173,7 +181,7 @@ fn sysconfig_luks_uses_mkinitcpio_warning_guard() {
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
         .expect("luks auto plan should compile");
     let plan = ai::core::services::sysconfig::SysConfigService::build_plan(&state, &storage_plan);
-    let joined = plan.commands.join("\n");
+    let joined = logged(&plan.commands);
     assert!(
         joined.contains("block sd-encrypt") || joined.contains("block encrypt"),
         "should inject sd-encrypt or encrypt hook: {joined}"
@@ -700,7 +708,7 @@ fn uki_sysconfig_writes_cmdline_and_preset() {
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
         .expect("auto plan should compile");
     let plan = ai::core::services::sysconfig::SysConfigService::build_plan(&state, &storage_plan);
-    let joined = plan.commands.join("\n");
+    let joined = logged(&plan.commands);
     assert!(
         joined.contains("/etc/kernel/cmdline"),
         "UKI needs /etc/kernel/cmdline before mkinitcpio: {joined}"
@@ -729,7 +737,7 @@ fn uki_sysconfig_runs_mkinitcpio_without_encryption() {
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
         .expect("auto plan should compile");
     let plan = ai::core::services::sysconfig::SysConfigService::build_plan(&state, &storage_plan);
-    let joined = plan.commands.join("\n");
+    let joined = logged(&plan.commands);
     assert!(
         joined.contains("out=$(mkinitcpio -P 2>&1); rc=$?;"),
         "UKI must run mkinitcpio even without LUKS: {joined}"
@@ -959,7 +967,7 @@ fn multi_kernel_sysconfig_uki_patches_all_presets() {
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
         .expect("auto plan should compile");
     let plan = ai::core::services::sysconfig::SysConfigService::build_plan(&state, &storage_plan);
-    let joined = plan.commands.join("\n");
+    let joined = logged(&plan.commands);
     assert!(
         joined.contains("linux.preset"),
         "UKI should patch linux.preset: {joined}"
@@ -1053,7 +1061,7 @@ fn enabled_services(state: &ai::app::AppState) -> Vec<String> {
     sys.commands
         .iter()
         .chain(users.commands.iter())
-        .filter_map(|c| c.strip_prefix("systemctl --root=/mnt enable "))
+        .filter_map(|c| c.as_shell()?.strip_prefix("systemctl --root=/mnt enable "))
         .map(str::to_string)
         .collect()
 }
@@ -1284,4 +1292,106 @@ fn minimal_confirm_popup_shows_every_cleared_item() {
             assert!(screen.contains(line), "{w}x{h} missing {line:?}:\n{screen}");
         }
     }
+}
+
+// F05: passwords reach chpasswd only through the stdin of a structured step.
+
+/// Every character a shell would interpret inside `bash -lc '…'` or `echo "…"`.
+const SHELL_HOSTILE_PW: &str = "a$HOME b`id`c$(touch /tmp/pwned)d\\e\"f'g:h i";
+
+fn credential_state(dry_run: bool) -> ai::app::AppState {
+    let mut state = ai::app::AppState::new(dry_run);
+    state.disks_selected_device = Some("/dev/sda".into());
+    state.root_password = SHELL_HOSTILE_PW.into();
+    state.root_password_confirm = SHELL_HOSTILE_PW.into();
+    state.users.push(ai::core::types::UserAccount {
+        username: "eve".into(),
+        password: format!("user-{SHELL_HOSTILE_PW}"),
+        password_hash: None,
+        is_sudo: true,
+    });
+    state
+}
+
+fn credential_plan(state: &ai::app::AppState) -> Vec<ai::common::install_cmd::InstallCmd> {
+    let storage_plan =
+        ai::core::storage::planner::StoragePlanner::compile(state).expect("auto plan compiles");
+    let mut cmds =
+        ai::core::services::sysconfig::SysConfigService::build_plan(state, &storage_plan).commands;
+    cmds.extend(ai::core::services::usersetup::UserSetupService::build_plan(state).commands);
+    cmds
+}
+
+fn chpasswd_entries(cmds: &[ai::common::install_cmd::InstallCmd]) -> Vec<(String, String, String)> {
+    cmds.iter()
+        .filter_map(|c| match c {
+            ai::common::install_cmd::InstallCmd::Chpasswd {
+                target_root,
+                entries,
+            } => Some(
+                entries
+                    .iter()
+                    .map(|(u, p)| (target_root.clone(), u.clone(), p.clone()))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+#[test]
+fn passwords_are_carried_verbatim_by_structured_chpasswd_steps() {
+    let state = credential_state(false);
+    let cmds = credential_plan(&state);
+    assert_eq!(
+        chpasswd_entries(&cmds),
+        vec![
+            ("/mnt".into(), "root".into(), SHELL_HOSTILE_PW.to_string()),
+            (
+                "/mnt".into(),
+                "eve".into(),
+                format!("user-{SHELL_HOSTILE_PW}")
+            ),
+        ]
+    );
+}
+
+#[test]
+fn no_shell_step_contains_a_password_or_an_echo_to_chpasswd() {
+    for dry_run in [false, true] {
+        let state = credential_state(dry_run);
+        for cmd in credential_plan(&state) {
+            let Some(shell) = cmd.as_shell() else {
+                continue;
+            };
+            assert!(!shell.contains("chpasswd"), "{shell}");
+            assert!(!shell.contains("pwned"), "{shell}");
+            assert!(!shell.contains("$HOME b"), "{shell}");
+        }
+    }
+}
+
+#[test]
+fn credential_steps_log_without_secrets() {
+    let joined = logged(&credential_plan(&credential_state(false)));
+    assert!(
+        joined.contains("arch-chroot '/mnt' chpasswd (stdin: root:<REDACTED>)"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("arch-chroot '/mnt' chpasswd (stdin: eve:<REDACTED>)"),
+        "{joined}"
+    );
+    for fragment in ["pwned", "$HOME b", "`id`", "user-a"] {
+        assert!(!joined.contains(fragment), "{fragment} leaked: {joined}");
+    }
+}
+
+#[test]
+fn dry_run_and_live_plan_the_same_credential_steps() {
+    let live = credential_plan(&credential_state(false));
+    let dry = credential_plan(&credential_state(true));
+    assert_eq!(logged(&live), logged(&dry));
+    assert_eq!(chpasswd_entries(&live), chpasswd_entries(&dry));
 }

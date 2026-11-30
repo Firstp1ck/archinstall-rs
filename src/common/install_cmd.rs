@@ -1,11 +1,14 @@
-//! Install-time commands: mostly opaque shell strings, plus LUKS steps where the
-//! passphrase must never be concatenated into a logged `bash -lc` script.
+//! Install-time commands: mostly opaque shell strings, plus secret-carrying steps (LUKS
+//! passphrases, account passwords) whose secrets travel only on the child's stdin and
+//! never inside a logged `bash -lc` script.
 
+use std::ffi::OsStr;
+use std::fmt;
 use std::io::{self, Write};
 use std::process::{Command, Stdio};
 
 /// One step of the installation plan.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum InstallCmd {
     /// Arbitrary shell fragment run under `bash -lc` inside `script(1)`.
     Shell(String),
@@ -17,11 +20,33 @@ pub enum InstallCmd {
         mapper: String,
         passphrase: String,
     },
+    /// `arch-chroot <target_root> chpasswd`, spawned without a shell, reading one
+    /// `user:password\n` line per entry from stdin.
+    Chpasswd {
+        target_root: String,
+        /// `(username, password)` pairs, validated by [`crate::core::credentials`].
+        entries: Vec<(String, String)>,
+    },
+}
+
+/// Debug output goes through [`InstallCmd::for_log`] so `{:?}` can never print a secret.
+impl fmt::Debug for InstallCmd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "InstallCmd({})", self.for_log())
+    }
 }
 
 impl InstallCmd {
     pub fn shell(cmd: impl Into<String>) -> Self {
         Self::Shell(cmd.into())
+    }
+
+    /// The shell text of a [`InstallCmd::Shell`] step; `None` for structured steps.
+    pub fn as_shell(&self) -> Option<&str> {
+        match self {
+            InstallCmd::Shell(s) => Some(s),
+            _ => None,
+        }
     }
 
     /// Safe text for dry-run logs, live install logs, and debug (no raw passphrase).
@@ -37,6 +62,20 @@ impl InstallCmd {
                 shell_single_quote(device),
                 shell_single_quote(mapper)
             ),
+            InstallCmd::Chpasswd {
+                target_root,
+                entries,
+            } => {
+                let users = entries
+                    .iter()
+                    .map(|(user, _)| format!("{user}:<REDACTED>"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!(
+                    "arch-chroot {} chpasswd (stdin: {users})",
+                    shell_single_quote(target_root)
+                )
+            }
         }
     }
 
@@ -48,13 +87,24 @@ impl InstallCmd {
     }
 
     /// Shell steps run as `bash -lc 'script -qfec "inner" /dev/null 2>&1'` so output is
-    /// captured without `/dev/tty`. LUKS steps spawn `cryptsetup` directly with a piped stdin:
-    /// wrapping them in `script` would give `cryptsetup` a PTY as stdin, so `--key-file=-`
-    /// would not receive the passphrase and would error (e.g. "Error reading passphrase from terminal").
+    /// captured without `/dev/tty`. Secret-carrying steps spawn their program directly with a
+    /// piped stdin: wrapping them in `script` would give the program a PTY as stdin, so
+    /// `--key-file=-` / chpasswd would not receive the secret (e.g. "Error reading passphrase
+    /// from terminal"), and a shell would re-parse the secret.
     ///
-    /// For LUKS variants, [`Self::write_passphrase_to_stdin`] must be called after spawn.
+    /// For secret-carrying variants, [`Self::write_secret_to_stdin`] must be called after spawn.
     pub fn spawn_script_pipeline(&self, stdout: Stdio) -> io::Result<std::process::Child> {
-        match self {
+        self.spawn_with_search_path(stdout, None)
+    }
+
+    /// `search_path` replaces the child's `PATH` (used for program lookup too) so tests can
+    /// run the real spawn path against stub programs without root or a global env change.
+    fn spawn_with_search_path(
+        &self,
+        stdout: Stdio,
+        search_path: Option<&OsStr>,
+    ) -> io::Result<std::process::Child> {
+        let mut cmd = match self {
             InstallCmd::CryptsetupLuksFormat { device, .. } => {
                 let mut cmd = Command::new("cryptsetup");
                 cmd.args([
@@ -65,10 +115,8 @@ impl InstallCmd {
                     "--key-file=-",
                     device.as_str(),
                 ])
-                .stdin(Stdio::piped())
-                .stdout(stdout);
-                configure_install_command(&mut cmd);
-                cmd.spawn()
+                .stdin(Stdio::piped());
+                cmd
             }
             InstallCmd::CryptsetupOpen { device, mapper, .. } => {
                 let mut cmd = Command::new("cryptsetup");
@@ -80,36 +128,82 @@ impl InstallCmd {
                     device.as_str(),
                     mapper.as_str(),
                 ])
-                .stdin(Stdio::piped())
-                .stdout(stdout);
-                configure_install_command(&mut cmd);
-                cmd.spawn()
+                .stdin(Stdio::piped());
+                cmd
+            }
+            InstallCmd::Chpasswd {
+                target_root,
+                entries,
+            } => {
+                // Refuse before spawning so a malformed entry never runs chpasswd at all.
+                chpasswd_payload(entries)?;
+                let mut cmd = Command::new("arch-chroot");
+                cmd.args([target_root.as_str(), "chpasswd"])
+                    .stdin(Stdio::piped());
+                cmd
             }
             InstallCmd::Shell(c) => {
                 let mut cmd = Command::new("script");
                 cmd.args(["-qfe", "-c", c.as_str(), "/dev/null"])
-                    .stdin(Stdio::null())
-                    .stdout(stdout);
-                configure_install_command(&mut cmd);
-                cmd.spawn()
+                    .stdin(Stdio::null());
+                cmd
             }
+        };
+        cmd.stdout(stdout);
+        configure_install_command(&mut cmd);
+        if let Some(path) = search_path {
+            cmd.env("PATH", path);
         }
+        cmd.spawn()
     }
 
-    pub fn write_passphrase_to_stdin(&self, child: &mut std::process::Child) -> io::Result<()> {
-        match self {
-            InstallCmd::Shell(_) => Ok(()),
+    /// Writes the step's secret to the child's stdin and closes it (EOF). No-op for shell steps.
+    pub fn write_secret_to_stdin(&self, child: &mut std::process::Child) -> io::Result<()> {
+        let payload = match self {
+            InstallCmd::Shell(_) => return Ok(()),
+            // `--key-file=-` reads to EOF, so a trailing newline would become key material.
             InstallCmd::CryptsetupLuksFormat { passphrase, .. }
-            | InstallCmd::CryptsetupOpen { passphrase, .. } => {
-                let mut stdin = child
-                    .stdin
-                    .take()
-                    .ok_or_else(|| io::Error::other("cryptsetup child missing stdin pipe"))?;
-                stdin.write_all(passphrase.as_bytes())?;
-                Ok(())
-            }
-        }
+            | InstallCmd::CryptsetupOpen { passphrase, .. } => passphrase.as_bytes().to_vec(),
+            InstallCmd::Chpasswd { entries, .. } => chpasswd_payload(entries)?,
+        };
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("child missing stdin pipe"))?;
+        stdin.write_all(&payload)?;
+        Ok(())
     }
+}
+
+/// Builds chpasswd's stdin: one `user:password\n` line per entry, bytes taken verbatim.
+/// Rejects entries that would change the line structure (see [`crate::core::credentials`]).
+fn chpasswd_payload(entries: &[(String, String)]) -> io::Result<Vec<u8>> {
+    if entries.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "chpasswd step has no entries",
+        ));
+    }
+    let mut out = Vec::new();
+    for (user, password) in entries {
+        if let Some(e) = crate::core::credentials::username_error(user) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid username {user:?}: {e}"),
+            ));
+        }
+        if let Some(e) = crate::core::credentials::password_error(password) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid password for {user:?}: {e}"),
+            ));
+        }
+        out.extend_from_slice(user.as_bytes());
+        out.push(b':');
+        out.extend_from_slice(password.as_bytes());
+        out.push(b'\n');
+    }
+    Ok(out)
 }
 
 pub fn configure_install_command(cmd: &mut Command) -> &mut Command {
@@ -128,4 +222,121 @@ pub fn configure_install_command(cmd: &mut Command) -> &mut Command {
 
 fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Root and user passwords exercising every character a shell would interpret.
+    const SPECIAL: &str = "a$HOME b`id`c$(touch /tmp/pwned)d\\e\"f'g:h i";
+
+    fn chpasswd(entries: &[(&str, &str)]) -> InstallCmd {
+        InstallCmd::Chpasswd {
+            target_root: "/mnt".into(),
+            entries: entries
+                .iter()
+                .map(|(u, p)| (u.to_string(), p.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn chpasswd_payload_is_byte_exact() {
+        let payload =
+            chpasswd_payload(&[("root".into(), SPECIAL.into()), ("eve".into(), ":".into())])
+                .unwrap();
+        let expected = format!("root:{SPECIAL}\neve::\n");
+        assert_eq!(payload, expected.as_bytes());
+    }
+
+    #[test]
+    fn chpasswd_log_and_debug_never_contain_the_password() {
+        let cmd = chpasswd(&[("root", SPECIAL), ("eve", "hunter2")]);
+        let log = cmd.for_log();
+        assert_eq!(
+            log,
+            "arch-chroot '/mnt' chpasswd (stdin: root:<REDACTED> eve:<REDACTED>)"
+        );
+        let debug = format!("{cmd:?}");
+        for secret in [SPECIAL, "hunter2", "pwned", "$HOME"] {
+            assert!(!log.contains(secret), "{log}");
+            assert!(!debug.contains(secret), "{debug}");
+        }
+    }
+
+    #[test]
+    fn luks_debug_never_contains_the_passphrase() {
+        let cmd = InstallCmd::CryptsetupOpen {
+            device: "/dev/sda2".into(),
+            mapper: "cryptroot".into(),
+            passphrase: "topsecret".into(),
+        };
+        assert!(!format!("{cmd:?}").contains("topsecret"));
+    }
+
+    #[test]
+    fn chpasswd_payload_rejects_entries_that_would_add_records() {
+        for (user, pw) in [
+            ("root", "x\neve:owned"),
+            ("root", "x\r"),
+            ("ro:ot", "x"),
+            ("Root", "x"),
+        ] {
+            assert!(
+                chpasswd_payload(&[(user.into(), pw.into())]).is_err(),
+                "{user:?}/{pw:?}"
+            );
+        }
+        assert!(chpasswd_payload(&[]).is_err());
+    }
+
+    /// Acceptance check 2: the real spawn + stdin path, against a stub `arch-chroot`.
+    #[cfg(unix)]
+    #[test]
+    fn chpasswd_spawn_path_sends_exact_bytes_to_stub_arch_chroot() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let args_file = dir.path().join("args");
+        let stdin_file = dir.path().join("stdin");
+        let stub = dir.path().join("arch-chroot");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\n",
+                args_file.display(),
+                stdin_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // The stub's own `cat` and `printf` resolve through this PATH as well.
+        let search_path = format!("{}:/usr/bin:/bin", dir.path().display());
+        let cmd = chpasswd(&[("root", SPECIAL), ("eve", "p:w")]);
+        let mut child = cmd
+            .spawn_with_search_path(Stdio::null(), Some(OsStr::new(&search_path)))
+            .unwrap();
+        cmd.write_secret_to_stdin(&mut child).unwrap();
+        assert!(child.wait().unwrap().success());
+
+        assert_eq!(
+            std::fs::read_to_string(&args_file).unwrap(),
+            "/mnt\nchpasswd\n"
+        );
+        assert_eq!(
+            std::fs::read(&stdin_file).unwrap(),
+            format!("root:{SPECIAL}\neve:p:w\n").into_bytes()
+        );
+    }
+
+    #[test]
+    fn chpasswd_with_invalid_entry_is_not_spawned() {
+        let cmd = chpasswd(&[("root", "x\nevil:y")]);
+        let err = cmd
+            .spawn_with_search_path(Stdio::null(), Some(OsStr::new("/nonexistent")))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
 }

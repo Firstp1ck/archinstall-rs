@@ -393,8 +393,8 @@ fn run_loop_inner(
                             break 'outer;
                         }
                     };
-                    if let Err(e) = cmd.write_passphrase_to_stdin(&mut child) {
-                        let msg = format!("Failed to pass LUKS passphrase: {red} ({e})");
+                    if let Err(e) = cmd.write_secret_to_stdin(&mut child) {
+                        let msg = format!("Failed to write stdin: {red} ({e})");
                         any_error = Some(msg.clone());
                         eprintln!("{}", any_error.as_ref().unwrap());
                         debug_log(app.debug_enabled, &format!("stdout-mode: stdin error: {e}"));
