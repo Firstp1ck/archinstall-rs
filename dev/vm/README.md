@@ -147,6 +147,8 @@ task owns it and whether it has been validated.
 | `target-leftover-mnt-allowed` | F08 counterpart: a partition at /mnt and active swap on the target are cleaned up and the install boots; a zram swap outside the target stays on (`post_install_check`) | fix/misc | validated; pre-fix binaries turn the zram swap off |
 | `mnt-foreign-mount-refused` | F08: a tmpfs (not on the target) mounted at /mnt; Install must refuse instead of unmounting it | fix/misc | validated |
 | `manual-xfs-root-fat-data` | F11: manual ESP + xfs root + FAT32 data partition; each is created as chosen (no ext4 substitution) and boots without failed units | fix/misc | validated |
+| `bios-grub-manual-gpt` | F12: BIOS firmware, manual GPT with BIOS_BOOT + ext4 root at the default "rest of disk" size, GRUB | fix/misc | validated |
+| `bios-grub-manual-no-biosboot-refused` | F12: the same with an ESP instead of BIOS_BOOT is refused before erasing | fix/misc | validated; pre-fix binaries ask to erase the disk |
 | `credentials-special-chars` | F05: `$(…)`, `` ` ``, `\`, `"`, `'`, `:` in passwords, execution canary | F05 | validated (F05, 783b704) |
 
 ### Writing a scenario
@@ -270,7 +272,7 @@ Found while bringing the harness up on `fix/misc` (F00 changes no product code):
    bind-mounts the host's resolv.conf over it. Scenarios use `NetworkManager` instead.
 3. **Best-effort layout is btrfs-only.** An ext4 root needs manual partitioning, which is why
    the baseline uses it.
-4. **Manual partitioning's default "rest of disk" size ends outside the device.** On a 20 GiB
+4. **(Fixed on fix/misc, F12.) Manual partitioning's default "rest of disk" size ended outside the device.** On a 20 GiB
    disk, ROOT after a 1 GiB ESP runs `parted -s /dev/vda mkpart root ext4 1024MiB 20480MiB`,
    which fails with `The location 20480MiB is outside of the device /dev/vda`. Scenarios set
    an explicit ROOT `size_gib`.

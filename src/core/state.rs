@@ -90,7 +90,7 @@ pub struct AppState {
     pub manual_create_free_end_bytes: u64,
     pub manual_create_selected_size_bytes: u64,
     pub manual_create_focus_units: bool,
-    pub manual_create_kind_index: usize, // 0: BOOT, 1: SWAP, 2: ROOT, 3: OTHER
+    pub manual_create_kind_index: usize, // 0: BOOT, 1: SWAP, 2: ROOT, 3: OTHER, 4: BIOS_BOOT
     pub manual_create_fs_options: Vec<String>,
     pub manual_create_fs_index: usize,
     pub manual_create_mountpoint: String,

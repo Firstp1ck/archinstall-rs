@@ -28,13 +28,15 @@ fn finalize_manual_partition(app: &mut AppState) {
         0 => "BOOT",
         1 => "SWAP",
         2 => "ROOT",
-        3 => "OTHER",
+        4 => "BIOS_BOOT",
         _ => "OTHER",
     };
 
     // Filesystem selection
     let fs = if app.manual_create_kind_index == 1 {
         Some("linux-swap".to_string())
+    } else if app.manual_create_kind_index == 4 {
+        None
     } else {
         app.manual_create_fs_options
             .get(app.manual_create_fs_index)
@@ -42,8 +44,8 @@ fn finalize_manual_partition(app: &mut AppState) {
     };
 
     // Mountpoint — required for all non-swap partitions
-    let mountpoint = if app.manual_create_kind_index == 1 {
-        // SWAP has no mountpoint
+    let mountpoint = if matches!(app.manual_create_kind_index, 1 | 4) {
+        // SWAP and BIOS boot have no mountpoint
         None
     } else {
         let mp = match app.manual_create_kind_index {
@@ -684,6 +686,7 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                             "BOOT" => 0,
                             "SWAP" => 1,
                             "ROOT" => 2,
+                            "BIOS_BOOT" => 4,
                             _ => 3,
                         };
                         // Preload size in GiB
@@ -745,7 +748,8 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
             let max_bytes = end_b.saturating_sub(start_b);
             app.manual_create_selected_size_bytes = size_bytes.min(max_bytes);
             // After size+unit, go to FS selection if needed, then mountpoint
-            let needs_fs = app.manual_create_kind_index != 1; // not for SWAP
+            // SWAP has a fixed filesystem; BIOS boot has none.
+            let needs_fs = !matches!(app.manual_create_kind_index, 1 | 4);
             app.close_popup();
             if needs_fs {
                 app.open_manual_partition_fs_select();

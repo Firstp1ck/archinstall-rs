@@ -51,7 +51,10 @@ impl StoragePlanner {
         };
         match compiled {
             Ok(plan) => {
-                let errors = plan.validate();
+                let mut errors = plan.validate();
+                if state.disks_mode_index == 1 {
+                    errors.extend(firmware_layout_errors(state, &plan));
+                }
                 (Some(plan), errors)
             }
             Err(errors) => (None, errors),
@@ -314,6 +317,27 @@ impl StoragePlanner {
                 });
             }
 
+            if let Some(start) = spec.start.as_deref()
+                && let Ok(start) = start.trim().parse::<u64>()
+                && start < super::PARTITION_ALIGN_BYTES
+            {
+                pre_errors.push(ValidationError {
+                    message: format!(
+                        "{label}: starts at byte {start}, inside the first MiB that holds the \
+                         partition table; start it at 1 MiB (1048576) or later"
+                    ),
+                });
+            }
+
+            if let Some(sz) = spec.size.as_deref()
+                && super::spec_size_is_byte_length(sz)
+                && sz.trim().parse::<u64>() == Ok(0)
+            {
+                pre_errors.push(ValidationError {
+                    message: format!("{label}: size must be greater than zero"),
+                });
+            }
+
             if let Some(sz) = spec.size.as_deref()
                 && super::spec_size_is_byte_length(sz)
                 && spec
@@ -351,19 +375,7 @@ impl StoragePlanner {
         };
 
         let mut sorted_specs = state.disks_partitions.clone();
-        sorted_specs.sort_by(|a, b| {
-            let sa = a
-                .start
-                .as_ref()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            let sb = b
-                .start
-                .as_ref()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            sa.cmp(&sb)
-        });
+        sorted_specs.sort_by_key(spec_start_sort_key);
 
         #[derive(Clone, Copy)]
         enum PrevRegion {
@@ -813,6 +825,66 @@ pub fn boot_layout_error(state: &AppState, plan: &StoragePlan) -> Option<Validat
         _ => return None,
     };
     Some(ValidationError { message })
+}
+
+/// Order in which manual specs become partitions 1, 2, …; the Disks preview uses it too.
+pub(crate) fn spec_start_sort_key(spec: &crate::core::types::DiskPartitionSpec) -> u64 {
+    spec.start
+        .as_ref()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Boot partitions a manual layout lacks (or has wrongly) for this machine's firmware and the
+/// selected bootloader. Decided from the real firmware, not guessed from the layout.
+fn firmware_layout_errors(state: &AppState, plan: &StoragePlan) -> Vec<ValidationError> {
+    let mut errors = Vec::new();
+    let mut error = |message: String| errors.push(ValidationError { message });
+    for device in &plan.devices {
+        let esps: Vec<&PlannedPartition> = device
+            .partitions
+            .iter()
+            .filter(|p| p.role == PartitionRole::Esp)
+            .collect();
+        let has_bios_boot = device
+            .partitions
+            .iter()
+            .any(|p| p.role == PartitionRole::BiosBoot);
+        if state.is_uefi() {
+            if esps.is_empty() {
+                error(
+                    "This machine boots with UEFI, so the layout needs an EFI system partition: \
+                     add a BOOT partition with FAT32."
+                        .into(),
+                );
+            }
+            for esp in &esps {
+                let fs = esp.filesystem.fstype.as_str();
+                if !matches!(fs, "fat32" | "fat16" | "fat12") {
+                    error(format!(
+                        "The EFI system partition #{} on {} uses {fs}; UEFI firmware only reads \
+                         FAT. Use FAT32.",
+                        esp.number, device.path
+                    ));
+                }
+            }
+        } else if state.bootloader_index == 1 {
+            match device.label {
+                DiskLabel::Gpt if !has_bios_boot => error(
+                    "GRUB on a BIOS machine with a GPT disk needs a BIOS boot partition: add a \
+                     BIOS_BOOT partition (1 MiB, no filesystem)."
+                        .into(),
+                ),
+                DiskLabel::Msdos if has_bios_boot => error(
+                    "A BIOS boot partition only works on a GPT disk; remove it (GRUB uses the \
+                     gap after the MBR on msdos disks)."
+                        .into(),
+                ),
+                _ => {}
+            }
+        }
+    }
+    errors
 }
 
 /// Credential problem that blocks a LUKS install, if any.
@@ -1414,6 +1486,7 @@ mod tests {
 
     fn make_manual_state() -> crate::core::state::AppState {
         let mut state = crate::core::state::AppState::new(true);
+        state.firmware_uefi_override = Some(true);
         state.disks_mode_index = 1;
         state.disks_selected_device = Some("/dev/sda".into());
         state
@@ -1525,6 +1598,8 @@ mod tests {
     #[test]
     fn test_manual_bios_root() {
         let mut state = make_manual_state();
+        state.firmware_uefi_override = Some(false);
+        state.bootloader_index = 1;
         state
             .disks_partitions
             .push(crate::core::types::DiskPartitionSpec {
@@ -1679,6 +1754,83 @@ mod tests {
                 assert!(!joined.contains("mkfs.ext4"), "{fs}: {joined}");
             }
         }
+    }
+
+    fn messages(state: &crate::core::state::AppState) -> Vec<String> {
+        match StoragePlanner::compile(state) {
+            Ok(_) => vec![],
+            Err(errors) => errors.into_iter().map(|e| e.message).collect(),
+        }
+    }
+
+    #[test]
+    fn manual_layout_on_uefi_needs_a_fat_esp() {
+        let mut state = make_manual_state();
+        esp_root_specs(&mut state);
+        assert_eq!(messages(&state), Vec::<String>::new());
+
+        state
+            .disks_partitions
+            .retain(|p| p.role.as_deref() != Some("BOOT"));
+        let msgs = messages(&state);
+        assert!(
+            msgs.iter().any(|m| m.contains("boots with UEFI")),
+            "{msgs:?}"
+        );
+
+        let msgs = messages(&with_partition_fs("BOOT", "ext4"));
+        assert!(
+            msgs.iter().any(|m| m.contains("only reads FAT")),
+            "{msgs:?}"
+        );
+    }
+
+    #[test]
+    fn manual_layout_for_grub_on_bios_gpt_needs_a_bios_boot_partition() {
+        // Earlier releases accepted an ESP instead, and grub-install failed mid-install.
+        let mut state = make_manual_state();
+        state.firmware_uefi_override = Some(false);
+        state.bootloader_index = 1;
+        esp_root_specs(&mut state);
+        let msgs = messages(&state);
+        assert!(
+            msgs.iter()
+                .any(|m| m.contains("needs a BIOS boot partition")),
+            "{msgs:?}"
+        );
+
+        state
+            .disks_partitions
+            .push(crate::core::types::DiskPartitionSpec {
+                name: Some("/dev/sda".into()),
+                role: Some("BIOS_BOOT".into()),
+                start: Some("1048576".into()),
+                size: Some("1048576".into()),
+                ..Default::default()
+            });
+        state.disks_partitions[0].start = Some("2097152".into());
+        state.disks_partitions[1].start = Some("1075838976".into());
+        assert_eq!(messages(&state), Vec::<String>::new());
+
+        state.disks_label = Some("msdos".into());
+        let msgs = messages(&state);
+        assert!(
+            msgs.iter().any(|m| m.contains("only works on a GPT disk")),
+            "{msgs:?}"
+        );
+    }
+
+    #[test]
+    fn manual_layout_rejects_a_zero_size_partition() {
+        let mut state = make_manual_state();
+        esp_root_specs(&mut state);
+        state.disks_partitions[0].size = Some("0".into());
+        let msgs = messages(&state);
+        assert!(
+            msgs.iter()
+                .any(|m| m == "Partition 1: size must be greater than zero"),
+            "{msgs:?}"
+        );
     }
 
     #[test]

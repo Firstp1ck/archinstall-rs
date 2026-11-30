@@ -344,8 +344,9 @@ class Driver:
     def create_manual_partition(self, spec: dict) -> None:
         """Create one partition in the free space via the Manual Partitioning popups.
 
-        spec: kind (BOOT|SWAP|ROOT|OTHER), fs (e.g. fat32, ext4), mountpoint, and optional
-        size_gib (default: the installer's own default, 1 GiB for BOOT, rest of disk for ROOT).
+        spec: kind (BOOT|SWAP|ROOT|OTHER|BIOS_BOOT), fs (e.g. fat32, ext4), mountpoint, and
+        optional size_gib (default: the installer's own default, 1 GiB for BOOT, 1 MiB for
+        BIOS_BOOT, rest of disk for ROOT). SWAP and BIOS_BOOT take no fs or mountpoint.
         """
         kind = spec["kind"]
         # These popups draw their list in a box titled "Options" (the window title stays
@@ -355,7 +356,8 @@ class Driver:
         s = self.tui.wait(lambda t: "OTHER" in t and "SWAP" in t, "partition type popup")
         self.popup_select(kind, self.popup_title_containing(s, "OTHER"))
         s = self.tui.wait_text("Units (Enter to select)", "partition size popup")
-        self.tui.wait_text("Size (GiB) (focused)", "size field focused")
+        self.tui.wait(lambda t: re.search(r"Size \(\w+\) \(focused\)", t) is not None,
+                      "size field focused")
         if "size_gib" in spec:
             for _ in range(12):
                 self.tui.keys("BSpace")
@@ -363,9 +365,10 @@ class Driver:
         self.tui.snap(f"size-{kind}")
         # First Enter moves focus to the units list (GiB preselected), the second confirms.
         self.tui.keys("Enter")
-        self.tui.wait(lambda t: "Size (GiB) (focused)" not in t, "units list focused")
+        self.tui.wait(lambda t: re.search(r"Size \(\w+\) \(focused\)", t) is None,
+                      "units list focused")
         self.tui.keys("Enter")
-        if kind == "SWAP":
+        if kind in ("SWAP", "BIOS_BOOT"):
             self.wait_partition_table(kind)
             return
         fs = spec["fs"]

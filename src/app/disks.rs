@@ -443,7 +443,12 @@ impl AppState {
         }
 
         let mut used_ranges: Vec<(u64, u64)> = Vec::new();
-        let mut next_other_index: u32 = 4;
+        let on_device = |spec: &crate::core::types::DiskPartitionSpec| {
+            spec.name.as_deref().is_none_or(|name| name == device)
+        };
+        // The planner numbers partitions by start offset, not by role or creation order.
+        let mut by_start: Vec<usize> = (0..specs.len()).filter(|&i| on_device(&specs[i])).collect();
+        by_start.sort_by_key(|&i| crate::core::storage::planner::spec_start_sort_key(&specs[i]));
         for (spec_idx, spec) in specs.iter().enumerate() {
             if let Some(dev_name) = &spec.name
                 && dev_name != device
@@ -466,18 +471,9 @@ impl AppState {
                     }
                     None => (String::new(), size),
                 };
-            // Display numbering: 1 BOOT, 2 SWAP, 3 ROOT, >=4 OTHER
-            let display_path = match role.as_str() {
-                "BOOT" => crate::core::storage::StoragePlan::partition_path(device, 1),
-                "SWAP" => crate::core::storage::StoragePlan::partition_path(device, 2),
-                "ROOT" => crate::core::storage::StoragePlan::partition_path(device, 3),
-                _ => {
-                    let p =
-                        crate::core::storage::StoragePlan::partition_path(device, next_other_index);
-                    next_other_index += 1;
-                    p
-                }
-            };
+            let number = by_start.iter().position(|&i| i == spec_idx).unwrap_or(0) + 1;
+            let display_path =
+                crate::core::storage::StoragePlan::partition_path(device, number as u32);
             rows.push(row(
                 "created",
                 &display_path,
@@ -500,16 +496,18 @@ impl AppState {
             return (rows, meta);
         }
         used_ranges.sort_by_key(|(s, _)| *s);
+        let (usable_start, usable_end) = crate::core::storage::usable_disk_range(parent_size);
+        let align = crate::core::storage::PARTITION_ALIGN_BYTES;
         let mut gaps: Vec<(u64, u64)> = Vec::new();
-        let mut cursor: u64 = 0;
+        let mut cursor: u64 = usable_start;
         for (s, e) in used_ranges {
             if s > cursor {
-                gaps.push((cursor, s.min(parent_size)));
+                gaps.push((cursor, s.min(usable_end)));
             }
-            cursor = cursor.max(e);
+            cursor = cursor.max(e.div_ceil(align) * align);
         }
-        if cursor < parent_size {
-            gaps.push((cursor, parent_size));
+        if cursor < usable_end {
+            gaps.push((cursor, usable_end));
         }
         for (free_start, free_end) in gaps.into_iter().filter(|(s, e)| e > s) {
             rows.push(row(
@@ -546,6 +544,7 @@ impl AppState {
             "SWAP".to_string(),
             "ROOT".to_string(),
             "OTHER".to_string(),
+            "BIOS_BOOT".to_string(),
         ];
         for k in &mut kinds {
             let created_exists = self
@@ -573,7 +572,11 @@ impl AppState {
         let remaining_bytes = self
             .manual_create_free_end_bytes
             .saturating_sub(self.manual_create_free_start_bytes);
-        if self.manual_edit_index.is_none() {
+        if self.manual_edit_index.is_none() && self.manual_create_kind_index == 4 {
+            // GRUB's core image fits in 1 MiB; GiB would be absurd for this partition.
+            self.manual_create_units_index = 2;
+            self.custom_input_buffer = "1".into();
+        } else if self.manual_edit_index.is_none() {
             let desired_gib: u64 = match self.manual_create_kind_index {
                 0 => 1, // BOOT
                 1 => 4, // SWAP
@@ -764,7 +767,7 @@ mod tests {
     fn free_space_ignores_existing_partitions() {
         let (rows, meta) =
             AppState::manual_partition_rows("/dev/vda", &lsblk_with_full_disk(), &[]);
-        assert_eq!(free_ranges(&meta), vec![(0, 10 * GIB)], "{rows:#?}");
+        assert_eq!(free_ranges(&meta), vec![(MIB, 10 * GIB - MIB)], "{rows:#?}");
         let existing: Vec<&String> = rows.iter().filter(|r| r.starts_with("existing")).collect();
         assert_eq!(existing.len(), 2, "{rows:#?}");
         assert!(
@@ -788,7 +791,7 @@ mod tests {
             AppState::manual_partition_rows("/dev/vda", &lsblk_with_full_disk(), &specs);
         assert_eq!(
             free_ranges(&meta),
-            vec![(0, MIB), (MIB + GIB, 10 * GIB)],
+            vec![(MIB + GIB, 10 * GIB - MIB)],
             "{rows:#?}"
         );
         assert_eq!(meta.iter().filter(|m| m.kind == "created").count(), 1);
@@ -797,7 +800,8 @@ mod tests {
     #[test]
     fn free_space_excludes_a_spec_that_extends_to_the_disk_end() {
         // Worked case from the F01 review: BOOT [1 MiB, 1025 MiB) and ROOT from 1025 MiB with
-        // size 100% leave only the first MiB free on a populated 10 GiB disk.
+        // size 100% leave nothing free on a populated 10 GiB disk (the first MiB holds the
+        // partition table).
         let spec = |role: &str, start: u64, size: &str| DiskPartitionSpec {
             name: Some("/dev/vda".into()),
             role: Some(role.into()),
@@ -811,7 +815,7 @@ mod tests {
         ];
         let (rows, meta) =
             AppState::manual_partition_rows("/dev/vda", &lsblk_with_full_disk(), &specs);
-        assert_eq!(free_ranges(&meta), vec![(0, MIB)], "{rows:#?}");
+        assert_eq!(free_ranges(&meta), Vec::<(u64, u64)>::new(), "{rows:#?}");
     }
 
     #[test]
@@ -827,7 +831,7 @@ mod tests {
             AppState::manual_partition_rows("/dev/vda", &lsblk_with_full_disk(), &specs);
         assert_eq!(
             free_ranges(&meta),
-            vec![(0, MIB), (5121 * MIB, 10 * GIB)],
+            vec![(5121 * MIB, 10 * GIB - MIB)],
             "{rows:#?}"
         );
     }
@@ -851,8 +855,94 @@ mod tests {
             AppState::manual_partition_rows("/dev/vda", &lsblk_with_full_disk(), &specs);
         assert_eq!(
             free_ranges(&meta),
-            vec![(0, MIB), (5632 * MIB, 10 * GIB)],
+            vec![(5632 * MIB, 10 * GIB - MIB)],
             "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn free_space_keeps_the_partition_table_areas_and_mib_alignment() {
+        // A 20 GiB disk: the default "rest of disk" used to end at 20480MiB, which parted
+        // rejects as outside the device, and the first free region started at byte 0.
+        assert_eq!(
+            crate::core::storage::usable_disk_range(20 * GIB),
+            (MIB, 20 * GIB - MIB)
+        );
+        // An odd-sized disk ends on the last whole MiB before the reserved tail.
+        assert_eq!(
+            crate::core::storage::usable_disk_range(10 * GIB + 12345),
+            (MIB, 10 * GIB - MIB)
+        );
+        let specs = vec![DiskPartitionSpec {
+            name: Some("/dev/vda".into()),
+            role: Some("BIOS_BOOT".into()),
+            start: Some(MIB.to_string()),
+            size: "1000".to_string().into(),
+            ..Default::default()
+        }];
+        let (rows, meta) =
+            AppState::manual_partition_rows("/dev/vda", &lsblk_with_full_disk(), &specs);
+        // The next free region starts on the following MiB boundary, not at byte MIB + 1000.
+        assert_eq!(
+            free_ranges(&meta),
+            vec![(2 * MIB, 10 * GIB - MIB)],
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn preview_numbers_partitions_by_position_like_the_planner() {
+        // Created out of order: ROOT first at the end, then BIOS_BOOT and BOOT before it.
+        // Earlier releases showed ROOT as vda3 and BOOT as vda1 regardless of position.
+        let spec = |role: &str, start: u64, size: u64, fs: &str, mp: &str| DiskPartitionSpec {
+            name: Some("/dev/vda".into()),
+            role: Some(role.into()),
+            start: Some(start.to_string()),
+            size: Some(size.to_string()),
+            fs: (!fs.is_empty()).then(|| fs.to_string()),
+            mountpoint: (!mp.is_empty()).then(|| mp.to_string()),
+            ..Default::default()
+        };
+        let specs = vec![
+            spec("ROOT", 1026 * MIB, 4 * GIB, "ext4", "/"),
+            spec("BIOS_BOOT", MIB, MIB, "", ""),
+            spec("BOOT", 2 * MIB, GIB, "fat32", "/boot"),
+        ];
+        let (rows, _) =
+            AppState::manual_partition_rows("/dev/vda", &lsblk_with_full_disk(), &specs);
+        let shown: Vec<(String, String)> = rows
+            .iter()
+            .filter(|r| r.starts_with("created"))
+            .map(|r| {
+                let cols: Vec<&str> = r.split('|').map(str::trim).collect();
+                (cols[2].to_string(), cols[1].to_string())
+            })
+            .collect();
+        let mut state = AppState::new(true);
+        state.firmware_uefi_override = Some(true);
+        state.disks_mode_index = 1;
+        state.disks_selected_device = Some("/dev/vda".into());
+        state.disks_partitions = specs;
+        let plan = crate::core::storage::planner::StoragePlanner::compile(&state).unwrap();
+        for (role, path) in &shown {
+            let planned = plan.devices[0]
+                .partitions
+                .iter()
+                .find(|p| p.role == crate::core::storage::PartitionRole::from_str_role(role))
+                .unwrap();
+            assert_eq!(
+                path,
+                &crate::core::storage::StoragePlan::partition_path("/dev/vda", planned.number),
+                "{role}: {rows:#?}"
+            );
+        }
+        assert_eq!(
+            shown,
+            [
+                ("ROOT".to_string(), "/dev/vda3".to_string()),
+                ("BIOS_BOOT".into(), "/dev/vda1".into()),
+                ("BOOT".into(), "/dev/vda2".into()),
+            ]
         );
     }
 

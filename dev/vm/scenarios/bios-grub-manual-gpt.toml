@@ -1,0 +1,104 @@
+# GRUB on a BIOS machine with a manual GPT layout: BIOS boot partition + ext4 root.
+#
+# Audit F12: the manual editor had no BIOS boot role, and validation accepted an ESP in its
+# place on BIOS, so grub-install failed mid-install. The ROOT partition takes the editor's
+# default "rest of disk" size, which used to end outside the device (README product
+# finding 4).
+#
+# Owner: fix/misc follow-ups (F12). Status: see the README table.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Manual Partitioning"
+label = "gpt"
+wipe = true
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "grub"
+
+[system]
+hostname = "vmhbiosgrub"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+description = "BIOS, manual GPT: BIOS_BOOT + ext4 root (rest of disk), GRUB"
+owner = "fix/misc"
+status = "validated"
+firmware = "bios"
+install_timeout = 2400
+boot_timeout = 240
+
+[credentials]
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+
+[install]
+disk_mode = "manual"
+target_disk = "/dev/vda"
+partitions = [
+  { kind = "BIOS_BOOT" },
+  { kind = "ROOT", fs = "ext4", mountpoint = "/" },
+]
+
+[[assert]]
+name = "partition 1 is a 1 MiB BIOS boot partition"
+cmd = "lsblk -bno PARTTYPE,SIZE /dev/vda1"
+contains = "21686148-6449-6e6f-744e-656564454649 1048576"
+
+[[assert]]
+name = "root is ext4 and ends inside the disk (default size: free space in whole GiB)"
+cmd = "sh -c 'tail=$(( ($(blockdev --getsize64 /dev/vda) - $(cat /sys/class/block/vda2/start) * 512 - $(cat /sys/class/block/vda2/size) * 512) / 1048576 )); echo $(findmnt -no FSTYPE /) $([ $tail -ge 1 ] && [ $tail -lt 1024 ] && echo ok || echo tail=$tail)'"
+equals = "ext4 ok"
+
+[[assert]]
+name = "GRUB config at /boot/grub/grub.cfg"
+cmd = "test -s /boot/grub/grub.cfg"
+expect_rc = 0
+
+[[assert]]
+name = "hostname from config"
+cmd = "cat /etc/hostname"
+equals = "vmhbiosgrub"

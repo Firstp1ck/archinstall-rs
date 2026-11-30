@@ -717,32 +717,9 @@ impl StoragePlan {
             });
         }
 
-        let has_esp = self
-            .devices
-            .iter()
-            .any(|d| d.partitions.iter().any(|p| p.role == PartitionRole::Esp));
-        let has_biosboot = self.devices.iter().any(|d| {
-            d.partitions
-                .iter()
-                .any(|p| p.role == PartitionRole::BiosBoot)
-        });
-
-        let is_uefi = self
-            .mounts
-            .iter()
-            .any(|m| m.target == "/mnt/boot" && (m.fstype == "vfat" || m.fstype == "fat32"))
-            || has_esp;
-
-        if is_uefi && !has_esp {
-            errors.push(ValidationError {
-                message: "UEFI mode requires an ESP partition".into(),
-            });
-        }
-        if !is_uefi && !has_biosboot && !has_esp {
-            errors.push(ValidationError {
-                message: "BIOS mode requires a BIOS boot partition or ESP".into(),
-            });
-        }
+        // Which boot partitions the firmware and bootloader need is checked by the planner
+        // (`firmware_layout_errors`), which knows the real firmware; auto layouts are built
+        // for it.
 
         for device in &self.devices {
             for part in &device.partitions {
@@ -906,6 +883,17 @@ impl StoragePlan {
 pub(crate) fn spec_size_is_byte_length(size: &str) -> bool {
     let s = size.trim();
     !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Partitions start on 1 MiB boundaries. The first MiB holds the partition table (and the gap
+/// GRUB uses on msdos disks); on GPT the last MiB is kept free for the backup table.
+pub(crate) const PARTITION_ALIGN_BYTES: u64 = 1024 * 1024;
+
+/// The byte range partitions may use on a disk of `disk_size` bytes, MiB-aligned.
+pub(crate) fn usable_disk_range(disk_size: u64) -> (u64, u64) {
+    let end = disk_size.saturating_sub(PARTITION_ALIGN_BYTES) / PARTITION_ALIGN_BYTES
+        * PARTITION_ALIGN_BYTES;
+    (PARTITION_ALIGN_BYTES, end.max(PARTITION_ALIGN_BYTES))
 }
 
 pub(crate) fn bytes_to_parted_unit(bytes_str: &str) -> String {
