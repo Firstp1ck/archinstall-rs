@@ -1,0 +1,44 @@
+# Manual layout with several filesystems: the installed system gets each one's tools.
+#
+# Only the best-effort layout used to add a tools package, and only for its root, so a
+# manual install had e2fsprogs (a pacstrap dependency) and nothing else: no fsck.fat for the
+# ESP, no btrfs, xfs_repair or fsck.f2fs. The pacstrap plan now adds the tools of every
+# filesystem the storage plan creates or mounts.
+#
+# Owner: feat/auto-layout-filesystems. Status: see the README table.
+
+[scenario]
+base = "baseline-ext4-sdboot"
+description = "Manual ESP + btrfs root + xfs and f2fs data partitions, systemd-boot: tools installed"
+owner = "feat/auto-layout-filesystems"
+status = "validated"
+
+[install]
+disk_mode = "manual"
+target_disk = "/dev/vda"
+partitions = [
+  { kind = "BOOT", fs = "fat32", mountpoint = "/boot", size_gib = 1 },
+  { kind = "ROOT", fs = "btrfs", mountpoint = "/", size_gib = 13 },
+  { kind = "OTHER", fs = "xfs", mountpoint = "/srv/xfs", size_gib = 2 },
+  { kind = "OTHER", fs = "f2fs", mountpoint = "/srv/f2fs", size_gib = 2 },
+]
+
+[[assert]]
+name = "filesystems mounted as chosen"
+cmd = "sh -c 'echo $(findmnt -no FSTYPE /boot) $(findmnt -no FSTYPE /) $(findmnt -no FSTYPE /srv/xfs) $(findmnt -no FSTYPE /srv/f2fs)'"
+equals = "vfat btrfs xfs f2fs"
+
+[[assert]]
+name = "the tools package of every filesystem is installed"
+cmd = "pacman -Q dosfstools btrfs-progs xfsprogs f2fs-tools"
+expect_rc = 0
+
+[[assert]]
+name = "the check and repair tools are on PATH"
+cmd = "sh -c 'command -v fsck.fat btrfs xfs_repair fsck.f2fs | wc -l'"
+equals = "4"
+
+[[assert]]
+name = "boot reached multi-user without failed units"
+cmd = "systemctl --failed --no-legend --plain | wc -l"
+equals = "0"

@@ -1,0 +1,51 @@
+# Pre-mounted layout with an xfs root and an f2fs data filesystem: the installed system gets
+# the tools of every mounted filesystem.
+#
+# Pre-mounted installs used to get only e2fsprogs (a pacstrap dependency), so this layout
+# had no xfs_repair, fsck.f2fs or fsck.fat. The pacstrap plan now adds the tools of every
+# filesystem mounted under /mnt (swap excluded).
+#
+# Owner: feat/auto-layout-filesystems. Status: see the README table.
+
+[scenario]
+base = "baseline-ext4-sdboot"
+description = "Pre-mounted xfs root + f2fs data + ESP at /boot, systemd-boot: tools installed"
+owner = "feat/auto-layout-filesystems"
+status = "validated"
+
+[install]
+disk_mode = "premounted"
+target_disk = "/dev/vda"
+pre_install = '''
+parted -s /dev/vda mklabel gpt \
+  mkpart ESP fat32 1MiB 1025MiB set 1 esp on \
+  mkpart root xfs 1025MiB 15GiB \
+  mkpart data ext4 15GiB 100%
+udevadm settle
+mkfs.fat -F 32 /dev/vda1
+mkfs.xfs -f -q /dev/vda2
+mkfs.f2fs -f -q /dev/vda3
+mount /dev/vda2 /mnt
+mount --mkdir /dev/vda1 /mnt/boot
+mount --mkdir /dev/vda3 /mnt/srv/data
+'''
+
+[[assert]]
+name = "filesystems mounted from fstab"
+cmd = "sh -c 'echo $(findmnt -no FSTYPE /boot) $(findmnt -no FSTYPE /) $(findmnt -no FSTYPE /srv/data)'"
+equals = "vfat xfs f2fs"
+
+[[assert]]
+name = "the tools package of every mounted filesystem is installed"
+cmd = "pacman -Q dosfstools xfsprogs f2fs-tools"
+expect_rc = 0
+
+[[assert]]
+name = "no btrfs tools for a layout without btrfs"
+cmd = "pacman -Q btrfs-progs"
+expect_rc = 1
+
+[[assert]]
+name = "boot reached multi-user without failed units"
+cmd = "systemctl --failed --no-legend --plain | wc -l"
+equals = "0"

@@ -1,0 +1,102 @@
+# Limine on a BIOS machine with a manual GPT layout: BIOS_BOOT + FAT32 BOOT at /boot + ext4 root.
+#
+# `limine bios-install` on a GPT disk needs a BIOS boot partition; without one it fails after
+# the disk was written, so the installer refuses that layout (bios-limine-manual-no-biosboot-refused).
+#
+# Limine's BIOS stage reads only FAT, and it loads limine.conf, limine-bios.sys and the
+# kernels from /boot. With a FAT partition at /boot the installer accepts Limine on BIOS;
+# with /boot on any other filesystem it refuses (bios-limine-auto-refused).
+#
+# Owner: feat/auto-layout-filesystems. Status: see the README table.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Manual Partitioning"
+label = "gpt"
+wipe = true
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "limine"
+
+[system]
+hostname = "vmhbioslimine"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+base = "bios-grub-manual-gpt"
+description = "BIOS, manual GPT: BIOS_BOOT + FAT32 BOOT at /boot + ext4 root, Limine"
+owner = "feat/auto-layout-filesystems"
+status = "validated"
+
+[install]
+partitions = [
+  { kind = "BIOS_BOOT" },
+  { kind = "BOOT", fs = "fat32", mountpoint = "/boot", size_gib = 1 },
+  { kind = "ROOT", fs = "ext4", mountpoint = "/" },
+]
+
+[[assert]]
+name = "/boot is FAT and root is ext4"
+cmd = "sh -c 'echo $(findmnt -no FSTYPE /boot) $(findmnt -no FSTYPE /)'"
+equals = "vfat ext4"
+
+[[assert]]
+name = "Limine BIOS files are on the FAT /boot"
+cmd = "sh -c 'test -s /boot/limine.conf && test -s /boot/limine/limine-bios.sys && grep -q \"protocol: linux\" /boot/limine.conf'"
+expect_rc = 0
+
+[[assert]]
+name = "limine and dosfstools are installed"
+cmd = "pacman -Q limine dosfstools"
+expect_rc = 0
+
+[[assert]]
+name = "hostname from config"
+cmd = "cat /etc/hostname"
+equals = "vmhbioslimine"
+
+[[assert]]
+name = "boot reached multi-user without failed units"
+cmd = "systemctl --failed --no-legend --plain | wc -l"
+equals = "0"
