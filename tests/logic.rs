@@ -123,6 +123,7 @@ fn sysconfig_enables_networkmanager_when_selected() {
 fn sysconfig_enables_sshd_when_selected() {
     let mut state = make_state();
     state.disks_selected_device = Some("/dev/sda".into());
+    state.experience_mode_index = 2; // Server: sshd only applies here
     state.selected_server_types.insert("sshd".into());
     state.selected_server_packages.insert(
         "sshd".into(),
@@ -144,6 +145,7 @@ fn sysconfig_enables_sshd_when_selected() {
 fn sysconfig_does_not_enable_sshd_if_openssh_not_planned() {
     let mut state = make_state();
     state.disks_selected_device = Some("/dev/sda".into());
+    state.experience_mode_index = 2; // Server: sshd only applies here
     state.selected_server_types.insert("sshd".into());
     // Intentionally omit "openssh" from planned server packages.
     state.selected_server_packages.insert(
@@ -1016,4 +1018,228 @@ fn compute_swap_size_mib_formula() {
 
     // 64 GiB RAM -> capped at 16 GiB
     assert_eq!(compute_swap_size_mib(65536), 16384);
+}
+
+// --- F06: the active experience mode alone decides packages and services ---
+
+/// Non-dry-run state so pacstrap receives the planned list verbatim instead of
+/// a list filtered by host `pacman -Si` lookups.
+fn make_live_plan_state() -> ai::app::AppState {
+    let mut state = ai::app::AppState::new(false);
+    state.disks_selected_device = Some("/dev/sda".into());
+    state
+}
+
+fn pacstrap_packages(state: &ai::app::AppState) -> std::collections::BTreeSet<String> {
+    let plan = ai::core::services::system::SystemService::build_pacstrap_plan(state);
+    let line = plan
+        .commands
+        .iter()
+        .find(|c| c.contains(" pacstrap -K /mnt "))
+        .expect("pacstrap command present");
+    let after = line.split(" pacstrap -K /mnt ").nth(1).unwrap();
+    let list = after.split(" ||").next().unwrap();
+    list.split_whitespace().map(str::to_string).collect()
+}
+
+fn enabled_services(state: &ai::app::AppState) -> Vec<String> {
+    let storage_plan = ai::core::storage::planner::StoragePlanner::compile(state)
+        .expect("auto plan should compile");
+    let sys = ai::core::services::sysconfig::SysConfigService::build_plan(state, &storage_plan);
+    let users = ai::core::services::usersetup::UserSetupService::build_plan(state);
+    sys.commands
+        .iter()
+        .chain(users.commands.iter())
+        .filter_map(|c| c.strip_prefix("systemctl --root=/mnt enable "))
+        .map(str::to_string)
+        .collect()
+}
+
+fn select_sshd_server(state: &mut ai::app::AppState) {
+    state.selected_server_types.insert("sshd".into());
+    state.selected_server_packages.insert(
+        "sshd".into(),
+        std::collections::BTreeSet::from(["openssh".to_string()]),
+    );
+}
+
+/// Mirrors what choosing Minimal (with or without the confirm popup) clears.
+fn switch_to_minimal(state: &mut ai::app::AppState) {
+    state.experience_mode_index = 1;
+    state.selected_desktop_envs.clear();
+    state.selected_env_packages.clear();
+    state.selected_login_manager = None;
+    state.login_manager_user_set = false;
+}
+
+#[test]
+fn profile_desktop_default_to_server_drops_login_manager_service() {
+    let mut state = make_live_plan_state();
+    state.experience_mode_index = 2;
+    select_sshd_server(&mut state);
+
+    let pkgs = pacstrap_packages(&state);
+    let services = enabled_services(&state);
+
+    assert!(pkgs.contains("openssh"), "{pkgs:?}");
+    assert!(!pkgs.contains("sddm"), "{pkgs:?}");
+    assert!(!pkgs.contains("plasma-meta"), "{pkgs:?}");
+    assert!(services.contains(&"sshd".to_string()), "{services:?}");
+    assert!(
+        !services.contains(&"sddm".to_string()),
+        "sddm is not installed in Server mode, so it must not be enabled: {services:?}"
+    );
+}
+
+#[test]
+fn profile_desktop_gnome_to_xorg_drops_gdm_service() {
+    let mut state = make_live_plan_state();
+    state.selected_desktop_envs = std::collections::BTreeSet::from(["GNOME".to_string()]);
+    state.selected_env_packages.clear();
+    state.selected_env_packages.insert(
+        "GNOME".into(),
+        std::collections::BTreeSet::from(["gnome".to_string(), "gnome-tweaks".to_string()]),
+    );
+    state.selected_login_manager = Some("gdm".into());
+    state.experience_mode_index = 3;
+    state.selected_xorg_types.insert("Xorg".into());
+    state.selected_xorg_packages.insert(
+        "Xorg".into(),
+        std::collections::BTreeSet::from(["xorg-server".to_string()]),
+    );
+
+    let pkgs = pacstrap_packages(&state);
+    let services = enabled_services(&state);
+
+    assert!(pkgs.contains("xorg-server"), "{pkgs:?}");
+    assert!(!pkgs.contains("gdm"), "{pkgs:?}");
+    assert!(!pkgs.contains("gnome"), "{pkgs:?}");
+    assert!(
+        !services.contains(&"gdm".to_string()),
+        "gdm is not installed in Xorg mode, so it must not be enabled: {services:?}"
+    );
+}
+
+#[test]
+fn profile_server_sshd_to_desktop_kde_drops_server_packages_and_sshd() {
+    let mut state = make_live_plan_state();
+    select_sshd_server(&mut state);
+    state
+        .selected_server_packages
+        .get_mut("sshd")
+        .unwrap()
+        .insert("rsync".into());
+    // The seeded KDE set ships openssh itself; drop it so the assertion isolates
+    // the inactive server selection.
+    state
+        .selected_env_packages
+        .get_mut("KDE Plasma")
+        .unwrap()
+        .remove("openssh");
+    state.experience_mode_index = 0;
+
+    let pkgs = pacstrap_packages(&state);
+    let services = enabled_services(&state);
+
+    assert!(pkgs.contains("plasma-meta"), "{pkgs:?}");
+    assert!(pkgs.contains("sddm"), "{pkgs:?}");
+    assert!(!pkgs.contains("openssh"), "{pkgs:?}");
+    assert!(!pkgs.contains("rsync"), "{pkgs:?}");
+    assert!(services.contains(&"sddm".to_string()), "{services:?}");
+    assert!(
+        !services.contains(&"sshd".to_string()),
+        "server selections must not apply in Desktop mode: {services:?}"
+    );
+}
+
+#[test]
+fn profile_server_sshd_to_minimal_drops_openssh_and_sshd() {
+    let mut state = make_live_plan_state();
+    state.experience_mode_index = 2;
+    select_sshd_server(&mut state);
+    switch_to_minimal(&mut state);
+
+    let pkgs = pacstrap_packages(&state);
+    let services = enabled_services(&state);
+
+    assert!(!pkgs.contains("openssh"), "{pkgs:?}");
+    assert!(
+        !pkgs.contains("mesa"),
+        "Minimal installs no drivers: {pkgs:?}"
+    );
+    assert!(!services.contains(&"sshd".to_string()), "{services:?}");
+}
+
+#[test]
+fn profile_xorg_to_server_drops_xorg_packages() {
+    let mut state = make_live_plan_state();
+    state.experience_mode_index = 3;
+    state.selected_xorg_types.insert("Xorg".into());
+    state.selected_xorg_packages.insert(
+        "Xorg".into(),
+        std::collections::BTreeSet::from(["xorg-server".to_string(), "xorg-apps".to_string()]),
+    );
+    // The default driver set also contains xorg-server and drivers stay active
+    // in Server mode; clear them so only the Xorg type selection is measured.
+    state.selected_graphic_drivers.clear();
+    state.experience_mode_index = 2;
+    select_sshd_server(&mut state);
+
+    let pkgs = pacstrap_packages(&state);
+
+    assert!(pkgs.contains("openssh"), "{pkgs:?}");
+    assert!(!pkgs.contains("xorg-server"), "{pkgs:?}");
+    assert!(!pkgs.contains("xorg-apps"), "{pkgs:?}");
+}
+
+#[test]
+fn profile_inactive_selections_are_retained_and_restored() {
+    let mut state = make_live_plan_state();
+    let desktop_pkgs = pacstrap_packages(&state);
+    let desktop_services = enabled_services(&state);
+    assert!(desktop_pkgs.contains("sddm"), "{desktop_pkgs:?}");
+    assert!(desktop_pkgs.contains("plasma-meta"), "{desktop_pkgs:?}");
+    assert!(desktop_pkgs.contains("mesa"), "{desktop_pkgs:?}");
+    assert!(desktop_services.contains(&"sddm".to_string()));
+
+    state.experience_mode_index = 2;
+    select_sshd_server(&mut state);
+    let server_services = enabled_services(&state);
+    assert!(server_services.contains(&"sshd".to_string()));
+    assert!(!server_services.contains(&"sddm".to_string()));
+
+    // Desktop selections survive the Server detour untouched in state.
+    assert!(state.selected_desktop_envs.contains("KDE Plasma"));
+    assert_eq!(state.selected_login_manager.as_deref(), Some("sddm"));
+
+    state.experience_mode_index = 0;
+    assert_eq!(pacstrap_packages(&state), desktop_pkgs);
+    assert_eq!(enabled_services(&state), desktop_services);
+    assert!(state.selected_server_types.contains("sshd"));
+
+    state.experience_mode_index = 2;
+    assert_eq!(enabled_services(&state), server_services);
+}
+
+#[test]
+fn profile_additional_package_conflicts_ignore_inactive_selections() {
+    let mut state = make_live_plan_state();
+    assert!(
+        state
+            .check_additional_pkg_conflicts("plasma-meta")
+            .is_some()
+    );
+
+    state.experience_mode_index = 2;
+    select_sshd_server(&mut state);
+    assert!(
+        state
+            .check_additional_pkg_conflicts("plasma-meta")
+            .is_none(),
+        "retained KDE packages are not installed in Server mode, so they cover nothing"
+    );
+    assert!(state.check_additional_pkg_conflicts("openssh").is_some());
+
+    switch_to_minimal(&mut state);
+    assert!(state.check_additional_pkg_conflicts("openssh").is_none());
 }

@@ -116,8 +116,6 @@ impl SystemService {
         let mut package_set: BTreeSet<String> = BTreeSet::new();
         let mut missing: Vec<String> = Vec::new();
 
-        let desktop_mode = state.experience_mode_index == 0; // 0: Desktop, 1: Minimal, 2: Server, 3: Xorg
-
         // Essentials
         for p in [
             "base",
@@ -175,60 +173,8 @@ impl SystemService {
             _ => {}
         }
 
-        // Polkit for Hyprland or Sway (desktop-only)
-        if desktop_mode
-            && state
-                .selected_desktop_envs
-                .iter()
-                .any(|e| e == "Hyprland" || e == "Sway")
-        {
-            package_set.insert("polkit".into());
-        }
-
-        // Login manager (if set and not none) - desktop-only
-        if desktop_mode
-            && let Some(lm) = state.selected_login_manager.clone()
-            && !lm.is_empty()
-            && lm != "none"
-        {
-            package_set.insert(lm);
-        }
-
-        // Desktop environment packages (only for selected environments) - desktop-only
-        if desktop_mode {
-            for env in state.selected_desktop_envs.iter() {
-                if let Some(set) = state.selected_env_packages.get(env) {
-                    for p in set.iter() {
-                        package_set.insert(p.clone());
-                    }
-                }
-            }
-        }
-
-        // Server packages (only for selected server types)
-        for srv in state.selected_server_types.iter() {
-            if let Some(set) = state.selected_server_packages.get(srv) {
-                for p in set.iter() {
-                    package_set.insert(p.clone());
-                }
-            }
-        }
-
-        // Xorg packages (only for selected xorg types)
-        for xorg in state.selected_xorg_types.iter() {
-            if let Some(set) = state.selected_xorg_packages.get(xorg) {
-                for p in set.iter() {
-                    package_set.insert(p.clone());
-                }
-            }
-        }
-
-        // Graphics drivers (skip for Minimal experience)
-        if state.experience_mode_index != 1 {
-            for d in state.selected_graphic_drivers.iter() {
-                package_set.insert(d.clone());
-            }
-        }
+        let profile = state.active_profile();
+        package_set.extend(profile.packages());
 
         // CPU microcode (detect via /proc/cpuinfo)
         // Prefer exact vendor markers when available; fall back to substring match
@@ -304,10 +250,10 @@ impl SystemService {
             state.uki_enabled && state.bootloader_index != 1,
             state.network_mode_index == 2,
             state.audio_index,
-            state.selected_desktop_envs.len(),
-            state.selected_server_types.len(),
-            state.selected_xorg_types.len(),
-            state.selected_graphic_drivers.len(),
+            profile.desktop_envs.len(),
+            profile.server_types.len(),
+            profile.xorg_types.len(),
+            profile.graphic_drivers.len(),
             state.additional_packages.len()
         ));
 

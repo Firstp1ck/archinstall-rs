@@ -89,7 +89,13 @@ Logs go to the path printed at startup.
 6. **Bootloader** — systemd-boot (UEFI only; blocked on legacy BIOS); GRUB (UEFI/BIOS); EFISTUB (UEFI only — direct firmware boot of kernel or UKI); Limine (UEFI/BIOS, `limine.conf` + EFI or BIOS install).
 7. **Unified kernel images** — Toggle UKI when not using GRUB: adds `systemd-ukify`, adjusts mkinitcpio `linux.preset`, writes `/etc/kernel/cmdline`, and switches bootloader entries to `/EFI/Linux/arch-linux.efi` (see [STATUS.md](STATUS.md)).
 8. **System** — Hostname, root password, users, sudo.
-9. **Experience mode** — Desktop environment, display manager, base package sets.
+9. **Experience mode** — Desktop, Minimal, Server or Xorg. Only the active mode's selections are installed and enabled:
+   - **Desktop**: desktop environments and their packages, the display (login) manager (installed and enabled), polkit for Hyprland/Sway, graphics drivers.
+   - **Minimal**: no experience packages, no display manager, no graphics drivers.
+   - **Server**: server types and their packages (for example `sshd` installs `openssh` and enables `sshd`), graphics drivers if selected.
+   - **Xorg**: Xorg types and their packages, graphics drivers; no display manager.
+
+   Selections made in another mode are kept, so switching back restores them, and they are still saved to the config file, but they have no effect on the install. Choosing Minimal clears the desktop, display-manager and graphics-driver selections after confirmation. Packages added under **Additional packages** are installed in every mode.
 10. **Audio** — PulseAudio, PipeWire, ALSA-only, or none.
 11. **Kernels** — e.g. `linux`, `linux-lts`, `linux-hardened`, `linux-zen`.
 12. **Network** — NetworkManager; copy ISO network; manual options. KDE/GNOME paths may prompt for NetworkManager.

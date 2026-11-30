@@ -62,11 +62,9 @@ impl UserSetupService {
             r"sed -i 's/^#\s*%sudo ALL=(ALL:ALL) ALL/%sudo ALL=(ALL:ALL) ALL/' /etc/sudoers",
         ));
 
-        // Enable selected login manager if set
-        if let Some(lm) = state.selected_login_manager.clone()
-            && !lm.is_empty()
-            && lm != "none"
-        {
+        // Only the active profile installs a login manager, so only it may enable one.
+        let login_manager = state.active_profile().login_manager;
+        if let Some(lm) = &login_manager {
             cmds.push(format!("systemctl --root=/mnt enable {lm}"));
         }
 
@@ -81,10 +79,7 @@ impl UserSetupService {
             "usersetup: users={} sudo=[{}] login_manager={}",
             state.users.len(),
             sudo_users.join(", "),
-            state
-                .selected_login_manager
-                .clone()
-                .unwrap_or_else(|| "none".into())
+            login_manager.as_deref().unwrap_or("none")
         ));
 
         UserSetupPlan::new(cmds)

@@ -1,4 +1,5 @@
 use super::AppState;
+use crate::core::active_profile::TypePackages;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -226,30 +227,19 @@ impl AppState {
         if matches!(n, "linux" | "linux-hardened" | "linux-lts" | "linux-zen") {
             return Some("already covered by Kernels selection".into());
         }
-        // Experience Mode: Desktop, Server, Xorg packages (only consider active selections)
-        for env in self.selected_desktop_envs.iter() {
-            if let Some(set) = self.selected_env_packages.get(env)
-                && set.contains(n)
-            {
-                return Some("already included in Desktop Environment packages".into());
-            }
+        // Only the active profile's packages are installed, so only they count as covered.
+        let profile = self.active_profile();
+        let covered = |types: &TypePackages| types.values().any(|set| set.contains(n));
+        if covered(&profile.desktop_envs) {
+            return Some("already included in Desktop Environment packages".into());
         }
-        for srv in self.selected_server_types.iter() {
-            if let Some(set) = self.selected_server_packages.get(srv)
-                && set.contains(n)
-            {
-                return Some("already included in Server packages".into());
-            }
+        if covered(&profile.server_types) {
+            return Some("already included in Server packages".into());
         }
-        for xorg in self.selected_xorg_types.iter() {
-            if let Some(set) = self.selected_xorg_packages.get(xorg)
-                && set.contains(n)
-            {
-                return Some("already included in Xorg packages".into());
-            }
+        if covered(&profile.xorg_types) {
+            return Some("already included in Xorg packages".into());
         }
-        // Graphic drivers
-        if self.selected_graphic_drivers.contains(n) {
+        if profile.graphic_drivers.contains(n) {
             return Some("already included in Graphic Drivers".into());
         }
         // Bootloader implied packages

@@ -101,13 +101,11 @@ impl SysConfigService {
             cmds.push("systemctl --root=/mnt enable systemd-timesyncd".into());
         }
 
-        // Enable SSH daemon when the SSH server type is selected
+        // Enable SSH daemon when the active profile selects the SSH server type
         // (openssh installs the `sshd.service` unit on Arch).
-        let wants_sshd = state.selected_server_types.contains("sshd");
-        let openssh_in_server_pkgs = state
-            .selected_server_packages
-            .get("sshd")
-            .is_some_and(|set| set.contains("openssh"));
+        let profile = state.active_profile();
+        let wants_sshd = profile.server_types.contains_key("sshd");
+        let openssh_in_server_pkgs = profile.has_server_package("sshd", "openssh");
         let openssh_in_additional_pkgs = state
             .additional_packages
             .iter()

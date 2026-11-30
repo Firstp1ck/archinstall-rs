@@ -826,6 +826,8 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                     app.selected_env_packages.clear();
                     app.selected_login_manager = None;
                     app.login_manager_user_set = false;
+                    // Match the no-popup Minimal path so both leave the same state.
+                    app.selected_graphic_drivers.clear();
                 }
                 app.close_popup();
             }

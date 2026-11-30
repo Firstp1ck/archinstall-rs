@@ -1,3 +1,4 @@
+use crate::core::active_profile::TypePackages;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -218,43 +219,25 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
     }
 
     {
+        let profile = app.active_profile();
         let mut items: Vec<String> = Vec::new();
         let mode = app.current_experience_mode_label();
         items.push(format!("Mode: {mode}"));
-        match app.experience_mode_index {
-            2 => {
-                if !app.selected_server_types.is_empty() {
-                    let mut names: Vec<&str> = app
-                        .selected_server_types
-                        .iter()
-                        .map(|s| s.as_str())
-                        .collect();
-                    names.sort_unstable();
-                    items.push(format!("Servers: {}", names.join(", ")));
-                }
-            }
-            3 => {
-                if !app.selected_xorg_types.is_empty() {
-                    let mut names: Vec<&str> =
-                        app.selected_xorg_types.iter().map(|s| s.as_str()).collect();
-                    names.sort_unstable();
-                    items.push(format!("Xorg: {}", names.join(", ")));
-                }
-            }
-            _ => {
-                if !app.selected_desktop_envs.is_empty() {
-                    let mut names: Vec<&str> = app
-                        .selected_desktop_envs
-                        .iter()
-                        .map(|s| s.as_str())
-                        .collect();
-                    names.sort_unstable();
-                    items.push(format!("Desktops: {}", names.join(", ")));
-                }
-            }
+        let join_keys =
+            |m: &TypePackages| m.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
+        if !profile.desktop_envs.is_empty() {
+            items.push(format!("Desktops: {}", join_keys(&profile.desktop_envs)));
         }
-        let exp_items = items;
-        push_section_lines(&mut sections, "Experience Packages", &exp_items);
+        if let Some(lm) = &profile.login_manager {
+            items.push(format!("Login manager: {lm}"));
+        }
+        if !profile.server_types.is_empty() {
+            items.push(format!("Servers: {}", join_keys(&profile.server_types)));
+        }
+        if !profile.xorg_types.is_empty() {
+            items.push(format!("Xorg: {}", join_keys(&profile.xorg_types)));
+        }
+        push_section_lines(&mut sections, "Experience Packages", &items);
 
         let mut exp_pkg_sec: Vec<Line> = Vec::new();
         exp_pkg_sec.push(Line::from(Span::styled(
@@ -263,102 +246,32 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         )));
+        use crate::app::install::packages;
+        push_type_package_lines(
+            &mut exp_pkg_sec,
+            &profile.desktop_envs,
+            &app.selected_env_packages,
+            packages::env_default_packages,
+        );
+        push_type_package_lines(
+            &mut exp_pkg_sec,
+            &profile.server_types,
+            &app.selected_server_packages,
+            packages::server_default_packages,
+        );
+        push_type_package_lines(
+            &mut exp_pkg_sec,
+            &profile.xorg_types,
+            &app.selected_xorg_packages,
+            packages::xorg_default_packages,
+        );
+        sections.push(("Experience Mode".into(), exp_pkg_sec));
 
-        if !app.selected_desktop_envs.is_empty() {
-            let mut envs: Vec<&str> = app
-                .selected_desktop_envs
-                .iter()
-                .map(|s| s.as_str())
-                .collect();
-            envs.sort_unstable();
-            for env in envs {
-                let mut pkgs: Vec<String> = if let Some(set) = app.selected_env_packages.get(env) {
-                    set.iter().cloned().collect()
-                } else {
-                    crate::app::install::packages::env_default_packages(env)
-                        .into_iter()
-                        .map(|s| s.to_string())
-                        .collect()
-                };
-                pkgs.sort_unstable();
-                let joined = pkgs.join(", ");
-                exp_pkg_sec.push(Line::from(format!(
-                    "- {} ({}): {}",
-                    env,
-                    pkgs.len(),
-                    joined
-                )));
-            }
-            exp_pkg_sec.push(Line::from(""));
+        if !profile.graphic_drivers.is_empty() {
+            let names: Vec<&str> = profile.graphic_drivers.iter().map(String::as_str).collect();
+            let gdr_items = vec![names.join(", ")];
+            push_section_lines(&mut sections, "Graphic Drivers", &gdr_items);
         }
-
-        if !app.selected_server_types.is_empty() {
-            let mut servers: Vec<&str> = app
-                .selected_server_types
-                .iter()
-                .map(|s| s.as_str())
-                .collect();
-            servers.sort_unstable();
-            for server in servers {
-                let mut pkgs: Vec<String> =
-                    if let Some(set) = app.selected_server_packages.get(server) {
-                        set.iter().cloned().collect()
-                    } else {
-                        crate::app::install::packages::server_default_packages(server)
-                            .into_iter()
-                            .map(|s| s.to_string())
-                            .collect()
-                    };
-                pkgs.sort_unstable();
-                let joined = pkgs.join(", ");
-                exp_pkg_sec.push(Line::from(format!(
-                    "- {} ({}): {}",
-                    server,
-                    pkgs.len(),
-                    joined
-                )));
-            }
-            exp_pkg_sec.push(Line::from(""));
-        }
-
-        if !app.selected_xorg_types.is_empty() {
-            let mut xorgs: Vec<&str> = app.selected_xorg_types.iter().map(|s| s.as_str()).collect();
-            xorgs.sort_unstable();
-            for xorg in xorgs {
-                let mut pkgs: Vec<String> = if let Some(set) = app.selected_xorg_packages.get(xorg)
-                {
-                    set.iter().cloned().collect()
-                } else {
-                    crate::app::install::packages::xorg_default_packages(xorg)
-                        .into_iter()
-                        .map(|s| s.to_string())
-                        .collect()
-                };
-                pkgs.sort_unstable();
-                let joined = pkgs.join(", ");
-                exp_pkg_sec.push(Line::from(format!(
-                    "- {} ({}): {}",
-                    xorg,
-                    pkgs.len(),
-                    joined
-                )));
-            }
-            exp_pkg_sec.push(Line::from(""));
-        }
-        if !exp_pkg_sec.is_empty() {
-            sections.push(("Experience Mode".into(), exp_pkg_sec));
-        }
-    }
-
-    if !app.selected_graphic_drivers.is_empty() {
-        let mut names: Vec<&str> = app
-            .selected_graphic_drivers
-            .iter()
-            .map(|s| s.as_str())
-            .collect();
-        names.sort_unstable();
-        let gdr_items = vec![names.join(", ")];
-        push_section_lines(&mut sections, "Graphic Drivers", &gdr_items);
     }
 
     if !app.selected_kernels.is_empty() {
@@ -651,4 +564,34 @@ fn push_section_lines(sections: &mut Vec<(String, Vec<Line>)>, name: &str, items
     }
     sec.push(Line::from(""));
     sections.push((name.to_string(), sec));
+}
+
+/// Lists each active type with its packages. A type with no stored set shows
+/// the `packages.rs` defaults even though pacstrap installs nothing for it; that
+/// display gap predates the active-profile helper and is tracked separately.
+fn push_type_package_lines(
+    out: &mut Vec<Line>,
+    active: &TypePackages,
+    stored: &TypePackages,
+    defaults: fn(&str) -> Vec<&'static str>,
+) {
+    if active.is_empty() {
+        return;
+    }
+    for (name, set) in active {
+        let pkgs: Vec<String> = if stored.contains_key(name) {
+            set.iter().cloned().collect()
+        } else {
+            let mut d: Vec<String> = defaults(name).into_iter().map(String::from).collect();
+            d.sort_unstable();
+            d
+        };
+        out.push(Line::from(format!(
+            "- {} ({}): {}",
+            name,
+            pkgs.len(),
+            pkgs.join(", ")
+        )));
+    }
+    out.push(Line::from(""));
 }

@@ -17,5 +17,6 @@
 - **Theme**: Catppuccin Mocha palette across the TUI
 - **Truecolor**: Best results with `TERM=xterm-256color` and `COLORTERM=truecolor`
 - **Copy ISO network**: Replicates the live ISO network stack on the installed system where selected
-- **Desktop NM guard**: For KDE Plasma and GNOME, prompts to use NetworkManager when appropriate
+- **Experience modes**: Desktop, Minimal, Server and Xorg; only the active mode decides experience packages and enabled services (display manager, `sshd`), while other modes' selections are kept for switching back
+- **Desktop NM guard**: For KDE Plasma and GNOME in Desktop mode, prompts to use NetworkManager when appropriate
 - **`boot.sh`**: Optional minimal GUI bootstrap (cage + foot) with logging

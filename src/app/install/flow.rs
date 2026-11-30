@@ -35,10 +35,7 @@ impl AppState {
         }
 
         // Guard: Desktop (KDE/GNOME) requires NetworkManager
-        let desktop_selected = self.experience_mode_index == 0;
-        let selects_kde = self.selected_desktop_envs.contains("KDE Plasma");
-        let selects_gnome = self.selected_desktop_envs.contains("GNOME");
-        let needs_nm = desktop_selected && (selects_kde || selects_gnome);
+        let needs_nm = self.active_profile().requires_network_manager();
         if needs_nm && self.network_mode_index != 2 {
             if bootloader_autocorrected {
                 self.debug_log(&format!(
@@ -572,10 +569,7 @@ impl AppState {
         }
 
         // Desktop environments that require NetworkManager
-        let desktop_selected = self.experience_mode_index == 0; // 0: Desktop
-        let selects_kde = self.selected_desktop_envs.contains("KDE Plasma");
-        let selects_gnome = self.selected_desktop_envs.contains("GNOME");
-        let needs_nm = desktop_selected && (selects_kde || selects_gnome);
+        let needs_nm = self.active_profile().requires_network_manager();
         if needs_nm && self.network_mode_index != 2 {
             issues.push(
                 "Desktop selection (KDE/GNOME) requires NetworkManager (Network Configuration)."
