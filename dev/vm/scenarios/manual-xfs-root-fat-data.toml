@@ -1,0 +1,43 @@
+# Manual layout with filesystems other than ext4: an xfs root and a FAT32 data partition.
+#
+# Audit F11: unknown filesystem names used to be formatted as ext4 without a word, and NTFS
+# was offered although nothing could create it. The planner now rejects names it cannot
+# create (unit tests); this scenario checks that the offered non-ext4 choices are created as
+# chosen, mounted from fstab and boot.
+#
+# Owner: fix/misc follow-ups (F11). Status: see the README table.
+
+[scenario]
+base = "baseline-ext4-sdboot"
+description = "Manual ESP + xfs root + FAT32 data partition, systemd-boot"
+owner = "fix/misc"
+status = "validated"
+
+[install]
+disk_mode = "manual"
+target_disk = "/dev/vda"
+partitions = [
+  { kind = "BOOT", fs = "fat32", mountpoint = "/boot", size_gib = 1 },
+  { kind = "ROOT", fs = "xfs", mountpoint = "/", size_gib = 15 },
+  { kind = "OTHER", fs = "fat32", mountpoint = "/srv/share", size_gib = 2 },
+]
+
+[[assert]]
+name = "root filesystem is xfs"
+cmd = "findmnt -no FSTYPE /"
+equals = "xfs"
+
+[[assert]]
+name = "data partition is FAT32 at /srv/share"
+cmd = "findmnt -no FSTYPE /srv/share"
+equals = "vfat"
+
+[[assert]]
+name = "no ext4 filesystem was created"
+cmd = "sh -c '! lsblk -nro FSTYPE /dev/vda | grep -qx ext4'"
+expect_rc = 0
+
+[[assert]]
+name = "boot reached multi-user without failed units"
+cmd = "systemctl --failed --no-legend --plain | wc -l"
+equals = "0"

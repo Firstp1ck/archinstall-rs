@@ -1629,6 +1629,58 @@ mod tests {
         assert!(joined.contains("parted -s /dev/sda mklabel"), "{joined}");
     }
 
+    fn with_partition_fs(role: &str, fs: &str) -> crate::core::state::AppState {
+        let mut state = make_manual_state();
+        esp_root_specs(&mut state);
+        let spec = state
+            .disks_partitions
+            .iter_mut()
+            .find(|p| p.role.as_deref() == Some(role))
+            .unwrap();
+        spec.fs = Some(fs.into());
+        state
+    }
+
+    #[test]
+    fn manual_plan_rejects_a_filesystem_it_cannot_create() {
+        // Earlier releases offered NTFS and formatted unknown names as ext4.
+        let err = StoragePlanner::compile(&with_partition_fs("ROOT", "ntfs")).unwrap_err();
+        assert!(
+            err.iter().any(
+                |e| e.message == "Unsupported filesystem \"ntfs\" for partition #2 on /dev/sda"
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            crate::core::storage::DeviceStack::mkfs_command("ntfs", "/dev/sda2"),
+            None
+        );
+    }
+
+    #[test]
+    fn manual_plan_rejects_fat_as_root() {
+        let err = StoragePlanner::compile(&with_partition_fs("ROOT", "fat32")).unwrap_err();
+        assert!(
+            err.iter().any(|e| e
+                .message
+                .contains("cannot use fat32: it needs a Linux filesystem")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn manual_plan_formats_every_offered_filesystem_as_itself() {
+        for fs in ["btrfs", "ext2", "ext3", "ext4", "f2fs", "xfs"] {
+            let plan = StoragePlanner::compile(&with_partition_fs("ROOT", fs))
+                .unwrap_or_else(|e| panic!("{fs}: {e:?}"));
+            let joined = partition_cmds_joined(&plan.partition_commands());
+            assert!(joined.contains(&format!("mkfs.{fs} ")), "{fs}: {joined}");
+            if fs != "ext4" {
+                assert!(!joined.contains("mkfs.ext4"), "{fs}: {joined}");
+            }
+        }
+    }
+
     #[test]
     fn manual_plan_erases_whole_disk_even_when_wipe_disabled() {
         let mut state = make_manual_state();

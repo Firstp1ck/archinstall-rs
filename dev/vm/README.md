@@ -146,6 +146,7 @@ task owns it and whether it has been validated.
 | `target-in-use-refused` | F08: partition mounted at /media/data and a LUKS volume at /srv/secret on the target; Install must refuse (`expect_refusal`, no boot phase) | fix/misc | validated; pre-fix binaries ask to erase the disk |
 | `target-leftover-mnt-allowed` | F08 counterpart: a partition at /mnt and active swap on the target are cleaned up and the install boots; a zram swap outside the target stays on (`post_install_check`) | fix/misc | validated; pre-fix binaries turn the zram swap off |
 | `mnt-foreign-mount-refused` | F08: a tmpfs (not on the target) mounted at /mnt; Install must refuse instead of unmounting it | fix/misc | validated |
+| `manual-xfs-root-fat-data` | F11: manual ESP + xfs root + FAT32 data partition; each is created as chosen (no ext4 substitution) and boots without failed units | fix/misc | validated |
 | `credentials-special-chars` | F05: `$(…)`, `` ` ``, `\`, `"`, `'`, `:` in passwords, execution canary | F05 | validated (F05, 783b704) |
 
 ### Writing a scenario

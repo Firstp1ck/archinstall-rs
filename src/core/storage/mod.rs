@@ -239,7 +239,7 @@ impl DeviceStack {
         }
 
         if let Some(ref fs) = self.filesystem {
-            cmds.push(InstallCmd::shell(Self::mkfs_command(&fs.fstype, &current)));
+            cmds.push(Self::mkfs_or_fail(&fs.fstype, &current));
         }
 
         cmds
@@ -263,8 +263,11 @@ impl DeviceStack {
         }
     }
 
-    fn mkfs_command(fstype: &str, device: &str) -> String {
-        match fstype {
+    /// The command that creates `fstype` on `device`, or `None` for a filesystem the installer
+    /// cannot create. [`StoragePlan::validate`] rejects those, so an unknown name never turns
+    /// into a different filesystem.
+    pub(crate) fn mkfs_command(fstype: &str, device: &str) -> Option<String> {
+        Some(match fstype {
             "fat32" => format!("mkfs.fat -F 32 {device}"),
             "fat16" => format!("mkfs.fat -F 16 {device}"),
             "fat12" => format!("mkfs.fat -F 12 {device}"),
@@ -275,8 +278,15 @@ impl DeviceStack {
             "ext2" => format!("mkfs.ext2 -F {device}"),
             "xfs" => format!("mkfs.xfs -f {device}"),
             "f2fs" => format!("mkfs.f2fs -f {device}"),
-            _ => format!("mkfs.ext4 -F {device}"),
-        }
+            _ => return None,
+        })
+    }
+
+    /// [`Self::mkfs_command`], or a command that fails the install for an unsupported name.
+    fn mkfs_or_fail(fstype: &str, device: &str) -> InstallCmd {
+        InstallCmd::shell(Self::mkfs_command(fstype, device).unwrap_or_else(|| {
+            format!("echo 'Unsupported filesystem {fstype:?} for {device}' >&2; exit 1")
+        }))
     }
 }
 
@@ -482,29 +492,10 @@ impl StoragePlan {
                     part_path
                 };
 
-                match part.filesystem.fstype.as_str() {
-                    "fat32" => {
-                        cmds.push(InstallCmd::shell(format!("mkfs.fat -F 32 {format_target}")))
-                    }
-                    "fat16" => {
-                        cmds.push(InstallCmd::shell(format!("mkfs.fat -F 16 {format_target}")))
-                    }
-                    "fat12" => {
-                        cmds.push(InstallCmd::shell(format!("mkfs.fat -F 12 {format_target}")))
-                    }
-                    "linux-swap" => {
-                        cmds.push(InstallCmd::shell(format!("mkswap {format_target}")));
-                    }
-                    "btrfs" => {
-                        cmds.push(InstallCmd::shell(format!("mkfs.btrfs -f {format_target}")))
-                    }
-                    "ext4" => cmds.push(InstallCmd::shell(format!("mkfs.ext4 -F {format_target}"))),
-                    "ext3" => cmds.push(InstallCmd::shell(format!("mkfs.ext3 -F {format_target}"))),
-                    "ext2" => cmds.push(InstallCmd::shell(format!("mkfs.ext2 -F {format_target}"))),
-                    "xfs" => cmds.push(InstallCmd::shell(format!("mkfs.xfs -f {format_target}"))),
-                    "f2fs" => cmds.push(InstallCmd::shell(format!("mkfs.f2fs -f {format_target}"))),
-                    _ => cmds.push(InstallCmd::shell(format!("mkfs.ext4 -F {format_target}"))),
-                }
+                cmds.push(DeviceStack::mkfs_or_fail(
+                    &part.filesystem.fstype,
+                    &format_target,
+                ));
 
                 if !part.subvolumes.is_empty() && part.filesystem.fstype == "btrfs" {
                     cmds.push(InstallCmd::shell(format!("mount {format_target} /mnt")));
@@ -751,6 +742,32 @@ impl StoragePlan {
             errors.push(ValidationError {
                 message: "BIOS mode requires a BIOS boot partition or ESP".into(),
             });
+        }
+
+        for device in &self.devices {
+            for part in &device.partitions {
+                let fstype = part.filesystem.fstype.as_str();
+                if part.role == PartitionRole::Root
+                    && matches!(fstype, "fat12" | "fat16" | "fat32" | "linux-swap")
+                {
+                    errors.push(ValidationError {
+                        message: format!(
+                            "The root partition #{} on {} cannot use {fstype}: it needs a Linux \
+                             filesystem (btrfs, ext4, ext3, ext2, f2fs or xfs)",
+                            part.number, device.path
+                        ),
+                    });
+                } else if part.role != PartitionRole::BiosBoot
+                    && DeviceStack::mkfs_command(fstype, "").is_none()
+                {
+                    errors.push(ValidationError {
+                        message: format!(
+                            "Unsupported filesystem \"{}\" for partition #{} on {}",
+                            part.filesystem.fstype, part.number, device.path
+                        ),
+                    });
+                }
+            }
         }
 
         let mut mountpoints: Vec<&str> = Vec::new();

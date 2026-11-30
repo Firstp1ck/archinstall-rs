@@ -616,8 +616,11 @@ impl AppState {
         let fs = match self.manual_create_kind_index {
             0 => vec!["fat32", "fat16", "fat12"],
             1 => vec!["linux-swap"],
-            2 | 3 => vec![
-                "btrfs", "ext2", "ext3", "ext4", "f2fs", "fat12", "fat16", "fat32", "ntfs", "xfs",
+            // Root needs a Linux filesystem (permissions, symlinks). Every name here must have
+            // a `DeviceStack::mkfs_command`.
+            2 => vec!["btrfs", "ext2", "ext3", "ext4", "f2fs", "xfs"],
+            3 => vec![
+                "btrfs", "ext2", "ext3", "ext4", "f2fs", "fat12", "fat16", "fat32", "xfs",
             ],
             _ => vec!["ext4"],
         };
