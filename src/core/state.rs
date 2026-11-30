@@ -142,6 +142,9 @@ pub struct AppState {
     pub bootloader_index: usize,       // 0: systemd-boot, 1: grub, 2: efistub, 3: limine
     /// When `Some`, install code treats the host as UEFI or BIOS without probing `/sys/firmware/efi` (tests).
     pub firmware_uefi_override: Option<bool>,
+    /// `lsblk -J -o NAME,PATH,MOUNTPOINTS <disk>` output used instead of running lsblk when
+    /// checking whether the target disk is in use (tests only; `None` runs lsblk).
+    pub target_lsblk_override: Option<String>,
     /// Secure Boot status detected at startup (or forced in tests via override).
     pub secure_boot_enabled: bool,
     /// True when Secure Boot status was detected confidently.
@@ -522,6 +525,7 @@ impl AppState {
             bootloader_focus_index: 0,
             bootloader_index: 0,
             firmware_uefi_override: None,
+            target_lsblk_override: None,
             secure_boot_enabled: false,
             secure_boot_known: false,
             secure_boot_setup_mode: false,

@@ -741,7 +741,9 @@ def main() -> int:
         else:
             phase_install(run_dir, scenario, opts.binary.resolve(), opts.iso, timings)
             result["phases"]["install"] = "pass"
-        if not opts.install_only:
+        if scenario.get("install", {}).get("expect_refusal"):
+            result["phases"]["install"] = "pass (refused as expected)"
+        elif not opts.install_only:
             phase = "boot"
             phase_boot(run_dir, scenario, opts.wrong_password, timings, assertions)
             result["phases"]["boot"] = "pass"

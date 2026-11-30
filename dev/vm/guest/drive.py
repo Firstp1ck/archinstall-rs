@@ -527,12 +527,15 @@ class Driver:
         if user not in s:
             log(f"warning: username {user!r} not visible after adding (see screens)")
 
-    def start_install(self) -> None:
-        """Press [ Install ] and return once the installer reports install_running=true.
+    def start_install(self) -> bool:
+        """Press [ Install ]; True once the installer reports install_running=true.
 
         Confirms a disk-wipe popup if one opens (only ever the scenario's virtual disk) and
-        fails fast, with the installer's message, when it refuses to start.
+        fails fast, with the installer's message, when it refuses to start. With
+        `install.expect_refusal`, returns False when the screen shows that text, and fails
+        without confirming anything if the installer asks to erase or starts instead.
         """
+        expect_refusal = self.install.get("expect_refusal")
         debug_log = WORKDIR / "debug.log"
         offset = len(debug_log.read_bytes()) if debug_log.exists() else 0
         self.goto("Install")
@@ -548,13 +551,28 @@ class Driver:
             new = raw.decode(errors="replace")
             if "install_running changed false -> true" in new:
                 self.tui.snap("install-started")
-                return
+                if expect_refusal:
+                    raise DriveError(
+                        f"installer started although a refusal ({expect_refusal!r}) was expected"
+                    )
+                return True
             s = self.tui.screen()
+            # Popup text wraps between box borders; compare it as one line.
+            flat = " ".join(re.sub(r"[│─┌┐└┘]", " ", s).split())
+            if expect_refusal and expect_refusal in flat:
+                self.tui.snap("install-refused-as-expected")
+                return False
             if "start_install: rejected" in new or "Please complete the following" in s:
                 self.tui.snap("install-refused")
                 issues = [m.group(1).strip() for m in re.finditer(r"│\s*(- [^│]+)", s)]
                 raise DriveError(f"installer refused to start: {issues or 'see screens'}")
             yes = None if wipe_confirmed else wipe_yes_marker(s)
+            if yes and expect_refusal:
+                self.tui.snap("wipe-confirm-unexpected")
+                raise DriveError(
+                    f"installer asked to erase the disk although a refusal ({expect_refusal!r}) "
+                    "was expected"
+                )
             if yes:
                 self.tui.snap("wipe-confirm")
                 # No is preselected; move to the Yes row explicitly.
@@ -742,13 +760,16 @@ def main() -> int:
         drv.set_disk_encryption()
         drv.set_root_password()
         drv.add_user()
-        drv.start_install()
+        started = drv.start_install()
         timings["configure_s"] = round(time.monotonic() - t1, 1)
-        log(f"configuration via TUI done in {timings['configure_s']}s; installing")
-        t2 = time.monotonic()
-        drv.wait_install_done(install_timeout - (t2 - t0))
-        timings["installer_s"] = round(time.monotonic() - t2, 1)
-        post_install(results, drv.install)
+        if started:
+            log(f"configuration via TUI done in {timings['configure_s']}s; installing")
+            t2 = time.monotonic()
+            drv.wait_install_done(install_timeout - (t2 - t0))
+            timings["installer_s"] = round(time.monotonic() - t2, 1)
+            post_install(results, drv.install)
+        else:
+            log(f"installer refused as expected: {drv.install['expect_refusal']!r}")
         rc = 0
     except (DriveError, subprocess.TimeoutExpired) as e:
         log(f"FAILED: {e}")
@@ -758,7 +779,7 @@ def main() -> int:
         timings["guest_total_s"] = round(time.monotonic() - t0, 1)
         (results / "guest-timings.json").write_text(json.dumps(timings, indent=2) + "\n")
         log(f"timings: {timings}")
-    if rc == 0:
+    if rc == 0 and "expect_refusal" not in drv.install:
         # The host syncs and force-powers off afterwards, which also unmounts; a failure here
         # is logged for diagnosis rather than failing an otherwise complete install.
         um = subprocess.run(["umount", "-R", "/mnt"], capture_output=True, text=True)

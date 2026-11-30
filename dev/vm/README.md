@@ -143,6 +143,8 @@ task owns it and whether it has been validated.
 | `grub-efi-at-efi-premounted` | F04: pre-mounted, ESP at /efi, GRUB | F04 | validated (F04); pre-F04 binaries fail at `grub-mkconfig -o /efi/grub/grub.cfg` |
 | `sdboot-uki-at-efi-premounted` | F04: pre-mounted, ESP at /efi, systemd-boot + UKI (stays supported) | F04 | validated (F04) |
 | `desktop-copyiso-aur` | Xfce4 without a package map, Copy ISO network, lightdm, yay as the last install step | fix/misc | validated; pre-fix binaries fail at the resolv.conf link, then at `enable lightdm-gtk-greeter` |
+| `target-in-use-refused` | F08: partition mounted at /media/data and a LUKS volume at /srv/secret on the target; Install must refuse (`expect_refusal`, no boot phase) | fix/misc | validated; pre-fix binaries ask to erase the disk |
+| `target-leftover-mnt-allowed` | F08 counterpart: a partition at /mnt and active swap on the target are cleaned up and the install boots | fix/misc | validated |
 | `credentials-special-chars` | F05: `$(…)`, `` ` ``, `\`, `"`, `'`, `:` in passwords, execution canary | F05 | validated (F05, 783b704) |
 
 ### Writing a scenario
@@ -185,6 +187,10 @@ partitions = [
 # optional: fail the install if a file named <canary>* exists on the ISO or the target
 # (pair with $(touch${IFS}<canary>-x) inside passwords to detect shell execution)
 canary = "vmh-pwned"
+# optional: the install must be refused with a message containing this text (whitespace
+# collapsed); the run fails if the installer asks to erase the disk or starts, and no boot
+# phase runs
+expect_refusal = "is in use"
 # optional shell run as root in the ISO before the TUI starts (bash -euo pipefail)
 pre_install = '''
 parted -s /dev/vda mklabel gpt mkpart ESP fat32 1MiB 1025MiB set 1 esp on mkpart root ext4 1025MiB 100%

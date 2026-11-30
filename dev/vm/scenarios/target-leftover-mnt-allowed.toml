@@ -1,0 +1,23 @@
+# Safety counterpart of target-in-use-refused: leftovers of an earlier installer run on the
+# target (a partition mounted at /mnt and active swap) must not block the install, because the
+# Pre-cleanup section unmounts /mnt and turns swap off before partitioning.
+#
+# Owner: fix/misc follow-ups (F08). Status: see the README table.
+
+[scenario]
+base = "auto-btrfs-flat-sdboot"
+description = "Leftover /mnt mount and swap on the target are cleaned up, install proceeds"
+owner = "fix/misc"
+status = "validated"
+
+[install]
+disk_mode = "auto"
+target_disk = "/dev/vda"
+pre_install = '''
+parted -s /dev/vda mklabel gpt mkpart old ext4 1MiB 2049MiB mkpart oldswap linux-swap 2049MiB 3073MiB
+udevadm settle
+mkfs.ext4 -F -q /dev/vda1
+mount /dev/vda1 /mnt
+mkswap -q /dev/vda2
+swapon /dev/vda2
+'''

@@ -55,6 +55,46 @@ fn wipe_confirm_message(dev: &str, existing: usize) -> String {
     )
 }
 
+/// Mounts in an `lsblk -J -o NAME,PATH,MOUNTPOINTS` tree that the Pre-cleanup section does not
+/// remove, as `"<path> at <mountpoint>"`. Swap and mounts at or below `/mnt` are excluded.
+fn foreign_mounts(lsblk_json: &[u8]) -> Result<Vec<String>, String> {
+    fn walk(node: &serde_json::Value, out: &mut Vec<String>) {
+        let path = node.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+        let mountpoints = node.get("mountpoints").and_then(|v| v.as_array());
+        for mp in mountpoints.into_iter().flatten().filter_map(|v| v.as_str()) {
+            let cleaned_up = mp == "[SWAP]" || mp == "/mnt" || mp.starts_with("/mnt/");
+            if !cleaned_up {
+                out.push(format!("{path} at {mp}"));
+            }
+        }
+        for child in node
+            .get("children")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            walk(child, out);
+        }
+    }
+    let json: serde_json::Value =
+        serde_json::from_slice(lsblk_json).map_err(|e| format!("unreadable output: {e}"))?;
+    let devices = json
+        .get("blockdevices")
+        .and_then(|v| v.as_array())
+        .ok_or("no blockdevices in output")?;
+    if devices.is_empty() {
+        return Err("device not found".into());
+    }
+    if devices.iter().any(|d| d.get("mountpoints").is_none()) {
+        return Err("no MOUNTPOINTS column (util-linux too old?)".into());
+    }
+    let mut out = Vec::new();
+    for d in devices {
+        walk(d, &mut out);
+    }
+    Ok(out)
+}
+
 impl AppState {
     pub fn start_install(&mut self) {
         // Prevent starting a second install while one is already running
@@ -88,14 +128,12 @@ impl AppState {
                 // Checked before asking so the user is not asked to erase a disk the install
                 // would refuse anyway; select_target_and_run_prechecks repeats it after Yes.
                 if let Some(dev) = self.disks_selected_device.clone()
-                    && self.disk_has_mounted_partitions(&dev)
+                    && let Some(msg) = self.target_in_use(&dev)
                 {
                     self.debug_log(&format!(
-                        "start_install: mounted partitions on {dev}, not asking to erase"
+                        "start_install: target {dev} in use, not asking to erase"
                     ));
-                    self.open_info_popup(format!(
-                        "Device {dev} has mounted partitions. Unmount before proceeding."
-                    ));
+                    self.open_info_popup(msg);
                     return;
                 }
                 self.debug_log("start_install: waiting for whole-disk erase confirmation");
@@ -527,13 +565,11 @@ impl AppState {
             "select_target_and_run_prechecks: target='{target}'"
         ));
 
-        if self.disk_has_mounted_partitions(&target) {
+        if let Some(msg) = self.target_in_use(&target) {
             self.debug_log(&format!(
-                "select_target_and_run_prechecks: mounted partitions detected on {target}"
+                "select_target_and_run_prechecks: target {target} in use"
             ));
-            self.open_info_popup(format!(
-                "Device {target} has mounted partitions. Unmount before proceeding."
-            ));
+            self.open_info_popup(msg);
             return None;
         }
 
@@ -852,32 +888,42 @@ impl AppState {
 
     // Background thread streams logs into AppState via mpsc
 
-    fn disk_has_mounted_partitions(&self, dev: &str) -> bool {
-        let output = std::process::Command::new("lsblk")
-            .args(["-J", "-o", "PATH,MOUNTPOINT"])
-            .output();
-        if let Ok(out) = output
-            && out.status.success()
-            && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
-            && let Some(arr) = json.get("blockdevices").and_then(|v| v.as_array())
-        {
-            for d in arr {
-                let path = d.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                if !path.starts_with(dev) {
-                    continue;
-                }
-                if let Some(children) = d.get("children").and_then(|v| v.as_array()) {
-                    for ch in children {
-                        let p = ch.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                        let mp = ch.get("mountpoint").and_then(|v| v.as_str()).unwrap_or("");
-                        if p.starts_with(dev) && !mp.is_empty() {
-                            return true;
-                        }
+    /// Why `dev` must not be erased, or `None` when nothing on it is in use.
+    ///
+    /// Walks the whole block tree below the disk (partitions, LUKS, LVM, RAID) and refuses on
+    /// any mount outside `/mnt` and when the probe fails. Mounts at or below `/mnt` and swap are
+    /// left to the Pre-cleanup section, which unmounts `/mnt` and turns swap off, so rerunning
+    /// after a failed install still works.
+    fn target_in_use(&self, dev: &str) -> Option<String> {
+        let json = match &self.target_lsblk_override {
+            Some(json) => Ok(json.clone().into_bytes()),
+            None => std::process::Command::new("lsblk")
+                .args(["-J", "-o", "NAME,PATH,MOUNTPOINTS", "--", dev])
+                .output()
+                .map_err(|e| e.to_string())
+                .and_then(|out| {
+                    if out.status.success() {
+                        Ok(out.stdout)
+                    } else {
+                        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
                     }
-                }
+                }),
+        };
+        let mounts = json.and_then(|bytes| foreign_mounts(&bytes));
+        match mounts {
+            Ok(mounts) if mounts.is_empty() => None,
+            Ok(mounts) => Some(format!(
+                "Device {dev} is in use: {}. Unmount it before installing.",
+                mounts.join(", ")
+            )),
+            Err(e) => {
+                self.debug_log(&format!("target_in_use: lsblk failed for {dev}: {e}"));
+                Some(format!(
+                    "Could not check whether {dev} is in use (lsblk failed: {e}). Installing \
+                     would erase it, so the install is stopped."
+                ))
             }
         }
-        false
     }
 
     pub(crate) fn is_uefi(&self) -> bool {
@@ -1325,10 +1371,89 @@ mod tests {
         ));
     }
 
+    /// `lsblk -J -o NAME,PATH,MOUNTPOINTS` output for the test disk with `children`.
+    fn lsblk_tree(children: &str) -> String {
+        format!(
+            r#"{{"blockdevices": [{{"name": "archinstall-rs-test-disk",
+                "path": "/dev/archinstall-rs-test-disk", "mountpoints": [null],
+                "children": {children}}}]}}"#
+        )
+    }
+
+    #[test]
+    fn foreign_mounts_finds_partitions_and_nested_layers_but_not_cleanup_targets() {
+        let tree = lsblk_tree(
+            r#"[
+              {"name": "vda1", "path": "/dev/vda1", "mountpoints": ["/media/data"]},
+              {"name": "vda2", "path": "/dev/vda2", "mountpoints": [null],
+               "children": [{"name": "secret", "path": "/dev/mapper/secret",
+                             "mountpoints": ["/srv/a", "/srv/b"]}]},
+              {"name": "vda3", "path": "/dev/vda3", "mountpoints": ["/mnt", "/mnt/boot"]},
+              {"name": "vda4", "path": "/dev/vda4", "mountpoints": ["[SWAP]"]},
+              {"name": "vda5", "path": "/dev/vda5", "mountpoints": ["/mntx"]}
+            ]"#,
+        );
+        assert_eq!(
+            super::foreign_mounts(tree.as_bytes()).unwrap(),
+            [
+                "/dev/vda1 at /media/data",
+                "/dev/mapper/secret at /srv/a",
+                "/dev/mapper/secret at /srv/b",
+                "/dev/vda5 at /mntx",
+            ]
+        );
+        assert_eq!(
+            super::foreign_mounts(lsblk_tree("[]").as_bytes()).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn foreign_mounts_fails_closed_on_unusable_output() {
+        assert!(super::foreign_mounts(b"not json").is_err());
+        assert!(super::foreign_mounts(br#"{"blockdevices": []}"#).is_err());
+        // Without NAME, lsblk prints a flat list; without MOUNTPOINTS nothing can be checked.
+        assert!(
+            super::foreign_mounts(
+                br#"{"blockdevices": [{"path": "/dev/vda", "mountpoint": null}]}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn start_install_refuses_a_target_with_a_mounted_partition() {
+        let mut state = ready_auto_state();
+        state.target_lsblk_override = Some(lsblk_tree(
+            r#"[{"name": "x1", "path": "/dev/archinstall-rs-test-disk1",
+                 "mountpoints": ["/media/data"]}]"#,
+        ));
+        state.start_install();
+        assert_eq!(state.popup_kind, Some(crate::core::types::PopupKind::Info));
+        let popup = state.popup_items.join("\n");
+        assert!(
+            popup.contains("is in use: /dev/archinstall-rs-test-disk1 at /media/data"),
+            "{popup}"
+        );
+        assert!(!state.install_running);
+    }
+
+    #[test]
+    fn start_install_refuses_when_the_target_cannot_be_probed() {
+        let mut state = ready_auto_state();
+        // Real lsblk on a path that does not exist exits with an error.
+        state.target_lsblk_override = None;
+        state.start_install();
+        assert_eq!(state.popup_kind, Some(crate::core::types::PopupKind::Info));
+        let popup = state.popup_items.join("\n");
+        assert!(popup.contains("Could not check whether"), "{popup}");
+        assert!(!state.install_running);
+    }
+
     fn ready_auto_state() -> AppState {
         let mut state = AppState::new(true);
-        // A path lsblk never reports keeps the mounted-partition precheck host-independent.
         state.disks_selected_device = Some("/dev/archinstall-rs-test-disk".into());
+        state.target_lsblk_override = Some(lsblk_tree(r#"[]"#));
         state.experience_mode_index = 1;
         state.hostname_value = "host".into();
         state.root_password = "pw".into();
