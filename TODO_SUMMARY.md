@@ -143,7 +143,7 @@ Follow-ups found while doing them, and their status on `fix/misc`:
 | Best-effort auto layout supports btrfs only | Open (feature, not a defect). |
 | Manual "rest of disk" ROOT size can end past the device | Already fixed before this pass. |
 | zram and RAM disks offered as targets | Fixed in `69954f2`. |
-| GRUB with an encrypted `/boot` | Open: no VM scenario covers it yet. |
+| GRUB with an encrypted `/boot` | Fixed in `cc373c8`. Best-effort on BIOS with LUKS puts `/boot` inside the LUKS2 root (manual mode cannot encrypt, pre-mounted is F10), and `grub-install` refused it after the disk was erased. GRUB now gets `GRUB_ENABLE_CRYPTODISK=y`; GRUB 2.16 unlocks the default Argon2id keyslot, so no PBKDF2 fallback is needed. VM: `bios-grub-luks-encrypted-boot` passes; the pre-fix binary stops at `grub-install`. Not covered: Limine on BIOS with the same layout. |
 | Encrypted GRUB `OPTS=$(…)` lacks `\|\| exit 1` | Already fixed before this pass. |
 | `findmnt`/`blkid`/`cryptsetup` failures in the options snippet exit 0 | Already fixed; executed-writer test added with the pre-mounted seam (see below). |
 | No VM scenario boots EFISTUB without UKI | Already covered by `efistub-no-uki`. |
