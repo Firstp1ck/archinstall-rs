@@ -83,6 +83,18 @@ pub fn parse_dns_list(value: &str) -> Result<Vec<IpAddr>, String> {
         .collect()
 }
 
+/// A Linux interface name: 1 to 15 characters of letters, digits, `_`, `.` and `-`, and not
+/// `.` or `..`. The name becomes part of a networkd file name.
+pub fn interface_name_error(name: &str) -> Option<String> {
+    let valid = (1..=15).contains(&name.len())
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+    (!valid).then(|| format!("'{name}' is not a valid interface name."))
+}
+
 /// The first problem with the manual interface list, for the install gate.
 pub fn manual_configs_error(configs: &[NetworkInterfaceConfig]) -> Option<String> {
     if configs.is_empty() {
@@ -94,6 +106,9 @@ pub fn manual_configs_error(configs: &[NetworkInterfaceConfig]) -> Option<String
     }
     for (i, config) in configs.iter().enumerate() {
         let name = &config.interface;
+        if let Some(e) = interface_name_error(name) {
+            return Some(format!("Network: {e}"));
+        }
         if configs[..i].iter().any(|c| &c.interface == name) {
             return Some(format!(
                 "Network: interface {name} is configured more than once."
@@ -183,6 +198,15 @@ mod tests {
             ip_cidr: Some(cidr.into()),
             gateway: Some("10.0.0.1".into()),
             dns: Some("1.1.1.1,9.9.9.9".into()),
+        }
+    }
+
+    #[test]
+    fn interface_names_cannot_leave_the_network_directory() {
+        assert_eq!(interface_name_error("enp0s31f6"), None);
+        assert_eq!(interface_name_error("wlan0.100"), None);
+        for bad in ["", ".", "..", "../etc", "a b", "averyveryverylong0"] {
+            assert!(interface_name_error(bad).is_some(), "{bad:?} was accepted");
         }
     }
 

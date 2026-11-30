@@ -5,7 +5,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 use crate::app::{
-    AdditionalPackage, AppState, CustomRepo, RepoSignOption, RepoSignature, UserAccount,
+    AdditionalPackage, AppState, CustomRepo, NetworkConfigMode, NetworkInterfaceConfig,
+    RepoSignOption, RepoSignature, UserAccount,
 };
 
 use super::types::*;
@@ -301,6 +302,26 @@ impl AppState {
                     1 => "Manual".into(),
                     _ => "NetworkManager".into(),
                 },
+                interfaces: self
+                    .network_configs
+                    .iter()
+                    .map(|c| ConfigNetworkInterface {
+                        name: c.interface.clone(),
+                        mode: match c.mode {
+                            NetworkConfigMode::Dhcp => "DHCP".into(),
+                            NetworkConfigMode::Static => "Static".into(),
+                        },
+                        address: c.ip_cidr.clone(),
+                        gateway: c.gateway.clone(),
+                        dns: c
+                            .dns
+                            .iter()
+                            .flat_map(|d| d.split(','))
+                            .map(|d| d.trim().to_string())
+                            .filter(|d| !d.is_empty())
+                            .collect(),
+                    })
+                    .collect(),
             },
             additional_packages,
         }
@@ -819,6 +840,39 @@ impl AppState {
             &["CopyISO", "Manual", "NetworkManager"],
             2,
         );
+        // The interface list is replaced, never merged with an earlier load's.
+        self.network_configs.clear();
+        for iface in cfg.network.interfaces {
+            let mode = match iface.mode.as_str() {
+                "DHCP" => NetworkConfigMode::Dhcp,
+                "Static" => NetworkConfigMode::Static,
+                other => {
+                    self.last_load_warnings.push(format!(
+                        "Network: interface '{}' mode '{other}' is not known; skipped.",
+                        iface.name
+                    ));
+                    continue;
+                }
+            };
+            let dns = iface.dns.join(",");
+            self.network_configs.push(NetworkInterfaceConfig {
+                interface: iface.name,
+                mode,
+                ip_cidr: iface.address.filter(|a| !a.is_empty()),
+                gateway: iface.gateway.filter(|g| !g.is_empty()),
+                dns: (!dns.is_empty()).then_some(dns),
+            });
+        }
+        if self.network_mode_index == 1 {
+            if self.network_configs.is_empty() {
+                self.last_load_missing_sections
+                    .push("Network: interfaces".into());
+            } else if let Some(e) =
+                crate::core::network_input::manual_configs_error(&self.network_configs)
+            {
+                self.last_load_warnings.push(e);
+            }
+        }
 
         // Additional packages
         self.additional_packages = cfg
@@ -880,6 +934,9 @@ mod tests {
         app.locale_language_options = vec!["de_DE.UTF-8".into(), "en_US.UTF-8".into()];
         app.locale_encoding_options = vec!["ISO-8859-1".into(), "UTF-8".into()];
         app.locales_loaded = true;
+        app.keyboard_layout_index = 1;
+        app.locale_language_index = 1;
+        app.locale_encoding_index = 1;
         app.mirrors_regions_options = vec![
             "Germany                DE   120".into(),
             "United States          US   186".into(),
@@ -1049,6 +1106,95 @@ mode = "iwd"
                 app.last_load_missing_sections
             );
         }
+    }
+
+    #[test]
+    fn manual_interfaces_round_trip_and_replace_earlier_ones() {
+        use crate::app::{NetworkConfigMode, NetworkInterfaceConfig};
+        let mut app = state_with_fixed_options();
+        app.network_mode_index = 1;
+        app.network_configs = vec![
+            NetworkInterfaceConfig {
+                interface: "ens3".into(),
+                mode: NetworkConfigMode::Static,
+                ip_cidr: Some("10.0.2.15/24".into()),
+                gateway: Some("10.0.2.2".into()),
+                dns: Some("10.0.2.3,1.0.0.1".into()),
+            },
+            NetworkInterfaceConfig {
+                interface: "ens4".into(),
+                mode: NetworkConfigMode::Dhcp,
+                ip_cidr: None,
+                gateway: None,
+                dns: None,
+            },
+        ];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("archinstall-rs.config.toml");
+        app.save_config_to(&path).expect("save");
+
+        let mut loaded = state_with_fixed_options();
+        loaded.network_configs.push(NetworkInterfaceConfig {
+            interface: "stale0".into(),
+            mode: NetworkConfigMode::Dhcp,
+            ip_cidr: None,
+            gateway: None,
+            dns: None,
+        });
+        loaded.load_config_from_path(&path).expect("load");
+        assert!(
+            loaded.last_load_warnings.is_empty(),
+            "{:?}",
+            loaded.last_load_warnings
+        );
+        assert_eq!(loaded.network_mode_index, 1);
+        let summary: Vec<_> = loaded
+            .network_configs
+            .iter()
+            .map(|c| {
+                (
+                    c.interface.as_str(),
+                    matches!(c.mode, NetworkConfigMode::Static),
+                    c.ip_cidr.as_deref(),
+                    c.gateway.as_deref(),
+                    c.dns.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (
+                    "ens3",
+                    true,
+                    Some("10.0.2.15/24"),
+                    Some("10.0.2.2"),
+                    Some("10.0.2.3,1.0.0.1")
+                ),
+                ("ens4", false, None, None, None),
+            ]
+        );
+
+        load(&mut loaded, "[network]\nmode = \"Manual\"\n");
+        assert!(loaded.network_configs.is_empty());
+        assert!(
+            loaded
+                .last_load_missing_sections
+                .iter()
+                .any(|s| s == "Network: interfaces")
+        );
+        load(
+            &mut loaded,
+            "[network]\nmode = \"Manual\"\n[[network.interfaces]]\nname = \"../x\"\nmode = \"DHCP\"\n",
+        );
+        assert!(
+            loaded
+                .last_load_warnings
+                .iter()
+                .any(|w| w.contains("interface name")),
+            "{:?}",
+            loaded.last_load_warnings
+        );
     }
 
     #[test]

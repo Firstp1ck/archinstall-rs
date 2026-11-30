@@ -99,6 +99,19 @@ pub struct ConfigUnifiedKernelImages {
 #[serde(default)]
 pub struct ConfigNetwork {
     pub mode: String, // "CopyISO" | "Manual" | "NetworkManager"
+    /// The interfaces of Manual mode; other modes ignore them.
+    pub interfaces: Vec<ConfigNetworkInterface>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ConfigNetworkInterface {
+    pub name: String,
+    pub mode: String, // "DHCP" | "Static"
+    /// Static only: IPv4 address with prefix length, such as `192.168.1.10/24`.
+    pub address: Option<String>,
+    pub gateway: Option<String>,
+    pub dns: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]

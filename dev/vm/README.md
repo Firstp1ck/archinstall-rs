@@ -158,6 +158,7 @@ task owns it and whether it has been validated.
 | `locale-encoding-mismatch-refused` | F27: de_DE.UTF-8 with ISO-8859-1 is refused before the disk is touched | fix/misc | validated; pre-fix binaries ask to erase the disk |
 | `mirrors-regions-by-name` | F25: regions saved as a country name or as an old row with a stale count both reach reflector; an unknown audio kind uses the session default (pipewire) | fix/misc | validated; pre-fix binaries ignore both regions |
 | `mirrors-custom-server-only` | F33: a custom server without a region installs, and the target's mirrorlist is that server | fix/misc | validated; pre-fix binaries refuse without a region |
+| `network-manual-static` | F34, F36: a saved Manual interface (10.0.2.15/24 via 10.0.2.2, DNS 10.0.2.3 and 1.0.0.1) is loaded and the installed system comes up with exactly that address, route and DNS | fix/misc | validated; pre-fix binaries install no network configuration |
 | `credentials-special-chars` | F05, F22: `$(…)`, `` ` ``, `\`, `"`, `'`, `:`, `q`, `/` and spaces in passwords, execution canary | F05, F22 | validated |
 
 ### Writing a scenario
