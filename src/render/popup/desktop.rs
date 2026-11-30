@@ -272,7 +272,7 @@ pub fn draw(frame: &mut Frame, app: &mut AppState, area: Rect) {
     ];
     let default_lm: Option<&str> = match selected_label.as_str() {
         "GNOME" => Some("gdm"),
-        "KDE Plasma" | "Hyprland" | "Cutefish" | "Lxqt" => Some("sddm"),
+        "KDE Plasma" | "Hyprland" | "Lxqt" => Some("sddm"),
         "Budgie" => Some("lightdm-slick-greeter"),
         "Bspwm" | "Cinnamon" | "Deepin" | "Enlightenment" | "Mate" | "Qtile" | "Sway" | "Xfce4"
         | "i3-wm" => Some("lightdm-gtk-greeter"),

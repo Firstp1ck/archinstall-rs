@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::common::env_packages::get_env_packages;
+use crate::common::env_packages::{get_env_packages, get_server_packages, get_xorg_packages};
 use crate::core::state::AppState;
 
 /// Experience type name (desktop environment, server or Xorg type) to its packages.
@@ -42,11 +42,10 @@ impl ExperienceMode {
 /// - Server: server types with their package sets, graphics drivers.
 /// - Xorg: Xorg types with their package sets, graphics drivers.
 ///
-/// Package maps hold only the active types. A desktop environment without a
-/// stored set (its package pane was never shown, or a config omitted it) maps to
-/// the pane's defaults from [`get_env_packages`]; a stored set, even an empty
-/// one, is the user's choice. Server and Xorg types seed their set when
-/// toggled, so a missing set maps to an empty one.
+/// Package maps hold only the active types. A type without a stored set (its
+/// package pane was never shown, or a config omitted it) maps to the pane's
+/// defaults from `common::env_packages`; a stored set, even an empty one, is the
+/// user's choice.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveProfile {
     pub mode: ExperienceMode,
@@ -73,11 +72,8 @@ fn active_types(
         .collect()
 }
 
-fn desktop_defaults(env: &str) -> BTreeSet<String> {
-    get_env_packages(env)
-        .into_iter()
-        .map(str::to_string)
-        .collect()
+fn defaults_from(list: fn(&str) -> Vec<&'static str>) -> impl Fn(&str) -> BTreeSet<String> {
+    move |name| list(name).into_iter().map(str::to_string).collect()
 }
 
 impl ActiveProfile {
@@ -97,7 +93,7 @@ impl ActiveProfile {
                 profile.desktop_envs = active_types(
                     &state.selected_desktop_envs,
                     &state.selected_env_packages,
-                    desktop_defaults,
+                    defaults_from(get_env_packages),
                 );
                 profile.login_manager = state
                     .selected_login_manager
@@ -113,14 +109,14 @@ impl ActiveProfile {
                 profile.server_types = active_types(
                     &state.selected_server_types,
                     &state.selected_server_packages,
-                    |_| BTreeSet::new(),
+                    defaults_from(get_server_packages),
                 );
             }
             ExperienceMode::Xorg => {
                 profile.xorg_types = active_types(
                     &state.selected_xorg_types,
                     &state.selected_xorg_packages,
-                    |_| BTreeSet::new(),
+                    defaults_from(get_xorg_packages),
                 );
             }
         }
@@ -188,6 +184,24 @@ mod tests {
             assert!(packages.contains(pkg), "missing {pkg}: {packages:?}");
         }
         assert!(packages.contains("xfce4"), "{packages:?}");
+    }
+
+    #[test]
+    fn server_and_xorg_without_a_stored_set_install_the_pane_defaults() {
+        let mut state = AppState::new(true);
+        state.experience_mode_index = 2;
+        state.selected_server_types = ["Cockpit".to_string()].into_iter().collect();
+        state.selected_server_packages.clear();
+        let packages = ActiveProfile::from_state(&state).packages();
+        for pkg in ["cockpit", "packagekit", "udisks2"] {
+            assert!(packages.contains(pkg), "missing {pkg}: {packages:?}");
+        }
+
+        state.experience_mode_index = 3;
+        state.selected_xorg_types = ["Xorg".to_string()].into_iter().collect();
+        state.selected_xorg_packages.clear();
+        let packages = ActiveProfile::from_state(&state).packages();
+        assert!(packages.contains("xorg-server"), "{packages:?}");
     }
 
     #[test]

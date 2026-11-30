@@ -283,7 +283,6 @@ impl AppState {
             "Bspwm".into(),
             "Budgie".into(),
             "Cinnamon".into(),
-            "Cutefish".into(),
             "Deepin".into(),
             "Enlightenment".into(),
             "GNOME".into(),

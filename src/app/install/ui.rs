@@ -247,25 +247,9 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         )));
-        use crate::app::install::packages;
-        push_type_package_lines(
-            &mut exp_pkg_sec,
-            &profile.desktop_envs,
-            &app.selected_env_packages,
-            packages::env_default_packages,
-        );
-        push_type_package_lines(
-            &mut exp_pkg_sec,
-            &profile.server_types,
-            &app.selected_server_packages,
-            packages::server_default_packages,
-        );
-        push_type_package_lines(
-            &mut exp_pkg_sec,
-            &profile.xorg_types,
-            &app.selected_xorg_packages,
-            packages::xorg_default_packages,
-        );
+        push_type_package_lines(&mut exp_pkg_sec, &profile.desktop_envs);
+        push_type_package_lines(&mut exp_pkg_sec, &profile.server_types);
+        push_type_package_lines(&mut exp_pkg_sec, &profile.xorg_types);
         sections.push(("Experience Mode".into(), exp_pkg_sec));
 
         if !profile.graphic_drivers.is_empty() {
@@ -570,23 +554,12 @@ fn push_section_lines(sections: &mut Vec<(String, Vec<Line>)>, name: &str, items
 /// Lists each active type with its packages. A type with no stored set shows
 /// the `packages.rs` defaults even though pacstrap installs nothing for it; that
 /// display gap predates the active-profile helper and is tracked separately.
-fn push_type_package_lines(
-    out: &mut Vec<Line>,
-    active: &TypePackages,
-    stored: &TypePackages,
-    defaults: fn(&str) -> Vec<&'static str>,
-) {
+fn push_type_package_lines(out: &mut Vec<Line>, active: &TypePackages) {
     if active.is_empty() {
         return;
     }
     for (name, set) in active {
-        let pkgs: Vec<String> = if stored.contains_key(name) {
-            set.iter().cloned().collect()
-        } else {
-            let mut d: Vec<String> = defaults(name).into_iter().map(String::from).collect();
-            d.sort_unstable();
-            d
-        };
+        let pkgs: Vec<&str> = set.iter().map(String::as_str).collect();
         out.push(Line::from(format!(
             "- {} ({}): {}",
             name,

@@ -249,7 +249,7 @@ pub(crate) fn handle_space(app: &mut AppState) -> bool {
                         {
                             let default_lm: Option<&str> = match first_env.as_str() {
                                 "GNOME" => Some("gdm"),
-                                "KDE Plasma" | "Hyprland" | "Cutefish" | "Lxqt" => Some("sddm"),
+                                "KDE Plasma" | "Hyprland" | "Lxqt" => Some("sddm"),
                                 "Budgie" => Some("lightdm-slick-greeter"),
                                 "Bspwm" | "Cinnamon" | "Deepin" | "Enlightenment" | "Mate"
                                 | "Qtile" | "Sway" | "Xfce4" | "i3-wm" => {
@@ -265,7 +265,7 @@ pub(crate) fn handle_space(app: &mut AppState) -> bool {
                     if !app.login_manager_user_set && app.selected_login_manager.is_none() {
                         let default_lm: Option<&str> = match name.as_str() {
                             "GNOME" => Some("gdm"),
-                            "KDE Plasma" | "Hyprland" | "Cutefish" | "Lxqt" => Some("sddm"),
+                            "KDE Plasma" | "Hyprland" | "Lxqt" => Some("sddm"),
                             "Budgie" => Some("lightdm-slick-greeter"),
                             "Bspwm" | "Cinnamon" | "Deepin" | "Enlightenment" | "Mate"
                             | "Qtile" | "Sway" | "Xfce4" | "i3-wm" => Some("lightdm-gtk-greeter"),
@@ -416,18 +416,7 @@ pub(crate) fn handle_space(app: &mut AppState) -> bool {
             if let Some(&global_idx) = app.popup_visible_indices.get(app.popup_selected_visible)
                 && let Some(name) = app.popup_items.get(global_idx)
             {
-                let defaults: Vec<&str> = match name.as_str() {
-                    "Cockpit" => vec!["cockpit", "packagekit", "udisk2"],
-                    "Docker" => vec!["docker"],
-                    "Lighttpd" => vec!["lighttpd"],
-                    "Mariadb" => vec!["mariadb"],
-                    "Nginx" => vec!["nginx"],
-                    "Postgresql" => vec!["postgresql"],
-                    "Tomcat" => vec!["tomcat10"],
-                    "httpd" => vec!["apache"],
-                    "sshd" => vec!["openssh"],
-                    _ => Vec::new(),
-                };
+                let defaults = crate::common::env_packages::get_server_packages(name);
                 if app.popup_packages_focus {
                     let set = app
                         .selected_server_packages
@@ -593,10 +582,7 @@ pub(crate) fn handle_space(app: &mut AppState) -> bool {
                 app.popup_visible_indices.get(app.popup_selected_visible)
                 && let Some(name) = app.popup_items.get(global_idx)
             {
-                let defaults: Vec<&str> = match name.as_str() {
-                    "Xorg" => vec!["xorg-server"],
-                    _ => Vec::new(),
-                };
+                let defaults = crate::common::env_packages::get_xorg_packages(name);
                 if app.popup_packages_focus {
                     let set = app
                         .selected_xorg_packages

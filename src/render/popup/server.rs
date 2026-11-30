@@ -55,18 +55,7 @@ pub fn draw(frame: &mut Frame, app: &mut AppState, area: Rect) {
     } else {
         String::new()
     };
-    let pkgs: Vec<&str> = match selected_label.as_str() {
-        "Cockpit" => vec!["cockpit", "packagekit", "udisk2"],
-        "Docker" => vec!["docker"],
-        "Lighttpd" => vec!["lighttpd"],
-        "Mariadb" => vec!["mariadb"],
-        "Nginx" => vec!["nginx"],
-        "Postgresql" => vec!["postgresql"],
-        "Tomcat" => vec!["tomcat10"],
-        "httpd" => vec!["apache"],
-        "sshd" => vec!["openssh"],
-        _ => Vec::new(),
-    };
+    let pkgs = crate::common::env_packages::get_server_packages(&selected_label);
     if !selected_label.is_empty() {
         let set = app
             .selected_server_packages

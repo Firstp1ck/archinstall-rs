@@ -131,7 +131,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
         let default_for_env = |env: &str| -> Option<&'static str> {
             match env {
                 "GNOME" => Some("gdm"),
-                "KDE Plasma" | "Hyprland" | "Cutefish" | "Lxqt" => Some("sddm"),
+                "KDE Plasma" | "Hyprland" | "Lxqt" => Some("sddm"),
                 "Budgie" => Some("lightdm-slick-greeter"),
                 "Bspwm" | "Cinnamon" | "Deepin" | "Enlightenment" | "Mate" | "Qtile" | "Sway"
                 | "Xfce4" | "i3-wm" => Some("lightdm-gtk-greeter"),
