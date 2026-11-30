@@ -145,6 +145,9 @@ pub struct AppState {
     /// `lsblk -J -o NAME,PATH,MOUNTPOINTS <disk>` output used instead of running lsblk when
     /// checking whether the target disk is in use (tests only; `None` runs lsblk).
     pub target_lsblk_override: Option<String>,
+    /// `findmnt -rn -o SOURCE,TARGET` output used instead of running findmnt in the same check
+    /// (tests only; `None` runs findmnt).
+    pub mnt_findmnt_override: Option<String>,
     /// Secure Boot status detected at startup (or forced in tests via override).
     pub secure_boot_enabled: bool,
     /// True when Secure Boot status was detected confidently.
@@ -526,6 +529,7 @@ impl AppState {
             bootloader_index: 0,
             firmware_uefi_override: None,
             target_lsblk_override: None,
+            mnt_findmnt_override: None,
             secure_boot_enabled: false,
             secure_boot_known: false,
             secure_boot_setup_mode: false,

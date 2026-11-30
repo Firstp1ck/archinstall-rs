@@ -55,11 +55,19 @@ fn wipe_confirm_message(dev: &str, existing: usize) -> String {
     )
 }
 
-/// Mounts in an `lsblk -J -o NAME,PATH,MOUNTPOINTS` tree that the Pre-cleanup section does not
-/// remove, as `"<path> at <mountpoint>"`. Swap and mounts at or below `/mnt` are excluded.
-fn foreign_mounts(lsblk_json: &[u8]) -> Result<Vec<String>, String> {
-    fn walk(node: &serde_json::Value, out: &mut Vec<String>) {
+/// The target disk's block tree from `lsblk -J -o NAME,PATH,MOUNTPOINTS <disk>`.
+struct TargetTree {
+    /// Mounts that the Pre-cleanup section does not remove, as `"<path> at <mountpoint>"`.
+    /// Swap and mounts at or below `/mnt` are excluded.
+    foreign: Vec<String>,
+    /// Every device path in the tree (disk, partitions, LUKS/LVM/RAID layers).
+    paths: Vec<String>,
+}
+
+fn target_tree(lsblk_json: &[u8]) -> Result<TargetTree, String> {
+    fn walk(node: &serde_json::Value, out: &mut Vec<String>, paths: &mut Vec<String>) {
         let path = node.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+        paths.push(path.to_string());
         let mountpoints = node.get("mountpoints").and_then(|v| v.as_array());
         for mp in mountpoints.into_iter().flatten().filter_map(|v| v.as_str()) {
             let cleaned_up = mp == "[SWAP]" || mp == "/mnt" || mp.starts_with("/mnt/");
@@ -73,7 +81,7 @@ fn foreign_mounts(lsblk_json: &[u8]) -> Result<Vec<String>, String> {
             .into_iter()
             .flatten()
         {
-            walk(child, out);
+            walk(child, out, paths);
         }
     }
     let json: serde_json::Value =
@@ -88,11 +96,40 @@ fn foreign_mounts(lsblk_json: &[u8]) -> Result<Vec<String>, String> {
     if devices.iter().any(|d| d.get("mountpoints").is_none()) {
         return Err("no MOUNTPOINTS column (util-linux too old?)".into());
     }
-    let mut out = Vec::new();
+    let mut tree = TargetTree {
+        foreign: Vec::new(),
+        paths: Vec::new(),
+    };
     for d in devices {
-        walk(d, &mut out);
+        walk(d, &mut tree.foreign, &mut tree.paths);
     }
-    Ok(out)
+    Ok(tree)
+}
+
+/// Mounts at or below `/mnt` whose source is not in `target_paths`, from
+/// `findmnt -rn -o SOURCE,TARGET` output. Pre-cleanup runs `umount -R /mnt`, so anything else
+/// mounted there would be unmounted or have the new system mounted over it.
+fn other_mounts_under_mnt(findmnt_out: &str, target_paths: &[String]) -> Vec<String> {
+    findmnt_out
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(_, target)| *target == "/mnt" || target.starts_with("/mnt/"))
+        .filter(|(source, _)| {
+            // btrfs sources carry the subvolume: /dev/vda2[/@]
+            let device = source.split('[').next().unwrap_or(source);
+            !target_paths.iter().any(|p| p == device)
+        })
+        .map(|(source, target)| format!("{source} at {target}"))
+        .collect()
+}
+
+/// Turn off swap on the target disk's block tree only.
+fn target_swapoff_cmd(target: &str) -> String {
+    format!(
+        "lsblk -nrpo PATH,MOUNTPOINTS -- '{}' | awk '$2 == \"[SWAP]\" {{print $1}}' \
+         | while read -r dev; do swapoff \"$dev\"; done",
+        target.replace('\'', "'\\''")
+    )
 }
 
 impl AppState {
@@ -781,8 +818,11 @@ impl AppState {
         // Pre-cleanup to avoid device busy if re-running installer or previous mounts exist.
         // Skip for pre-mounted mode — the user's mounts must stay intact.
         if storage_plan.mode != crate::core::storage::StorageMode::PreMounted {
+            // Only the target's swap: the live system's own swap (zram on the ISO) stays on.
+            // The precheck refused anything not on the target under /mnt, so this unmount
+            // only removes leftovers of an earlier run.
             let mut cleanup_cmds = vec![
-                InstallCmd::shell("swapoff -a || true"),
+                InstallCmd::shell(target_swapoff_cmd(target)),
                 InstallCmd::shell("umount -R /mnt 2>/dev/null || true"),
             ];
             // Close any stale LUKS mappings from a previous installer run
@@ -891,9 +931,9 @@ impl AppState {
     /// Why `dev` must not be erased, or `None` when nothing on it is in use.
     ///
     /// Walks the whole block tree below the disk (partitions, LUKS, LVM, RAID) and refuses on
-    /// any mount outside `/mnt` and when the probe fails. Mounts at or below `/mnt` and swap are
-    /// left to the Pre-cleanup section, which unmounts `/mnt` and turns swap off, so rerunning
-    /// after a failed install still works.
+    /// any mount outside `/mnt`, on anything from another device mounted at or below `/mnt`,
+    /// and when a probe fails. The target's own mounts under `/mnt` and its swap are left to
+    /// the Pre-cleanup section, so rerunning after a failed install still works.
     fn target_in_use(&self, dev: &str) -> Option<String> {
         let json = match &self.target_lsblk_override {
             Some(json) => Ok(json.clone().into_bytes()),
@@ -909,18 +949,40 @@ impl AppState {
                     }
                 }),
         };
-        let mounts = json.and_then(|bytes| foreign_mounts(&bytes));
-        match mounts {
-            Ok(mounts) if mounts.is_empty() => None,
-            Ok(mounts) => Some(format!(
+        let tree = json.and_then(|bytes| target_tree(&bytes));
+        let under_mnt = tree.as_ref().map_err(String::clone).and_then(|tree| {
+            let listing = match &self.mnt_findmnt_override {
+                Some(listing) => listing.clone(),
+                None => std::process::Command::new("findmnt")
+                    .args(["-rn", "-o", "SOURCE,TARGET"])
+                    .output()
+                    .map_err(|e| format!("findmnt: {e}"))
+                    .and_then(|out| {
+                        if out.status.success() {
+                            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+                        } else {
+                            Err(format!("findmnt exited with {}", out.status))
+                        }
+                    })?,
+            };
+            Ok(other_mounts_under_mnt(&listing, &tree.paths))
+        });
+        match (tree, under_mnt) {
+            (Ok(tree), Ok(_)) if !tree.foreign.is_empty() => Some(format!(
                 "Device {dev} is in use: {}. Unmount it before installing.",
-                mounts.join(", ")
+                tree.foreign.join(", ")
             )),
-            Err(e) => {
-                self.debug_log(&format!("target_in_use: lsblk failed for {dev}: {e}"));
+            (Ok(_), Ok(other)) if !other.is_empty() => Some(format!(
+                "Something that is not on {dev} is mounted under /mnt: {}. The install \
+                 unmounts /mnt before partitioning; unmount it yourself first.",
+                other.join(", ")
+            )),
+            (Ok(_), Ok(_)) => None,
+            (Err(e), _) | (_, Err(e)) => {
+                self.debug_log(&format!("target_in_use: probe failed for {dev}: {e}"));
                 Some(format!(
-                    "Could not check whether {dev} is in use (lsblk failed: {e}). Installing \
-                     would erase it, so the install is stopped."
+                    "Could not check whether {dev} is in use ({e}). Installing would erase \
+                     it, so the install is stopped."
                 ))
             }
         }
@@ -1394,7 +1456,7 @@ mod tests {
             ]"#,
         );
         assert_eq!(
-            super::foreign_mounts(tree.as_bytes()).unwrap(),
+            super::target_tree(tree.as_bytes()).unwrap().foreign,
             [
                 "/dev/vda1 at /media/data",
                 "/dev/mapper/secret at /srv/a",
@@ -1403,21 +1465,21 @@ mod tests {
             ]
         );
         assert_eq!(
-            super::foreign_mounts(lsblk_tree("[]").as_bytes()).unwrap(),
+            super::target_tree(lsblk_tree("[]").as_bytes())
+                .unwrap()
+                .foreign,
             Vec::<String>::new()
         );
     }
 
     #[test]
     fn foreign_mounts_fails_closed_on_unusable_output() {
-        assert!(super::foreign_mounts(b"not json").is_err());
-        assert!(super::foreign_mounts(br#"{"blockdevices": []}"#).is_err());
+        assert!(super::target_tree(b"not json").is_err());
+        assert!(super::target_tree(br#"{"blockdevices": []}"#).is_err());
         // Without NAME, lsblk prints a flat list; without MOUNTPOINTS nothing can be checked.
         assert!(
-            super::foreign_mounts(
-                br#"{"blockdevices": [{"path": "/dev/vda", "mountpoint": null}]}"#
-            )
-            .is_err()
+            super::target_tree(br#"{"blockdevices": [{"path": "/dev/vda", "mountpoint": null}]}"#)
+                .is_err()
         );
     }
 
@@ -1450,10 +1512,54 @@ mod tests {
         assert!(!state.install_running);
     }
 
+    #[test]
+    fn other_mounts_under_mnt_ignores_the_target_and_paths_outside_mnt() {
+        let findmnt = "/dev/vda2[/@] /mnt\n\
+                       /dev/vda1 /mnt/boot\n\
+                       tmpfs /mnt/scratch\n\
+                       /dev/sdb1 /mnt\n\
+                       /dev/sdb2 /mntx\n\
+                       /dev/zram0 /run/zram\n";
+        let target = [
+            "/dev/vda".to_string(),
+            "/dev/vda1".into(),
+            "/dev/vda2".into(),
+        ];
+        assert_eq!(
+            super::other_mounts_under_mnt(findmnt, &target),
+            ["tmpfs at /mnt/scratch", "/dev/sdb1 at /mnt"]
+        );
+    }
+
+    #[test]
+    fn start_install_refuses_when_another_device_is_mounted_under_mnt() {
+        let mut state = ready_auto_state();
+        state.mnt_findmnt_override = Some("tmpfs /mnt\n".into());
+        state.start_install();
+        assert_eq!(state.popup_kind, Some(crate::core::types::PopupKind::Info));
+        let popup = state.popup_items.join("\n");
+        assert!(
+            popup.contains("mounted under /mnt: tmpfs at /mnt"),
+            "{popup}"
+        );
+        assert!(!state.install_running);
+    }
+
+    #[test]
+    fn pre_cleanup_turns_off_only_the_target_swap() {
+        let cmd = super::target_swapoff_cmd("/dev/vd'a");
+        assert!(
+            cmd.starts_with("lsblk -nrpo PATH,MOUNTPOINTS -- '/dev/vd'\\''a' |"),
+            "{cmd}"
+        );
+        assert!(!cmd.contains("swapoff -a"), "{cmd}");
+    }
+
     fn ready_auto_state() -> AppState {
         let mut state = AppState::new(true);
         state.disks_selected_device = Some("/dev/archinstall-rs-test-disk".into());
         state.target_lsblk_override = Some(lsblk_tree(r#"[]"#));
+        state.mnt_findmnt_override = Some(String::new());
         state.experience_mode_index = 1;
         state.hostname_value = "host".into();
         state.root_password = "pw".into();

@@ -144,7 +144,8 @@ task owns it and whether it has been validated.
 | `sdboot-uki-at-efi-premounted` | F04: pre-mounted, ESP at /efi, systemd-boot + UKI (stays supported) | F04 | validated (F04) |
 | `desktop-copyiso-aur` | Xfce4 without a package map, Copy ISO network, lightdm, yay as the last install step | fix/misc | validated; pre-fix binaries fail at the resolv.conf link, then at `enable lightdm-gtk-greeter` |
 | `target-in-use-refused` | F08: partition mounted at /media/data and a LUKS volume at /srv/secret on the target; Install must refuse (`expect_refusal`, no boot phase) | fix/misc | validated; pre-fix binaries ask to erase the disk |
-| `target-leftover-mnt-allowed` | F08 counterpart: a partition at /mnt and active swap on the target are cleaned up and the install boots | fix/misc | validated |
+| `target-leftover-mnt-allowed` | F08 counterpart: a partition at /mnt and active swap on the target are cleaned up and the install boots; a zram swap outside the target stays on (`post_install_check`) | fix/misc | validated; pre-fix binaries turn the zram swap off |
+| `mnt-foreign-mount-refused` | F08: a tmpfs (not on the target) mounted at /mnt; Install must refuse instead of unmounting it | fix/misc | validated |
 | `credentials-special-chars` | F05: `$(…)`, `` ` ``, `\`, `"`, `'`, `:` in passwords, execution canary | F05 | validated (F05, 783b704) |
 
 ### Writing a scenario
@@ -196,6 +197,11 @@ pre_install = '''
 parted -s /dev/vda mklabel gpt mkpart ESP fat32 1MiB 1025MiB set 1 esp on mkpart root ext4 1025MiB 100%
 udevadm settle; mkfs.fat -F 32 /dev/vda1; mkfs.ext4 -F -q /dev/vda2
 mount /dev/vda2 /mnt; mount --mkdir /dev/vda1 /mnt/efi
+'''
+# optional shell run as root in the ISO after the installer finished, before the boot phase;
+# a non-zero exit fails the install phase
+post_install_check = '''
+swapon --show=NAME --noheadings | grep -qx /dev/zram0
 '''
 
 [[assert]]                # run as root after login; all given checks must hold

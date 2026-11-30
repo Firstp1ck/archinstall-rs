@@ -711,6 +711,10 @@ def post_install(results: Path, install: dict) -> None:
         raise DriveError("target is not mounted at /mnt after install; cannot enable serial getty")
     if install.get("canary"):
         check_canary(install["canary"])
+    check = install.get("post_install_check")
+    if check:
+        # Runs on the live ISO after the installer finished; a non-zero exit fails the run.
+        run_shell(check, "post-install check")
     run_shell(
         "systemctl --root=/mnt enable serial-getty@ttyS0.service", "enable serial getty", 60
     )

@@ -1,0 +1,18 @@
+# Safety: something that is not on the target disk is mounted at /mnt, so Install must refuse.
+#
+# Pre-cleanup runs `umount -R /mnt` before partitioning. That is right for leftovers of an
+# earlier run on the target (see target-leftover-mnt-allowed), but a mount from another device
+# would be unmounted or have the new system mounted on top of it. The target disk itself is
+# unused here.
+#
+# Owner: fix/misc follow-ups (F08). Status: see the README table.
+
+[scenario]
+base = "target-in-use-refused"
+description = "A tmpfs mounted at /mnt (not on the target) is refused"
+
+[install]
+expect_refusal = "is mounted under /mnt: tmpfs at /mnt"
+pre_install = '''
+mount -t tmpfs tmpfs /mnt
+'''

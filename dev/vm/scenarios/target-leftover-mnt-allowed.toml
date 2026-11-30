@@ -1,6 +1,8 @@
 # Safety counterpart of target-in-use-refused: leftovers of an earlier installer run on the
 # target (a partition mounted at /mnt and active swap) must not block the install, because the
-# Pre-cleanup section unmounts /mnt and turns swap off before partitioning.
+# Pre-cleanup section unmounts /mnt and turns the target's swap off before partitioning.
+# Swap that is not on the target (a zram device here, like the ISO's own) must stay on:
+# binaries before the fix ran `swapoff -a`.
 #
 # Owner: fix/misc follow-ups (F08). Status: see the README table.
 
@@ -20,4 +22,13 @@ mkfs.ext4 -F -q /dev/vda1
 mount /dev/vda1 /mnt
 mkswap -q /dev/vda2
 swapon /dev/vda2
+modprobe zram
+zdev=$(zramctl -f -s 128M)
+mkswap -q "$zdev"
+swapon "$zdev"
+echo "$zdev" > /root/vmh-foreign-swap
+'''
+post_install_check = '''
+swapon --show=NAME --noheadings | tee /dev/stderr | grep -qx "$(cat /root/vmh-foreign-swap)"
+! swapon --show=NAME --noheadings | grep -q '^/dev/vda'
 '''
