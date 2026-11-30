@@ -181,6 +181,91 @@ fn sysconfig_enables_networkmanager_when_selected() {
     );
 }
 
+/// The AUR helper step's script, as `arch-chroot /mnt bash -lc` would receive it.
+fn aur_script(helper_index: Option<usize>) -> String {
+    let mut state = make_state();
+    state.disks_selected_device = Some("/dev/sda".into());
+    state.aur_selected = true;
+    state.aur_helper_index = helper_index;
+    let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
+        .expect("auto plan should compile");
+    let plan = ai::core::services::sysconfig::SysConfigService::build_plan(&state, &storage_plan);
+    let steps: Vec<&str> = plan
+        .commands
+        .iter()
+        .filter_map(|c| c.as_shell())
+        .filter(|c| c.contains("aurbuild"))
+        .collect();
+    assert_eq!(
+        steps.len(),
+        1,
+        "one step holds the whole AUR build: {steps:#?}"
+    );
+    steps[0]
+        .strip_prefix("arch-chroot /mnt bash -lc '")
+        .and_then(|s| s.strip_suffix('\''))
+        .expect("a chroot step")
+        .replace("'\\''", "'")
+}
+
+#[test]
+fn a_failed_aur_build_still_removes_the_build_user_and_its_sudo_rule() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let calls = root.join("calls.log");
+    // Stubs for the commands that would change the system; `sudo` fails like a clone of
+    // an unreachable AUR would.
+    for (name, body) in [
+        ("id", "exit 1"),
+        ("useradd", "echo useradd >> \"$CALLS\""),
+        ("userdel", "echo userdel >> \"$CALLS\""),
+        ("pacman", "echo pacman >> \"$CALLS\""),
+        ("sudo", "echo sudo >> \"$CALLS\"; exit 1"),
+        ("yay", "echo yay >> \"$CALLS\""),
+    ] {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/bash\n{body}\n")).expect("stub");
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("chmod");
+    }
+    let sudoers = root.join("sudoers.d");
+    let script = aur_script(None)
+        .replace("/etc/sudoers.d", &sudoers.display().to_string())
+        .replace("/tmp/", &format!("{}/", root.display()));
+    let status = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(&script)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("CALLS", &calls)
+        .status()
+        .expect("bash");
+    assert!(
+        !status.success(),
+        "a failed build must fail the step:\n{script}"
+    );
+    assert!(
+        !sudoers.join("aurbuild").exists(),
+        "the passwordless pacman rule survived:\n{script}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&calls).expect("calls"),
+        "useradd\npacman\nsudo\nuserdel\n"
+    );
+}
+
+#[test]
+fn the_aur_step_builds_the_selected_helper() {
+    let yay = aur_script(None);
+    assert!(yay.contains("aur.archlinux.org/yay.git"), "{yay}");
+    assert!(yay.contains("--needed base-devel git go\n"), "{yay}");
+    let paru = aur_script(Some(1));
+    assert!(paru.contains("aur.archlinux.org/paru.git"), "{paru}");
+    assert!(paru.contains("--needed base-devel git rust\n"), "{paru}");
+    assert!(paru.ends_with("paru --version"), "{paru}");
+}
+
 #[test]
 fn dry_run_previews_the_same_pacstrap_command_as_a_live_install() {
     let mut state = make_state();

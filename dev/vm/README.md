@@ -159,6 +159,7 @@ task owns it and whether it has been validated.
 | `mirrors-regions-by-name` | F25: regions saved as a country name or as an old row with a stale count both reach reflector; an unknown audio kind uses the session default (pipewire) | fix/misc | validated; pre-fix binaries ignore both regions |
 | `mirrors-custom-server-only` | F33: a custom server without a region installs, and the target's mirrorlist is that server | fix/misc | validated; pre-fix binaries refuse without a region |
 | `network-manual-static` | F34, F36: a saved Manual interface (10.0.2.15/24 via 10.0.2.2, DNS 10.0.2.3 and 1.0.0.1) is loaded and the installed system comes up with exactly that address, route and DNS | fix/misc | validated; pre-fix binaries install no network configuration |
+| `aur-build-failure-cleanup` | F37: the AUR host is blocked so the yay build fails (`expect_install_failure`); the build user, its home and its sudo rule are gone afterwards (`failure_check`) | fix/misc | validated; pre-fix binaries leave the user and the sudo rule |
 | `credentials-special-chars` | F05, F22: `$(…)`, `` ` ``, `\`, `"`, `'`, `:`, `q`, `/` and spaces in passwords, execution canary | F05, F22 | validated |
 
 ### Writing a scenario
@@ -205,6 +206,11 @@ canary = "vmh-pwned"
 # collapsed); the run fails if the installer asks to erase the disk or starts, and no boot
 # phase runs
 expect_refusal = "is in use"
+# optional: the install must start and then fail with this text in run.log; no boot phase
+# runs. failure_check then runs on the ISO with the failed target still mounted at /mnt
+# (a non-zero exit fails the run)
+expect_install_failure = "aur.archlinux.org/yay.git"
+failure_check = "test ! -e /mnt/etc/sudoers.d/aurbuild"
 # optional shell run as root in the ISO before the TUI starts (bash -euo pipefail)
 pre_install = '''
 parted -s /dev/vda mklabel gpt mkpart ESP fat32 1MiB 1025MiB set 1 esp on mkpart root ext4 1025MiB 100%

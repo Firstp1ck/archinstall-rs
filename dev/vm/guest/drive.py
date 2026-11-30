@@ -635,6 +635,16 @@ class Driver:
                 if "state: install_completed=true" in text:
                     break
                 self.tui.snap("install-failed")
+                expected = self.install.get("expect_install_failure")
+                if expected:
+                    runlog = WORKDIR / "run.log"
+                    log_text = runlog.read_text(errors="replace") if runlog.exists() else ""
+                    if expected not in log_text:
+                        raise DriveError(
+                            f"installer failed, but run.log lacks the expected {expected!r}"
+                        )
+                    log(f"installer failed as expected ({expected!r} in run.log)")
+                    return
                 raise DriveError("installer stopped without completing (see run.log/screens)")
             if not self.tui.alive():
                 self.tui.snap("tui-exited")
@@ -796,7 +806,13 @@ def main() -> int:
             t2 = time.monotonic()
             drv.wait_install_done(install_timeout - (t2 - t0))
             timings["installer_s"] = round(time.monotonic() - t2, 1)
-            post_install(results, drv.install)
+            if drv.install.get("expect_install_failure"):
+                check = drv.install.get("failure_check")
+                if check:
+                    # Runs on the live ISO with the failed target still mounted at /mnt.
+                    run_shell(check, "failure check")
+            else:
+                post_install(results, drv.install)
         else:
             log(f"installer refused as expected: {drv.install['expect_refusal']!r}")
         rc = 0
@@ -808,7 +824,8 @@ def main() -> int:
         timings["guest_total_s"] = round(time.monotonic() - t0, 1)
         (results / "guest-timings.json").write_text(json.dumps(timings, indent=2) + "\n")
         log(f"timings: {timings}")
-    if rc == 0 and "expect_refusal" not in drv.install:
+    if rc == 0 and "expect_refusal" not in drv.install \
+            and "expect_install_failure" not in drv.install:
         # The host syncs and force-powers off afterwards, which also unmounts; a failure here
         # is logged for diagnosis rather than failing an otherwise complete install.
         um = subprocess.run(["umount", "-R", "/mnt"], capture_output=True, text=True)

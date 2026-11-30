@@ -1,0 +1,92 @@
+# The AUR helper build fails; the temporary build user and its sudo rule must still go.
+#
+# Audit F37: the build user `aurbuild` got passwordless `sudo pacman` (root-equivalent), and
+# its removal was a later install step, so a failed clone or build left both on the target.
+# The helper build is now one step whose EXIT trap removes them, and the step still fails.
+# pre_install blocks aur.archlinux.org on the ISO (the chroot shares its network), so the
+# clone fails after pacman installed the build tools.
+#
+# Owner: fix/misc follow-ups (F37). Status: see the README table.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = ["AUR"]
+aur_helper = "yay"
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Manual Partitioning"
+label = "gpt"
+wipe = true
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "systemd-boot"
+
+[system]
+hostname = "vmhaurfail"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+
+[scenario]
+base = "baseline-ext4-sdboot"
+description = "Failed AUR helper build leaves no build user or sudo rule"
+owner = "fix/misc"
+status = "validated"
+
+[install]
+pre_install = '''
+for i in $(seq 30); do
+  v4=$(getent ahostsv4 aur.archlinux.org | awk '{print $1}' | sort -u | paste -sd, -) || true
+  [ -n "$v4" ] && break
+  sleep 2
+done
+[ -n "$v4" ]
+v6=$(getent ahostsv6 aur.archlinux.org | awk '$1 ~ /:/ && $1 !~ /^::ffff:/ {print $1}' | sort -u | paste -sd, -) || true
+nft add table inet vmh
+nft add chain inet vmh out '{ type filter hook output priority 0; }'
+nft add rule inet vmh out ip daddr "{ $v4 }" reject
+if [ -n "$v6" ]; then nft add rule inet vmh out ip6 daddr "{ $v6 }" reject; fi
+'''
+expect_install_failure = "aur.archlinux.org/yay.git"
+failure_check = '''
+test ! -e /mnt/etc/sudoers.d/aurbuild
+! grep -q '^aurbuild:' /mnt/etc/passwd
+test ! -e /mnt/home/aurbuild
+'''

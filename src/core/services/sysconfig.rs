@@ -131,46 +131,30 @@ impl SysConfigService {
             });
         }
 
-        // AUR setup (optional)
+        // AUR helper (optional). One step, so its EXIT trap removes the temporary build user
+        // and its passwordless pacman rule whether the build succeeds or fails; the step
+        // still fails when the build does.
         if state.aur_selected {
-            // Create an unprivileged build user and allow passwordless pacman for dependency install
-            cmds.push(chroot_cmd(
-                "id -u aurbuild >/dev/null 2>&1 || useradd -m -s /bin/bash aurbuild",
-            ));
-            cmds.push(chroot_cmd(
-                "install -d -m0755 /etc/sudoers.d && printf '%s\n' 'aurbuild ALL=(ALL) NOPASSWD: /usr/bin/pacman' > /etc/sudoers.d/aurbuild && chmod 0440 /etc/sudoers.d/aurbuild",
-            ));
-
-            match state.aur_helper_index {
-                Some(1) => {
-                    // paru (Rust toolchain needed)
-                    cmds.push(chroot_cmd(
-                        "pacman -Syu --noconfirm --needed base-devel git rust",
-                    ));
-                    cmds.push(chroot_cmd(
-                        "sudo -u aurbuild bash -lc 'cd /tmp && rm -rf paru && git clone https://aur.archlinux.org/paru.git && cd paru && makepkg -si --noconfirm'",
-                    ));
-                    cmds.push(chroot_cmd(
-                        "sudo -u aurbuild bash -lc 'paru -Syu --noconfirm'",
-                    ));
-                }
-                _ => {
-                    // yay (Go toolchain needed)
-                    cmds.push(chroot_cmd(
-                        "pacman -Syu --noconfirm --needed base-devel git go",
-                    ));
-                    cmds.push(chroot_cmd(
-                        "sudo -u aurbuild bash -lc 'cd /tmp && rm -rf yay && git clone https://aur.archlinux.org/yay.git && cd yay && makepkg -si --noconfirm'",
-                    ));
-                    cmds.push(chroot_cmd(
-                        "sudo -u aurbuild bash -lc 'yay -Syu --noconfirm'",
-                    ));
-                }
-            }
-            // Cleanup temporary build user and artifacts
-            cmds.push(chroot_cmd("rm -rf /tmp/yay /tmp/paru || true"));
-            cmds.push(chroot_cmd("rm -f /etc/sudoers.d/aurbuild || true"));
-            cmds.push(chroot_cmd("userdel -r aurbuild || true"));
+            let (helper, toolchain) = match state.aur_helper_index {
+                Some(1) => ("paru", "rust"),
+                _ => ("yay", "go"),
+            };
+            let script = [
+                "set -e".to_string(),
+                "cleanup() { rm -f /etc/sudoers.d/aurbuild; userdel -r aurbuild 2>/dev/null || true; rm -rf /tmp/yay /tmp/paru; }".into(),
+                "trap cleanup EXIT".into(),
+                "id -u aurbuild >/dev/null 2>&1 || useradd -m -s /bin/bash aurbuild".into(),
+                "install -d -m0755 /etc/sudoers.d".into(),
+                "printf '%s\\n' 'aurbuild ALL=(ALL) NOPASSWD: /usr/bin/pacman' > /etc/sudoers.d/aurbuild".into(),
+                "chmod 0440 /etc/sudoers.d/aurbuild".into(),
+                format!("pacman -Syu --noconfirm --needed base-devel git {toolchain}"),
+                format!(
+                    "sudo -u aurbuild bash -lc 'cd /tmp && rm -rf {helper} && git clone https://aur.archlinux.org/{helper}.git && cd {helper} && makepkg -si --noconfirm'"
+                ),
+                format!("{helper} --version"),
+            ]
+            .join("\n");
+            cmds.push(chroot_cmd(&script));
         }
 
         // UKI: kernel cmdline file, output dir, and preset per kernel must exist before mkinitcpio -P.

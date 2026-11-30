@@ -99,7 +99,7 @@ Logs go to the path printed at startup.
 10. **Audio** — PipeWire, PulseAudio, or no audio server. With no audio server, programs use the kernel's ALSA drivers directly; no ALSA utilities are installed.
 11. **Kernels** — e.g. `linux`, `linux-lts`, `linux-hardened`, `linux-zen`.
 12. **Network** — NetworkManager; copy ISO network; manual options. KDE/GNOME paths may prompt for NetworkManager.
-13. **Additional packages** — Extra packages and AUR helper options where applicable.
+13. **Additional packages** — Extra packages from the official and enabled optional repositories. Selecting AUR under Mirrors & Repositories installs only the helper (yay or paru); install AUR packages with it after the first boot.
 14. **Timezone & time sync** — Timezone and NTP-style sync options.
 
 ## Supported boot layouts
