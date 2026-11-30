@@ -1,0 +1,26 @@
+# Ctrl+C while pacstrap installs packages: the TUI asks, the stop ends the running step and
+# its processes, and the run ends as cancelled.
+#
+# Audit F38: Ctrl+C quit the TUI at once while the install thread's step kept running, so
+# pacstrap went on writing to /mnt behind the user's shell. Success was also inferred from log
+# markers. The install thread now reports one result (succeeded, failed or cancelled); a stop
+# signals the step's whole session and waits for it before reporting the cancel.
+#
+# Owner: fix/misc follow-ups (F38). Status: see the README table.
+
+[scenario]
+base = "baseline-ext4-sdboot"
+description = "Stopping the install during pacstrap leaves no running step"
+owner = "fix/misc"
+status = "validated"
+
+[install]
+stop_on = "installing glibc"
+expect_install_failure = "Installation cancelled"
+# Checked as soon as the TUI reports the stop: nothing of the step may still run.
+failure_check = '''
+! pgrep -x pacman
+! pgrep -x pacstrap
+test ! -e /mnt/var/lib/pacman/db.lck
+! findmnt -n /mnt/proc
+'''

@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 /// One step of the installation plan.
 #[derive(Clone)]
 pub enum InstallCmd {
-    /// Arbitrary shell fragment run under `bash -lc` inside `script(1)`.
+    /// Shell fragment run by `script(1)`, which uses the live user's `$SHELL` (zsh on the ISO).
     Shell(String),
     /// `cryptsetup luksFormat` with passphrase supplied via stdin (not in the shell string).
     CryptsetupLuksFormat { device: String, passphrase: String },

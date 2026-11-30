@@ -79,6 +79,8 @@ pub enum PopupKind {
     NetworkGateway,
     NetworkDNS,
     WipeConfirm,
+    /// Ctrl+C during an install: stop it or keep going.
+    StopInstallConfirm,
     // Prompt: Desktop (KDE/GNOME) requires NetworkManager; allow switching or cancel.
     NetworkManagerSwitchConfirm,
     ManualPartitionTable,

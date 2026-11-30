@@ -866,6 +866,13 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                 }
             }
         }
+        Some(PopupKind::StopInstallConfirm) => {
+            let stop = app.popup_visible_indices.get(app.popup_selected_visible) == Some(&0);
+            app.close_popup();
+            if stop {
+                app.stop_install();
+            }
+        }
         Some(PopupKind::WipeConfirm) => {
             if let Some(&global_idx) = app.popup_visible_indices.get(app.popup_selected_visible) {
                 let yes = global_idx == 0;

@@ -614,14 +614,31 @@ class Driver:
                 )
             time.sleep(POLL)
 
+    def stop_install(self, seen: str) -> None:
+        """Ctrl+C during the install, then choose "Stop the installation" in the confirmation."""
+        log(f"run.log shows {seen!r}; pressing Ctrl+C")
+        self.tui.keys("C-c")
+        self.tui.wait_text("Stop the installation?", "stop confirmation")
+        self.tui.snap("stop-confirm")
+        # "Keep installing" is preselected; the stop is the first option.
+        self.tui.keys("Up")
+        self.tui.keys("Enter")
+        log("chose Stop the installation")
+
     def wait_install_done(self, timeout: float) -> None:
         """Wait for the installer's own completion signal in debug.log (or failure)."""
         debug_log = WORKDIR / "debug.log"
         deadline = time.monotonic() + timeout
         started = False
+        stop_on = self.install.get("stop_on")
         last_report = 0.0
         last_screen = 0.0
         while True:
+            if stop_on:
+                runlog = WORKDIR / "run.log"
+                if runlog.exists() and stop_on in runlog.read_text(errors="replace"):
+                    self.stop_install(stop_on)
+                    stop_on = None
             text = debug_log.read_text(errors="replace") if debug_log.exists() else ""
             if not started and "install_running changed false -> true" in text:
                 started = True
@@ -663,6 +680,9 @@ class Driver:
                     if runlog.exists() else []
                 log(f"install running; run.log tail: {tail}")
             time.sleep(2.0)
+        if self.install.get("expect_install_failure"):
+            self.tui.snap("install-completed-unexpectedly")
+            raise DriveError("installer completed, but the scenario expects the install to fail")
         s = self.tui.wait_text("Do you want to reboot now?", "reboot prompt", 30)
         self.tui.snap("install-complete")
         self.tui.keys("n")

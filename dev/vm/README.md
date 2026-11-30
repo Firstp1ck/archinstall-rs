@@ -161,6 +161,7 @@ task owns it and whether it has been validated.
 | `network-manual-static` | F34, F36: a saved Manual interface (10.0.2.15/24 via 10.0.2.2, DNS 10.0.2.3 and 1.0.0.1) is loaded and the installed system comes up with exactly that address, route and DNS | fix/misc | validated; pre-fix binaries install no network configuration |
 | `network-copyiso-dhcp` | F35: Copy ISO network on the DHCP link; the target gets the ISO's `20-ethernet.network`, no address file and no iwd, and comes up with its own lease | fix/misc | validated; pre-fix binaries write the lease as a static address |
 | `aur-build-failure-cleanup` | F37: the AUR host is blocked so the yay build fails (`expect_install_failure`); the build user, its home and its sudo rule are gone afterwards (`failure_check`) | fix/misc | validated; pre-fix binaries leave the user and the sudo rule |
+| `install-stop-during-pacstrap` | F38: Ctrl+C while pacstrap installs, then Stop (`stop_on`); the run reports `Installation cancelled` and no pacman, pacstrap, pacman lock or `/mnt/proc` mount remains | fix/misc | validated; pre-fix binaries quit the TUI on Ctrl+C |
 | `credentials-special-chars` | F05, F22: `$(…)`, `` ` ``, `\`, `"`, `'`, `:`, `q`, `/` and spaces in passwords, execution canary | F05, F22 | validated |
 
 ### Writing a scenario
@@ -212,6 +213,9 @@ expect_refusal = "is in use"
 # (a non-zero exit fails the run)
 expect_install_failure = "aur.archlinux.org/yay.git"
 failure_check = "test ! -e /mnt/etc/sudoers.d/aurbuild"
+# optional: once run.log contains this text, press Ctrl+C and confirm the stop; combine with
+# expect_install_failure = "Installation cancelled"
+stop_on = "installing glibc"
 # optional shell run as root in the ISO before the TUI starts (bash -euo pipefail)
 pre_install = '''
 parted -s /dev/vda mklabel gpt mkpart ESP fat32 1MiB 1025MiB set 1 esp on mkpart root ext4 1025MiB 100%

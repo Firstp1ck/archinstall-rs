@@ -33,7 +33,7 @@ Logs go to the path printed at startup.
 | `←/→` or `h/l` | Change value/selection in the active control |
 | `Enter` | Select / confirm / run |
 | `Esc` or `q` | Close popup or return focus to menu (does not quit the app) |
-| `Ctrl+C` | Quit |
+| `Ctrl+C` | Quit. During an install it first asks whether to stop it; a stop ends the running step and leaves an incomplete target. Once a stop was requested, `Ctrl+C` quits. |
 | `Tab` / `Shift+Tab` | Next / previous field (Locales screen) |
 | `:` | Open command line (Locales screen) |
 

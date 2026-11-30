@@ -12,8 +12,10 @@ use crate::app::{AppState, Focus, Screen};
 pub fn handle_event(app: &mut AppState, ev: Event) -> bool {
     match ev {
         Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
-            // Quit only with Ctrl-C; ESC never quits
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return true,
+            // Quit only with Ctrl-C; ESC never quits. A running install is stopped first.
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return app.handle_quit_request();
+            }
             // Popups and the command line route their own keys first: `q` is text there
             // (a password, a URL, the `:wq` command), and only Esc closes them.
             _ if app.popup_open => {

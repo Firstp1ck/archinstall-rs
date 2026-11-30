@@ -1,9 +1,9 @@
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 use std::collections::BTreeSet;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 
-use crate::common::InstallLogMsg;
+use crate::common::{InstallLogMsg, InstallOutcome};
 use crate::core::types::{
     AdditionalPackage, CustomRepo, DiskPartitionSpec, Focus, InstallClickTarget, MenuEntry,
     NetworkInterfaceConfig, PopupKind, Screen, UserAccount,
@@ -280,17 +280,16 @@ pub struct AppState {
     // Live install logging state
     pub install_running: bool,
     pub install_log: Vec<String>,
-    pub install_log_tx: Option<Sender<InstallLogMsg>>,
     pub install_log_rx: Option<Receiver<InstallLogMsg>>,
     // Install progress (for in-TUI progress view)
     pub install_section_titles: Vec<String>,
     pub install_section_done: Vec<bool>,
     pub install_current_section: Option<usize>,
 
-    // Request to exit TUI and run install in stdout mode
-    pub exit_tui_after_install: bool,
-    pub pending_install_sections:
-        Option<Vec<(String, Vec<crate::common::install_cmd::InstallCmd>)>>,
+    /// How the last install run ended; `None` while it runs or before the first run.
+    pub install_outcome: Option<InstallOutcome>,
+    /// Lets the TUI stop the running install step (Ctrl+C, then confirm).
+    pub install_control: Option<std::sync::Arc<crate::common::InstallControl>>,
 
     // Clickable targets in Install decision menu (computed each render)
     pub install_click_targets: Vec<(ratatui::layout::Rect, InstallClickTarget)>,
@@ -658,14 +657,13 @@ impl AppState {
 
             install_running: false,
             install_log: Vec::new(),
-            install_log_tx: None,
             install_log_rx: None,
             install_section_titles: Vec::new(),
             install_section_done: Vec::new(),
             install_current_section: None,
 
-            exit_tui_after_install: false,
-            pending_install_sections: None,
+            install_outcome: None,
+            install_control: None,
             install_click_targets: Vec::new(),
             install_focus_index: 0,
 
@@ -795,6 +793,7 @@ impl AppState {
                 // No log line limit: allow install_log to grow as needed
                 self.refresh_install_info_popup_body();
             }
+            InstallLogMsg::Finished(outcome) => self.finish_install(outcome),
             InstallLogMsg::ReplaceLastLine(line) => {
                 if line.is_empty() {
                     return;
@@ -808,6 +807,88 @@ impl AppState {
                 self.refresh_install_info_popup_body();
             }
         }
+    }
+
+    /// Title of the install progress pane.
+    pub fn install_status_title(&self) -> &'static str {
+        match (&self.install_outcome, self.install_running) {
+            (_, true) => " Installation in progress ",
+            (Some(InstallOutcome::Succeeded), _) => " Installation complete ",
+            (Some(InstallOutcome::Failed(_)), _) => " Installation failed ",
+            (Some(InstallOutcome::Cancelled), _) => " Installation cancelled ",
+            (None, false) => " Installation status ",
+        }
+    }
+
+    /// Records the install thread's result and ends the log with what it means for the user.
+    fn finish_install(&mut self, outcome: InstallOutcome) {
+        self.debug_log(&format!("state: install_outcome={outcome:?}"));
+        match &outcome {
+            InstallOutcome::Succeeded if self.dry_run => {
+                self.install_log.push("Dry-run completed.".into());
+            }
+            InstallOutcome::Succeeded => self.install_log.push("Installation completed.".into()),
+            InstallOutcome::Failed(reason) => {
+                self.install_log
+                    .push(format!("Installation failed: {reason}"));
+                self.install_log.push(
+                    "The target is incomplete and may still be mounted at /mnt. \
+                     The full output is in run.log."
+                        .into(),
+                );
+            }
+            InstallOutcome::Cancelled => self.install_log.push(
+                "Installation cancelled. The target is incomplete and may still be mounted \
+                 at /mnt."
+                    .into(),
+            ),
+        }
+        self.install_outcome = Some(outcome);
+        // A stop prompt left open when the install ends has nothing left to stop.
+        if matches!(self.popup_kind, Some(PopupKind::StopInstallConfirm)) {
+            self.close_popup();
+        }
+        self.refresh_install_info_popup_body();
+    }
+
+    /// Ctrl+C while an install runs: the first press asks before stopping it; once a stop
+    /// was requested, another press quits even if the running step ignores the stop.
+    /// Returns true when the TUI should quit.
+    pub fn handle_quit_request(&mut self) -> bool {
+        if !self.install_running {
+            return true;
+        }
+        if self
+            .install_control
+            .as_ref()
+            .is_some_and(|c| c.cancel_requested())
+        {
+            self.debug_log("quit: second Ctrl+C after a stop request, quitting");
+            return true;
+        }
+        self.popup_kind = Some(PopupKind::StopInstallConfirm);
+        self.popup_items = vec!["Stop the installation".into(), "Keep installing".into()];
+        self.popup_visible_indices = vec![0, 1];
+        // Stopping leaves an incomplete target, so the safe answer is preselected.
+        self.popup_selected_visible = 1;
+        self.popup_in_search = false;
+        self.popup_search_query.clear();
+        self.popup_open = true;
+        false
+    }
+
+    /// Stops the running install: the current step gets SIGTERM and no further step starts.
+    pub fn stop_install(&mut self) {
+        let Some(control) = self.install_control.clone() else {
+            return;
+        };
+        if !self.install_running || control.cancel_requested() {
+            return;
+        }
+        self.debug_log("install: stop requested by the user");
+        self.install_log
+            .push("Stopping the installation after the running step ends...".into());
+        control.request_cancel();
     }
 
     pub fn drain_install_logs(&mut self) {
@@ -848,13 +929,15 @@ impl AppState {
             }
         }
         if disconnected {
+            if self.install_outcome.is_none() {
+                self.finish_install(InstallOutcome::Failed(
+                    "the install thread stopped without reporting a result".into(),
+                ));
+            }
             self.install_running = false;
             self.install_log_rx = None;
-            self.install_log_tx = None;
+            self.install_control = None;
             self.debug_log("drain_install_logs: install_running set to false");
-            // Show a message in the TUI log output when channel is disconnected
-            self.install_log
-                .push("[Install process ended: no more output will be received.]".to_string());
         } else {
             self.install_log_rx = Some(rx);
         }

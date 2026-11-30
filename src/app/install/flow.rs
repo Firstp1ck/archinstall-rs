@@ -1,7 +1,7 @@
 use crate::app::{AppState, PopupKind};
-use crate::common::InstallLogMsg;
 use crate::common::install_cmd::InstallCmd;
 use crate::common::install_stdout::pump_install_stdout;
+use crate::common::{InstallLogMsg, InstallOutcome};
 use crate::core::credentials;
 use crate::core::services::network::NetworkService;
 use crate::core::services::sysconfig::SysConfigService;
@@ -255,6 +255,9 @@ impl AppState {
 
             let (tx, rx) = std::sync::mpsc::channel::<InstallLogMsg>();
             self.install_log_rx = Some(rx);
+            self.install_outcome = None;
+            let control = std::sync::Arc::new(crate::common::InstallControl::default());
+            self.install_control = Some(control.clone());
 
             // Resolve absolute log path up-front, honoring env override and ensuring parent exists
             let log_path_buf = if let Ok(custom) = std::env::var("ARCHINSTALL_DRY_RUN_LOG") {
@@ -332,7 +335,12 @@ impl AppState {
                 write_log(&mut log_file, &path_msg);
                 send_line(&tx, path_msg);
                 std::thread::sleep(std::time::Duration::from_millis(15));
+                let mut outcome = InstallOutcome::Succeeded;
                 for (title, cmds) in sections.into_iter() {
+                    if control.cancel_requested() {
+                        outcome = InstallOutcome::Cancelled;
+                        break;
+                    }
                     dbg(&format!("section_start: '{}' ({} cmds)", title, cmds.len()));
                     let marker = format!("::section_start::{title}");
                     write_log(&mut log_file, &marker);
@@ -357,10 +365,9 @@ impl AppState {
                     flush_log(&mut log_file);
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                let complete = "Dry-run completed.".to_string();
-                write_log(&mut log_file, &complete);
-                send_line(&tx, complete);
+                write_log(&mut log_file, &format!("Dry-run ended: {outcome:?}"));
                 flush_log(&mut log_file);
+                let _ = tx.send(InstallLogMsg::Finished(outcome));
                 dbg("thread exiting normally");
             });
             return;
@@ -373,220 +380,16 @@ impl AppState {
 
         let (tx, rx) = std::sync::mpsc::channel::<InstallLogMsg>();
         self.install_log_rx = Some(rx);
+        self.install_outcome = None;
+        let control = std::sync::Arc::new(crate::common::InstallControl::default());
+        self.install_control = Some(control.clone());
 
         let debug_enabled = self.debug_enabled;
         self.debug_log(&format!(
             "install thread: spawning (sections={})",
             self.install_section_titles.len()
         ));
-        thread::spawn(move || {
-            // Lightweight formatter to compact pacstrap logs
-            struct LogFormatter {
-                dl_count: usize,
-                inst_count: usize,
-                total_pkgs: Option<usize>,
-            }
-            impl LogFormatter {
-                fn new() -> Self {
-                    Self {
-                        dl_count: 0,
-                        inst_count: 0,
-                        total_pkgs: None,
-                    }
-                }
-                // Returns true if the line was consumed (i.e., do not forward raw)
-                fn handle_line<F: FnMut(String)>(&mut self, line: &str, mut send: F) -> bool {
-                    let t = line.trim_start();
-                    // Parse total package hint: "Packages (780) ..."
-                    if self.total_pkgs.is_none() && t.starts_with("Packages (") {
-                        // extract number until ')'
-                        if let Some(end) = t.find(')')
-                            && let Some(start) = t.find('(')
-                        {
-                            let num = &t[start + 1..end];
-                            if let Ok(n) = num.trim().parse::<usize>() {
-                                self.total_pkgs = Some(n);
-                            }
-                        }
-                        // still forward the header line
-                        return false;
-                    }
-
-                    // Match downloading lines: "<pkg> ... downloading..."
-                    if t.ends_with("downloading...") {
-                        self.dl_count += 1;
-                        // Show every 20th download to reduce noise
-                        if self.dl_count.is_multiple_of(20) {
-                            if let Some(total) = self.total_pkgs {
-                                send(format!("Downloading: {} / {}", self.dl_count, total));
-                            } else {
-                                send(format!("Downloading: {} packages", self.dl_count));
-                            }
-                        }
-                        return true; // consume raw line
-                    }
-
-                    // Match installing lines: "installing <pkg>..."
-                    let ti = t.to_lowercase();
-                    if ti.starts_with("installing ") {
-                        self.inst_count += 1;
-                        // Show every 10th install
-                        if self.inst_count.is_multiple_of(10) {
-                            if let Some(total) = self.total_pkgs {
-                                send(format!("Installing: {} / {}", self.inst_count, total));
-                            } else {
-                                send(format!("Installing: {} packages", self.inst_count));
-                            }
-                        }
-                        return true; // consume raw line
-                    }
-
-                    false
-                }
-                fn flush<F: FnMut(String)>(&self, mut send: F) {
-                    if self.dl_count > 0 {
-                        if let Some(total) = self.total_pkgs {
-                            send(format!("Downloaded: {} / {}", self.dl_count, total));
-                        } else {
-                            send(format!("Downloaded: {} packages", self.dl_count));
-                        }
-                    }
-                    if self.inst_count > 0 {
-                        if let Some(total) = self.total_pkgs {
-                            send(format!("Installed: {} / {}", self.inst_count, total));
-                        } else {
-                            send(format!("Installed: {} packages", self.inst_count));
-                        }
-                    }
-                }
-            }
-
-            let debug_tag = "install thread";
-            let mut any_error: Option<String> = None;
-            let dbg = |msg: &str| {
-                if debug_enabled {
-                    let now = chrono::Local::now();
-                    let ts = now.format("%Y-%m-%d %H:%M:%S");
-                    let _ = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open("debug.log")
-                        .and_then(|mut f| {
-                            use std::io::Write;
-                            writeln!(f, "[DEBUG {ts}] {debug_tag}: {msg}")
-                        });
-                }
-            };
-            let thread_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let send = |tx: &std::sync::mpsc::Sender<InstallLogMsg>, s: String| {
-                    let _ = tx.send(InstallLogMsg::Line(s));
-                };
-
-                send(&tx, "Starting installation...".to_string());
-                dbg(
-                    "env: TERM=dumb NO_COLOR=1 PACMAN_COLOR=never SYSTEMD_PAGER=cat SYSTEMD_COLORS=0 PAGER=cat LESS=FRX",
-                );
-                let thread_panicked = false;
-                'outer: for (title, cmds) in sections.into_iter() {
-                    dbg(&format!("section_start: '{}' ({} cmds)", title, cmds.len()));
-                    send(&tx, format!("::section_start::{title}"));
-                    send(&tx, format!("=== {title} ==="));
-                    for cmd in cmds {
-                        let red = cmd.for_log();
-                        send(&tx, format!("$ {red}"));
-                        dbg(&format!("spawn: '{red}'"));
-                        // Force all output through our pipe using `script` to avoid /dev/tty writes.
-                        // -q: quiet (no start/stop banner), -f: flush, -e: return child status, -c: command
-                        let mut child = match cmd.spawn_script_pipeline(Stdio::piped()) {
-                            Ok(ch) => ch,
-                            Err(e) => {
-                                any_error = Some(format!("Failed to spawn: {red} ({e})"));
-                                send(&tx, any_error.as_ref().unwrap().clone());
-                                dbg(&format!("failed to spawn: {red} ({e})"));
-                                break 'outer;
-                            }
-                        };
-                        if let Err(e) = cmd.write_secret_to_stdin(&mut child) {
-                            any_error = Some(format!("Failed to write stdin: {red} ({e})"));
-                            send(&tx, any_error.as_ref().unwrap().clone());
-                            dbg(&format!("stdin error: {red} ({e})"));
-                            break 'outer;
-                        }
-                        let thin_pacstrap = cmd.is_thin_pacstrap();
-                        let mut fmt = LogFormatter::new();
-                        if let Some(stdout) = child.stdout.take() {
-                            let mut line_buf = String::new();
-                            let mut byte_buf = Vec::new();
-                            let mut scratch = [0u8; 4096];
-                            if let Err(e) = pump_install_stdout(
-                                stdout,
-                                &mut line_buf,
-                                &mut byte_buf,
-                                &mut scratch,
-                                |raw| {
-                                    let clean =
-                                        crate::common::utils::sanitize_terminal_output_line(raw);
-                                    if clean.is_empty() {
-                                        return;
-                                    }
-                                    if thin_pacstrap {
-                                        let mut sent = false;
-                                        if fmt.handle_line(&clean, |msg| {
-                                            sent = true;
-                                            send(&tx, msg);
-                                        }) {
-                                            return;
-                                        }
-                                        if sent {
-                                            return;
-                                        }
-                                    }
-                                    send(&tx, clean);
-                                },
-                                |clean| {
-                                    let _ =
-                                        tx.send(InstallLogMsg::ReplaceLastLine(clean.to_string()));
-                                },
-                            ) {
-                                dbg(&format!("error reading child stdout: {e}"));
-                            }
-                        } else {
-                            dbg("stdout piping unavailable (child.stdout None)");
-                        }
-                        if thin_pacstrap {
-                            fmt.flush(|msg| send(&tx, msg));
-                        }
-                        match child.wait() {
-                            Ok(st) if st.success() => {}
-                            Ok(st) => {
-                                let code = st.code().unwrap_or(-1);
-                                any_error = Some(format!("Command failed (exit {code}): {red}"));
-                                send(&tx, any_error.as_ref().unwrap().clone());
-                                dbg(&format!("command failed (exit {code}): {red}"));
-                                break 'outer;
-                            }
-                            Err(e) => {
-                                any_error = Some(format!("Failed to wait: {red} ({e})"));
-                                send(&tx, any_error.as_ref().unwrap().clone());
-                                dbg(&format!("failed to wait: {red} ({e})"));
-                                break 'outer;
-                            }
-                        }
-                    }
-                    dbg(&format!("section_done: '{title}'"));
-                    send(&tx, format!("::section_done::{title}"));
-                    send(&tx, String::new());
-                }
-                if any_error.is_none() {
-                    send(&tx, "Installation completed.".to_string());
-                }
-                thread_panicked
-            }));
-            match thread_result {
-                Ok(_) => dbg("thread exiting normally"),
-                Err(e) => dbg(&format!("thread panicked: {e:?}")),
-            }
-        });
+        thread::spawn(move || run_install_thread(sections, tx, control, debug_enabled));
     }
 
     fn select_target_and_run_prechecks(&mut self) -> Option<String> {
@@ -1116,6 +919,248 @@ impl AppState {
 
         cmds
     }
+}
+
+/// A panic in the install thread is a failed install, reported with the panic's message.
+fn panic_outcome(payload: &(dyn std::any::Any + Send)) -> InstallOutcome {
+    let what = payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".into());
+    InstallOutcome::Failed(format!("internal error in the installer: {what}"))
+}
+
+/// Runs the install steps in order and ends with exactly one `Finished` message: the first
+/// failing step makes the run `Failed`, a stop request `Cancelled`, and a panic in this
+/// thread `Failed` with the panic text. Each step is reaped before the next one starts.
+pub(crate) fn run_install_thread(
+    sections: Vec<(String, Vec<InstallCmd>)>,
+    tx: std::sync::mpsc::Sender<InstallLogMsg>,
+    control: std::sync::Arc<crate::common::InstallControl>,
+    debug_enabled: bool,
+) {
+    // Lightweight formatter to compact pacstrap logs
+    struct LogFormatter {
+        dl_count: usize,
+        inst_count: usize,
+        total_pkgs: Option<usize>,
+    }
+    impl LogFormatter {
+        fn new() -> Self {
+            Self {
+                dl_count: 0,
+                inst_count: 0,
+                total_pkgs: None,
+            }
+        }
+        // Returns true if the line was consumed (i.e., do not forward raw)
+        fn handle_line<F: FnMut(String)>(&mut self, line: &str, mut send: F) -> bool {
+            let t = line.trim_start();
+            // Parse total package hint: "Packages (780) ..."
+            if self.total_pkgs.is_none() && t.starts_with("Packages (") {
+                // extract number until ')'
+                if let Some(end) = t.find(')')
+                    && let Some(start) = t.find('(')
+                {
+                    let num = &t[start + 1..end];
+                    if let Ok(n) = num.trim().parse::<usize>() {
+                        self.total_pkgs = Some(n);
+                    }
+                }
+                // still forward the header line
+                return false;
+            }
+
+            // Match downloading lines: "<pkg> ... downloading..."
+            if t.ends_with("downloading...") {
+                self.dl_count += 1;
+                // Show every 20th download to reduce noise
+                if self.dl_count.is_multiple_of(20) {
+                    if let Some(total) = self.total_pkgs {
+                        send(format!("Downloading: {} / {}", self.dl_count, total));
+                    } else {
+                        send(format!("Downloading: {} packages", self.dl_count));
+                    }
+                }
+                return true; // consume raw line
+            }
+
+            // Match installing lines: "installing <pkg>..."
+            let ti = t.to_lowercase();
+            if ti.starts_with("installing ") {
+                self.inst_count += 1;
+                // Show every 10th install
+                if self.inst_count.is_multiple_of(10) {
+                    if let Some(total) = self.total_pkgs {
+                        send(format!("Installing: {} / {}", self.inst_count, total));
+                    } else {
+                        send(format!("Installing: {} packages", self.inst_count));
+                    }
+                }
+                return true; // consume raw line
+            }
+
+            false
+        }
+        fn flush<F: FnMut(String)>(&self, mut send: F) {
+            if self.dl_count > 0 {
+                if let Some(total) = self.total_pkgs {
+                    send(format!("Downloaded: {} / {}", self.dl_count, total));
+                } else {
+                    send(format!("Downloaded: {} packages", self.dl_count));
+                }
+            }
+            if self.inst_count > 0 {
+                if let Some(total) = self.total_pkgs {
+                    send(format!("Installed: {} / {}", self.inst_count, total));
+                } else {
+                    send(format!("Installed: {} packages", self.inst_count));
+                }
+            }
+        }
+    }
+
+    let debug_tag = "install thread";
+    let dbg = |msg: &str| {
+        if debug_enabled {
+            let now = chrono::Local::now();
+            let ts = now.format("%Y-%m-%d %H:%M:%S");
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("debug.log")
+                .and_then(|mut f| {
+                    use std::io::Write;
+                    writeln!(f, "[DEBUG {ts}] {debug_tag}: {msg}")
+                });
+        }
+    };
+    let thread_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let send = |tx: &std::sync::mpsc::Sender<InstallLogMsg>, s: String| {
+            let _ = tx.send(InstallLogMsg::Line(s));
+        };
+        // A failed step after a stop request is the stop, not a failure.
+        let failed = |reason: String| {
+            if control.cancel_requested() {
+                InstallOutcome::Cancelled
+            } else {
+                send(&tx, reason.clone());
+                InstallOutcome::Failed(reason)
+            }
+        };
+
+        send(&tx, "Starting installation...".to_string());
+        dbg(
+            "env: TERM=dumb NO_COLOR=1 PACMAN_COLOR=never SYSTEMD_PAGER=cat SYSTEMD_COLORS=0 PAGER=cat LESS=FRX",
+        );
+        for (title, cmds) in sections.into_iter() {
+            dbg(&format!("section_start: '{}' ({} cmds)", title, cmds.len()));
+            send(&tx, format!("::section_start::{title}"));
+            send(&tx, format!("=== {title} ==="));
+            for cmd in cmds {
+                if control.cancel_requested() {
+                    return InstallOutcome::Cancelled;
+                }
+                let red = cmd.for_log();
+                send(&tx, format!("$ {red}"));
+                dbg(&format!("spawn: '{red}'"));
+                // Force all output through our pipe using `script` to avoid /dev/tty writes.
+                // -q: quiet (no start/stop banner), -f: flush, -e: return child status, -c: command
+                let mut child = match cmd.spawn_script_pipeline(Stdio::piped()) {
+                    Ok(ch) => ch,
+                    Err(e) => {
+                        dbg(&format!("failed to spawn: {red} ({e})"));
+                        return failed(format!("Failed to spawn: {red} ({e})"));
+                    }
+                };
+                control.track(child.id());
+                if let Err(e) = cmd.write_secret_to_stdin(&mut child) {
+                    dbg(&format!("stdin error: {red} ({e})"));
+                    // stdin is closed by now, so the step ends; reap it.
+                    control.untrack();
+                    let _ = child.wait();
+                    control.wait_for_stopped_steps(std::time::Duration::from_secs(10));
+                    return failed(format!("Failed to write stdin: {red} ({e})"));
+                }
+                let thin_pacstrap = cmd.is_thin_pacstrap();
+                let mut fmt = LogFormatter::new();
+                if let Some(stdout) = child.stdout.take() {
+                    let mut line_buf = String::new();
+                    let mut byte_buf = Vec::new();
+                    let mut scratch = [0u8; 4096];
+                    if let Err(e) = pump_install_stdout(
+                        stdout,
+                        &mut line_buf,
+                        &mut byte_buf,
+                        &mut scratch,
+                        |raw| {
+                            let clean = crate::common::utils::sanitize_terminal_output_line(raw);
+                            if clean.is_empty() {
+                                return;
+                            }
+                            if thin_pacstrap {
+                                let mut sent = false;
+                                if fmt.handle_line(&clean, |msg| {
+                                    sent = true;
+                                    send(&tx, msg);
+                                }) {
+                                    return;
+                                }
+                                if sent {
+                                    return;
+                                }
+                            }
+                            send(&tx, clean);
+                        },
+                        |clean| {
+                            let _ = tx.send(InstallLogMsg::ReplaceLastLine(clean.to_string()));
+                        },
+                    ) {
+                        dbg(&format!("error reading child stdout: {e}"));
+                    }
+                } else {
+                    dbg("stdout piping unavailable (child.stdout None)");
+                }
+                if thin_pacstrap {
+                    fmt.flush(|msg| send(&tx, msg));
+                }
+                control.untrack();
+                let status = child.wait();
+                if control.cancel_requested()
+                    && !control.wait_for_stopped_steps(std::time::Duration::from_secs(10))
+                {
+                    send(
+                        &tx,
+                        "Processes of the stopped step ignored SIGTERM for 10 s and were killed."
+                            .into(),
+                    );
+                }
+                match status {
+                    Ok(st) if st.success() => {}
+                    Ok(st) => {
+                        let code = st.code().unwrap_or(-1);
+                        dbg(&format!("command failed (exit {code}): {red}"));
+                        return failed(format!("Command failed (exit {code}): {red}"));
+                    }
+                    Err(e) => {
+                        dbg(&format!("failed to wait: {red} ({e})"));
+                        return failed(format!("Failed to wait: {red} ({e})"));
+                    }
+                }
+            }
+            dbg(&format!("section_done: '{title}'"));
+            send(&tx, format!("::section_done::{title}"));
+            send(&tx, String::new());
+        }
+        InstallOutcome::Succeeded
+    }));
+    let outcome = thread_result.unwrap_or_else(|panic| {
+        dbg("thread panicked");
+        panic_outcome(panic.as_ref())
+    });
+    dbg(&format!("thread exiting: {outcome:?}"));
+    let _ = tx.send(InstallLogMsg::Finished(outcome));
 }
 
 #[cfg(test)]
@@ -2025,5 +2070,215 @@ mod tests {
             issues[2].starts_with("- User 'bob' password: "),
             "{issues:?}"
         );
+    }
+
+    mod install_thread {
+        use super::super::{panic_outcome, run_install_thread};
+        use crate::common::install_cmd::InstallCmd;
+        use crate::common::{InstallControl, InstallLogMsg, InstallOutcome};
+        use std::sync::Arc;
+        use std::sync::mpsc::Receiver;
+        use std::time::{Duration, Instant};
+
+        fn start(steps: &[&str], control: Arc<InstallControl>) -> Receiver<InstallLogMsg> {
+            let sections = vec![(
+                "Steps".to_string(),
+                steps
+                    .iter()
+                    .map(|s| InstallCmd::Shell(s.to_string()))
+                    .collect(),
+            )];
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || run_install_thread(sections, tx, control, false));
+            rx
+        }
+
+        /// Collects messages until the thread's result; the result must be the last message.
+        fn finish(rx: &Receiver<InstallLogMsg>) -> (Vec<String>, InstallOutcome) {
+            let mut lines = Vec::new();
+            loop {
+                match rx
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("thread result")
+                {
+                    InstallLogMsg::Line(l) | InstallLogMsg::ReplaceLastLine(l) => lines.push(l),
+                    InstallLogMsg::Finished(outcome) => {
+                        assert!(rx.recv().is_err(), "a message followed the result");
+                        return (lines, outcome);
+                    }
+                }
+            }
+        }
+
+        fn running(pattern: &str) -> bool {
+            std::process::Command::new("pgrep")
+                .args(["-f", pattern])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+
+        #[test]
+        fn completed_steps_report_success() {
+            let rx = start(&["true", "true"], Arc::default());
+            let (lines, outcome) = finish(&rx);
+            assert_eq!(outcome, InstallOutcome::Succeeded);
+            assert!(
+                lines.contains(&"::section_done::Steps".to_string()),
+                "{lines:?}"
+            );
+        }
+
+        #[test]
+        fn the_first_failing_step_ends_the_run_as_failed() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let marker = dir.path().join("ran");
+            let touch = format!("touch '{}'", marker.display());
+            let rx = start(&["true", "exit 3", &touch], Arc::default());
+            let (lines, outcome) = finish(&rx);
+            assert_eq!(
+                outcome,
+                InstallOutcome::Failed("Command failed (exit 3): exit 3".into())
+            );
+            assert!(!lines.contains(&"::section_done::Steps".to_string()));
+            assert!(!marker.exists(), "a step after the failure ran");
+        }
+
+        #[test]
+        fn a_stop_ends_the_running_step_and_starts_no_other() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let marker = dir.path().join("ran");
+            let touch = format!("touch '{}'", marker.display());
+            // A distinctive duration so pgrep finds only this test's step.
+            let step = "sleep 47.123";
+            let control = Arc::new(InstallControl::default());
+            let rx = start(&[step, &touch], control.clone());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !running(step) {
+                assert!(Instant::now() < deadline, "the step never started");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let stopped_at = Instant::now();
+            control.request_cancel();
+            let (_, outcome) = finish(&rx);
+            assert_eq!(outcome, InstallOutcome::Cancelled);
+            assert!(stopped_at.elapsed() < Duration::from_secs(10));
+            assert!(!running(step), "the stopped step is still running");
+            assert!(!marker.exists(), "a step after the stop ran");
+        }
+
+        /// A state as `start_install_flow` leaves it for a live run, fed by `tx`.
+        fn running_state() -> (
+            crate::app::AppState,
+            std::sync::mpsc::Sender<InstallLogMsg>,
+            Arc<InstallControl>,
+        ) {
+            let mut state = crate::app::AppState::new(false);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let control = Arc::new(InstallControl::default());
+            state.install_running = true;
+            state.install_log_rx = Some(rx);
+            state.install_control = Some(control.clone());
+            (state, tx, control)
+        }
+
+        #[test]
+        fn the_result_message_sets_the_outcome_and_ends_the_log() {
+            let (mut state, tx, _) = running_state();
+            tx.send(InstallLogMsg::Finished(InstallOutcome::Failed(
+                "Command failed (exit 1): pacstrap".into(),
+            )))
+            .unwrap();
+            drop(tx);
+            state.drain_install_logs();
+            assert!(!state.install_running);
+            assert!(state.install_control.is_none());
+            assert_eq!(
+                state.install_outcome,
+                Some(InstallOutcome::Failed(
+                    "Command failed (exit 1): pacstrap".into()
+                ))
+            );
+            assert!(
+                state
+                    .install_log
+                    .iter()
+                    .any(|l| l == "Installation failed: Command failed (exit 1): pacstrap"),
+                "{:?}",
+                state.install_log
+            );
+        }
+
+        #[test]
+        fn a_thread_that_ends_without_a_result_is_a_failed_install() {
+            let (mut state, tx, _) = running_state();
+            // Every section marker arrived, which used to count as success.
+            state.install_section_titles = vec!["Steps".into()];
+            state.install_section_done = vec![false];
+            tx.send(InstallLogMsg::Line("::section_done::Steps".into()))
+                .unwrap();
+            drop(tx);
+            state.drain_install_logs();
+            assert!(matches!(
+                state.install_outcome,
+                Some(InstallOutcome::Failed(_))
+            ));
+        }
+
+        #[test]
+        fn ctrl_c_during_an_install_asks_before_stopping_it() {
+            let (mut state, _tx, control) = running_state();
+            assert!(!state.handle_quit_request(), "quit while installing");
+            assert_eq!(
+                state.popup_kind,
+                Some(crate::core::types::PopupKind::StopInstallConfirm)
+            );
+            // "Keep installing" is preselected.
+            assert_eq!(state.popup_selected_visible, 1);
+            assert!(!control.cancel_requested());
+
+            state.close_popup();
+            state.stop_install();
+            assert!(control.cancel_requested());
+            // Once a stop was requested, Ctrl+C quits even if a step ignores the stop.
+            assert!(state.handle_quit_request());
+        }
+
+        #[test]
+        fn the_stop_prompt_shows_its_title_and_closes_when_the_install_ends() {
+            let (mut state, tx, _control) = running_state();
+            assert!(!state.handle_quit_request());
+            let backend = ratatui::backend::TestBackend::new(100, 30);
+            let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+            terminal
+                .draw(|f| crate::render::draw(f, &mut state))
+                .expect("draw");
+            let text = super::buffer_text(terminal.backend().buffer());
+            assert!(text.contains("Stop the installation?"), "{text}");
+            assert!(text.contains("Keep installing"), "{text}");
+
+            tx.send(InstallLogMsg::Finished(InstallOutcome::Succeeded))
+                .expect("send");
+            state.drain_install_logs();
+            assert_eq!(state.popup_kind, None, "the stop prompt stays open");
+        }
+
+        #[test]
+        fn ctrl_c_quits_at_once_when_no_install_runs() {
+            let mut state = crate::app::AppState::new(false);
+            assert!(state.handle_quit_request());
+        }
+
+        #[test]
+        fn a_panic_is_a_failed_install_with_its_message() {
+            let payload =
+                std::panic::catch_unwind(|| panic!("index out of range")).expect_err("panics");
+            assert_eq!(
+                panic_outcome(payload.as_ref()),
+                InstallOutcome::Failed(
+                    "internal error in the installer: index out of range".into()
+                )
+            );
+        }
     }
 }

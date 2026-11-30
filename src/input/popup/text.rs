@@ -102,7 +102,9 @@ pub(crate) fn handle_search_slash(app: &mut AppState) -> bool {
     // so a search filter would show one option while Enter resolved another.
     if matches!(
         app.popup_kind,
-        Some(PopupKind::WipeConfirm) | Some(PopupKind::MinimalClearConfirm)
+        Some(PopupKind::WipeConfirm)
+            | Some(PopupKind::MinimalClearConfirm)
+            | Some(PopupKind::StopInstallConfirm)
     ) {
         return false;
     }
