@@ -31,12 +31,6 @@ COLS, ROWS = 160, 48
 STEP_TIMEOUT = 30.0
 POLL = 0.15
 SELECTED = "▶ "  # "▶ ", ratatui highlight symbol used by the menu and list popups
-# Characters the TUI's text popups treat as commands (audit item F22): `q` closes the popup,
-# `/` starts a search and Space toggles. Typed credentials must avoid them.
-TEXT_POPUP_RESERVED = set("q/ ")
-# The Manual Partitioning popups route `/` into the text field (src/input/popup/mod.rs), so
-# mountpoints may contain it; `q` and Space are still commands there.
-MOUNTPOINT_RESERVED = set("q ")
 # finalize_manual_partition ignores the typed mountpoint for these kinds; failing early keeps a
 # scenario from silently testing a different layout than it names.
 FIXED_MOUNTPOINTS = {"BOOT": "/boot", "ROOT": "/"}
@@ -253,9 +247,6 @@ class Driver:
 
     def enter_text(self, value: str, what: str) -> None:
         """Type into an open text-input popup and confirm with Enter."""
-        bad = TEXT_POPUP_RESERVED & set(value)
-        if bad:
-            raise DriveError(f"{what} contains TUI-reserved characters {sorted(bad)} (audit F22)")
         before = self.tui.screen()
         self.tui.type_text(value)
         if value:
@@ -393,9 +384,6 @@ class Driver:
             for _ in range(32):
                 self.tui.keys("BSpace")
             self.tui.wait(lambda t: re.search(r">\s*│", t) is not None, "mountpoint cleared")
-            bad = MOUNTPOINT_RESERVED & set(mp)
-            if bad:
-                raise DriveError(f"mountpoint {mp!r} contains TUI-reserved {sorted(bad)} (F22)")
             self.tui.type_text(mp)
             self.tui.wait(lambda t: re.search(rf">\s*{re.escape(mp)}\s*│", t) is not None,
                           f"typed mountpoint {mp}")

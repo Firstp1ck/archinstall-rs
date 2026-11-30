@@ -5,9 +5,11 @@ fn should_log_len(len: usize) -> bool {
     len <= 2 || len.is_multiple_of(5)
 }
 
-pub(crate) fn handle_text_backspace(app: &mut AppState) -> bool {
-    if matches!(
-        app.popup_kind,
+/// Popups whose focused field is free text. Every printable key, including `q`, `/` and
+/// Space, belongs to the field there; shortcuts apply only outside these fields.
+pub(crate) fn is_text_popup(kind: Option<PopupKind>) -> bool {
+    matches!(
+        kind,
         Some(PopupKind::MirrorsCustomServerInput)
             | Some(PopupKind::MirrorsCustomRepoName)
             | Some(PopupKind::MirrorsCustomRepoUrl)
@@ -26,7 +28,19 @@ pub(crate) fn handle_text_backspace(app: &mut AppState) -> bool {
             | Some(PopupKind::UserAddPasswordConfirm)
             | Some(PopupKind::ManualPartitionCreate)
             | Some(PopupKind::ManualPartitionMountpoint)
-    ) {
+    )
+}
+
+/// True when the next printable key should go into a text field rather than act as a
+/// shortcut. The units selector of the partition size popup is a list, not a field.
+pub(crate) fn takes_text(app: &AppState) -> bool {
+    is_text_popup(app.popup_kind)
+        && !(matches!(app.popup_kind, Some(PopupKind::ManualPartitionCreate))
+            && app.manual_create_focus_units)
+}
+
+pub(crate) fn handle_text_backspace(app: &mut AppState) -> bool {
+    if is_text_popup(app.popup_kind) {
         // In ManualPartitionCreate, only handle backspace when size field is focused
         if matches!(app.popup_kind, Some(PopupKind::ManualPartitionCreate))
             && app.manual_create_focus_units
@@ -44,27 +58,7 @@ pub(crate) fn handle_text_backspace(app: &mut AppState) -> bool {
 }
 
 pub(crate) fn handle_text_char(app: &mut AppState, c: char) -> bool {
-    if matches!(
-        app.popup_kind,
-        Some(PopupKind::MirrorsCustomServerInput)
-            | Some(PopupKind::MirrorsCustomRepoName)
-            | Some(PopupKind::MirrorsCustomRepoUrl)
-            | Some(PopupKind::NetworkIP)
-            | Some(PopupKind::NetworkGateway)
-            | Some(PopupKind::NetworkDNS)
-            | Some(PopupKind::DiskEncryptionPassword)
-            | Some(PopupKind::DiskEncryptionPasswordConfirm)
-            | Some(PopupKind::HostnameInput)
-            | Some(PopupKind::AdditionalPackageInput)
-            | Some(PopupKind::RootPassword)
-            | Some(PopupKind::RootPasswordConfirm)
-            | Some(PopupKind::UserAddUsername)
-            | Some(PopupKind::UserEditUsername)
-            | Some(PopupKind::UserAddPassword)
-            | Some(PopupKind::UserAddPasswordConfirm)
-            | Some(PopupKind::ManualPartitionCreate)
-            | Some(PopupKind::ManualPartitionMountpoint)
-    ) {
+    if is_text_popup(app.popup_kind) {
         if matches!(app.popup_kind, Some(PopupKind::ManualPartitionCreate)) {
             // When units focused, don't consume j/k so nav can handle
             if app.manual_create_focus_units {
@@ -89,6 +83,18 @@ pub(crate) fn handle_text_char(app: &mut AppState, c: char) -> bool {
         }
     }
     false
+}
+
+pub(crate) fn is_manual_partition_popup(kind: Option<PopupKind>) -> bool {
+    matches!(
+        kind,
+        Some(PopupKind::ManualPartitionTable)
+            | Some(PopupKind::ManualPartitionCreate)
+            | Some(PopupKind::ManualPartitionKindSelect)
+            | Some(PopupKind::ManualPartitionFilesystem)
+            | Some(PopupKind::ManualPartitionMountpoint)
+            | Some(PopupKind::ManualPartitionEdit)
+    )
 }
 
 pub(crate) fn handle_search_slash(app: &mut AppState) -> bool {

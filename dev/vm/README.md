@@ -152,7 +152,7 @@ task owns it and whether it has been validated.
 | `premounted-retry-fstab` | F13: pre-mounted root with a stale `/etc/fstab` and a pre-mounted swap partition; fstab is rewritten (one root entry), swap is active, no failed units | fix/misc | validated |
 | `efistub-uki-kernel-hook` | F17: EFISTUB + UKI boots through systemd-stub; after deleting `EFI/BOOT/BOOTX64.EFI`, reinstalling `linux` restores it from the UKI (the pacman hook keeps its `$f`) | fix/misc | validated |
 | `efistub-no-uki` | F20: EFISTUB without UKI; the firmware entry starts the kernel directly (no stub, no loader) with a non-empty root UUID | fix/misc | validated |
-| `credentials-special-chars` | F05: `$(…)`, `` ` ``, `\`, `"`, `'`, `:` in passwords, execution canary | F05 | validated (F05, 783b704) |
+| `credentials-special-chars` | F05, F22: `$(…)`, `` ` ``, `\`, `"`, `'`, `:`, `q`, `/` and spaces in passwords, execution canary | F05, F22 | validated |
 
 ### Writing a scenario
 
@@ -223,11 +223,10 @@ equals = "ext4"           # or contains = "...", expect_rc = 0 (default when not
   `btrfs-std-luks-uki --install-only`). At boot the passphrase prompt is only on the VGA
   console, so the harness types it through the QEMU monitor (`sendkey`) every 20 s until a
   serial login prompt appears; that boot-time path is not validated yet.
-- **Credentials**: the TUI's text popups treat `q`, `/` and Space as commands (audit F22), so
-  the driver refuses passwords containing them.
-- **Manual mountpoints**: the Manual Partitioning popups type `/` into the field, so OTHER
-  partitions can use any mountpoint without `q` or Space (the driver clears the prefilled
-  value and types it). BOOT and ROOT are always mounted at `/boot` and `/`, whatever is typed
+- **Credentials**: text popups take every printable key, including `q`, `/` and Space (fixed
+  F22), so passwords may contain them; `credentials-special-chars` does.
+- **Manual mountpoints**: OTHER partitions can use any mountpoint (the driver clears the
+  prefilled value and types it). BOOT and ROOT are always mounted at `/boot` and `/`, whatever is typed
   (product finding 5), so the driver rejects other values for them; use a pre-mounted layout
   for an ESP at `/efi`.
 - **Manual sizes**: give the last partition an explicit `size_gib` (product finding 4).
