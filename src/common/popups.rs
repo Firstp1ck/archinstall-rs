@@ -202,6 +202,7 @@ impl AppState {
     }
 
     pub fn open_user_username_input(&mut self) {
+        self.user_edit_index = None;
         self.popup_kind = Some(PopupKind::UserAddUsername);
         self.custom_input_buffer.clear();
         self.popup_open = true;
@@ -254,7 +255,12 @@ impl AppState {
         self.popup_open = true;
         self.popup_items = vec!["Yes".into(), "No".into()];
         self.popup_visible_indices = (0..self.popup_items.len()).collect();
-        self.popup_selected_visible = 0;
+        // Editing starts on the account's current choice; a new account starts on Yes.
+        let current_sudo = self
+            .user_edit_index
+            .and_then(|i| self.users.get(i))
+            .is_none_or(|u| u.is_sudo);
+        self.popup_selected_visible = if current_sudo { 0 } else { 1 };
         self.popup_in_search = false;
         self.popup_search_query.clear();
     }

@@ -723,12 +723,30 @@ impl AppState {
             issues.push("At least one user account must be added.".into());
         }
         // Names and passwords become `user:password` chpasswd lines and useradd arguments.
-        // Empty names are skipped by the user-setup plan, so they are not reported here.
-        for user in self.users.iter().filter(|u| !u.username.trim().is_empty()) {
+        // Every listed account must be usable: the user-setup plan would skip an empty name,
+        // and useradd leaves an account without a password locked.
+        for (i, user) in self.users.iter().enumerate() {
             if let Some(e) = credentials::username_error(&user.username) {
-                issues.push(format!("User '{}': {e}.", user.username));
+                if user.username.is_empty() {
+                    issues.push(format!("User #{}: {e}.", i + 1));
+                } else {
+                    issues.push(format!("User '{}': {e}.", user.username));
+                }
+                continue;
             }
-            if let Some(e) = credentials::password_error(&user.password) {
+            if self.users[..i].iter().any(|u| u.username == user.username) {
+                issues.push(format!(
+                    "User '{}' is listed more than once.",
+                    user.username
+                ));
+            }
+            if user.password.is_empty() {
+                issues.push(format!(
+                    "User '{}' has no password. Saved configurations do not keep passwords; \
+                     set one with Edit user.",
+                    user.username
+                ));
+            } else if let Some(e) = credentials::password_error(&user.password) {
                 issues.push(format!("User '{}' password: {e}.", user.username));
             }
         }
@@ -1806,7 +1824,7 @@ mod tests {
             .validate_install_requirements()
             .unwrap_or_default()
             .lines()
-            .filter(|l| l.contains("User '") || l.contains("Root password"))
+            .filter(|l| l.contains("- User ") || l.contains("Root password"))
             .map(str::to_string)
             .collect()
     }
@@ -1827,8 +1845,34 @@ mod tests {
         state.root_password = pw.into();
         state.root_password_confirm = pw.into();
         state.users.push(user("eve", pw));
-        state.users.push(user("build-bot2", ""));
+        state.users.push(user("build-bot2", "x"));
         assert_eq!(credential_issues(&state), Vec::<String>::new());
+    }
+
+    #[test]
+    fn validation_requires_a_usable_account_for_every_listed_user() {
+        let mut state = AppState::new(true);
+        state.root_password = "r".into();
+        state.root_password_confirm = "r".into();
+        // A loaded configuration restores names but never passwords.
+        state.users.push(user("eve", ""));
+        state.users.push(user("", "pw"));
+        state.users.push(user("bob", "pw"));
+        state.users.push(user("bob", "pw2"));
+        let issues = credential_issues(&state);
+        assert_eq!(issues.len(), 3, "{issues:?}");
+        assert!(
+            issues[0].starts_with("- User 'eve' has no password."),
+            "{issues:?}"
+        );
+        assert!(
+            issues[1].starts_with("- User #2: Username must not be empty"),
+            "{issues:?}"
+        );
+        assert!(
+            issues[2].starts_with("- User 'bob' is listed more than once"),
+            "{issues:?}"
+        );
     }
 
     #[test]

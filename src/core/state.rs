@@ -234,7 +234,11 @@ pub struct AppState {
     pub draft_user_password: String,
     pub draft_user_password_confirm: String,
     pub draft_user_is_sudo: bool,
+    /// Set while Edit user walks through the password and sudo popups: the final step then
+    /// updates this account instead of adding a new one.
+    pub user_edit_index: Option<usize>,
     pub username_reopen_after_info: bool,
+    pub userpw_empty_reopen_after_info: bool,
     pub userpass_reopen_after_info: bool,
     pub useredit_reopen_after_info: bool,
 
@@ -616,6 +620,8 @@ impl AppState {
             draft_user_password: String::new(),
             draft_user_password_confirm: String::new(),
             draft_user_is_sudo: false,
+            user_edit_index: None,
+            userpw_empty_reopen_after_info: false,
             username_reopen_after_info: false,
             userpass_reopen_after_info: false,
             useredit_reopen_after_info: false,

@@ -485,11 +485,23 @@ class Driver:
         pw = self.creds["user_password"]
         sudo = self.creds.get("user_sudo", True)
         self.goto("User Account")
-        self.select_decision("Add a user")
-        s = self.tui.screen()
-        self.tui.keys("Enter")
-        self.tui.wait_change(s, "username input")
-        self.enter_text(user, "username")
+        if self.creds.get("edit_loaded_user"):
+            # The scenario config lists the user; saved configurations keep no passwords, so
+            # Edit user keeps the name and sets the password and sudo choice.
+            self.select_decision("Edit user")
+            s = self.tui.screen()
+            self.tui.keys("Enter")
+            # The user list renders as a search box plus an "Options" list.
+            self.tui.wait(lambda t: "┌ Options" in t, "edit user list")
+            self.popup_select(user, "Options")
+            self.tui.wait(lambda t: "Edit username" in t, "edit username input")
+            self.enter_text("", "username (kept)")
+        else:
+            self.select_decision("Add a user")
+            s = self.tui.screen()
+            self.tui.keys("Enter")
+            self.tui.wait_change(s, "username input")
+            self.enter_text(user, "username")
         s = self.tui.wait(
             lambda t: "lowercase ASCII" in t or "assword" in t, "user password input"
         )

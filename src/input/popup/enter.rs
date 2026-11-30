@@ -122,6 +122,9 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
             } else if app.network_reopen_after_info_dns {
                 app.network_reopen_after_info_dns = false;
                 app.open_network_dns_input();
+            } else if app.userpw_empty_reopen_after_info {
+                app.userpw_empty_reopen_after_info = false;
+                app.open_user_password_input();
             } else if app.userpass_reopen_after_info {
                 app.userpass_reopen_after_info = false;
                 app.open_user_password_confirm_input();
@@ -328,6 +331,7 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
         Some(PopupKind::UserSelectEdit) => {
             if let Some(&global_idx) = app.popup_visible_indices.get(app.popup_selected_visible) {
                 app.selected_user_index = global_idx;
+                app.user_edit_index = None;
                 app.close_popup();
                 app.popup_kind = Some(PopupKind::UserEditUsername);
                 app.custom_input_buffer = app
@@ -359,20 +363,25 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
         }
         Some(PopupKind::UserEditUsername) => {
             let value = app.custom_input_buffer.trim().to_string();
+            let index = app.selected_user_index;
             let invalid = if value.is_empty() {
-                None
+                Some("Username must not be empty; use Delete user to remove the account".into())
             } else {
                 crate::core::credentials::username_error(&value)
+                    .or_else(|| duplicate_username_error(app, &value, Some(index)))
             };
             if let Some(e) = invalid {
                 app.useredit_reopen_after_info = true;
                 app.open_info_popup(e);
-            } else if app.selected_user_index < app.users.len() {
-                if let Some(u) = app.users.get_mut(app.selected_user_index) {
-                    u.username = value;
-                }
+            } else if index < app.users.len() {
+                app.users[index].username = value.clone();
+                // Passwords are never loaded from a saved configuration, so editing continues
+                // with the password and sudo choice; the final popup updates this account.
+                app.draft_user_username = value;
+                app.user_edit_index = Some(index);
                 app.custom_input_buffer.clear();
                 app.close_popup();
+                app.open_user_password_input();
             } else {
                 app.close_popup();
             }
@@ -506,6 +515,7 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                 None
             } else {
                 crate::core::credentials::username_error(&value)
+                    .or_else(|| duplicate_username_error(app, &value, None))
             };
             if let Some(e) = invalid {
                 app.username_reopen_after_info = true;
@@ -523,7 +533,13 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
             app.draft_user_password = app.custom_input_buffer.clone();
             app.custom_input_buffer.clear();
             app.close_popup();
-            app.open_user_password_confirm_input();
+            if app.draft_user_password.is_empty() {
+                // useradd leaves such an account locked: it could not log in or use sudo.
+                app.userpw_empty_reopen_after_info = true;
+                app.open_info_popup("User password must not be empty".into());
+            } else {
+                app.open_user_password_confirm_input();
+            }
         }
         Some(PopupKind::UserAddPasswordConfirm) => {
             app.draft_user_password_confirm = app.custom_input_buffer.clone();
@@ -544,12 +560,16 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
         Some(PopupKind::UserAddSudo) => {
             if let Some(&global_idx) = app.popup_visible_indices.get(app.popup_selected_visible) {
                 app.draft_user_is_sudo = global_idx == 0;
-                app.users.push(crate::app::UserAccount {
+                let account = crate::app::UserAccount {
                     username: app.draft_user_username.clone(),
                     password: app.draft_user_password.clone(),
                     password_hash: None,
                     is_sudo: app.draft_user_is_sudo,
-                });
+                };
+                match app.user_edit_index.take() {
+                    Some(i) if i < app.users.len() => app.users[i] = account,
+                    _ => app.users.push(account),
+                }
             }
             app.close_popup();
         }
@@ -928,6 +948,16 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
     false
 }
 
+/// Two accounts with one name would make `useradd` skip the second and `chpasswd` set the
+/// password twice. `editing` is the index of the account being renamed, which may keep its name.
+fn duplicate_username_error(app: &AppState, name: &str, editing: Option<usize>) -> Option<String> {
+    app.users
+        .iter()
+        .enumerate()
+        .any(|(i, u)| Some(i) != editing && u.username == name)
+        .then(|| format!("A user named '{name}' already exists"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::handle_enter;
@@ -1032,6 +1062,94 @@ mod tests {
         submit(&mut app, PopupKind::UserAddUsername, "eve:x");
         assert_eq!(app.popup_kind, Some(PopupKind::Info));
         assert!(app.draft_user_username.is_empty());
+    }
+
+    fn account(name: &str, sudo: bool) -> crate::app::UserAccount {
+        crate::app::UserAccount {
+            username: name.into(),
+            password: String::new(),
+            password_hash: Some("fingerprint".into()),
+            is_sudo: sudo,
+        }
+    }
+
+    fn choose(app: &mut AppState, item: usize) {
+        app.popup_selected_visible = item;
+        handle_enter(app);
+    }
+
+    #[test]
+    fn edit_user_sets_the_password_and_sudo_of_that_account() {
+        // As after loading a configuration: names and sudo flags, no passwords.
+        let mut app = AppState::new(true);
+        app.users = vec![account("eve", true), account("bob", false)];
+        app.popup_kind = Some(PopupKind::UserSelectEdit);
+        app.popup_open = true;
+        app.popup_items = vec!["eve".into(), "bob".into()];
+        app.popup_visible_indices = vec![0, 1];
+        choose(&mut app, 1);
+        assert_eq!(app.popup_kind, Some(PopupKind::UserEditUsername));
+        assert_eq!(app.custom_input_buffer, "bob");
+        submit(&mut app, PopupKind::UserEditUsername, "robert");
+        assert_eq!(app.popup_kind, Some(PopupKind::UserAddPassword));
+        submit(&mut app, PopupKind::UserAddPassword, "pw q/1");
+        submit(&mut app, PopupKind::UserAddPasswordConfirm, "pw q/1");
+        assert_eq!(app.popup_kind, Some(PopupKind::UserAddSudo));
+        assert_eq!(
+            app.popup_selected_visible, 1,
+            "starts on the current choice (No)"
+        );
+        choose(&mut app, 0);
+        assert_eq!(app.users.len(), 2, "edit must not add an account");
+        assert_eq!(app.users[0].username, "eve");
+        assert!(app.users[0].password.is_empty());
+        let bob = &app.users[1];
+        assert_eq!(
+            (bob.username.as_str(), bob.password.as_str()),
+            ("robert", "pw q/1")
+        );
+        assert!(bob.is_sudo);
+        assert_eq!(bob.password_hash, None);
+
+        // The next Add user adds again.
+        app.open_user_username_input();
+        submit(&mut app, PopupKind::UserAddUsername, "carol");
+        submit(&mut app, PopupKind::UserAddPassword, "c");
+        submit(&mut app, PopupKind::UserAddPasswordConfirm, "c");
+        choose(&mut app, 1);
+        assert_eq!(app.users.len(), 3);
+        assert_eq!(app.users[2].username, "carol");
+    }
+
+    #[test]
+    fn user_popups_reject_empty_passwords_empty_edits_and_duplicates() {
+        let mut app = AppState::new(true);
+        app.users = vec![account("eve", true), account("bob", false)];
+        submit(&mut app, PopupKind::UserAddUsername, "eve");
+        assert_eq!(app.popup_kind, Some(PopupKind::Info));
+        assert!(
+            app.popup_items[0].contains("already exists"),
+            "{:?}",
+            app.popup_items
+        );
+
+        handle_enter(&mut app);
+        app.selected_user_index = 1;
+        submit(&mut app, PopupKind::UserEditUsername, "eve");
+        assert_eq!(app.popup_kind, Some(PopupKind::Info));
+        handle_enter(&mut app);
+        submit(&mut app, PopupKind::UserEditUsername, "");
+        assert_eq!(app.popup_kind, Some(PopupKind::Info));
+        assert_eq!(app.users[1].username, "bob");
+        handle_enter(&mut app);
+        // Keeping its own name is allowed.
+        submit(&mut app, PopupKind::UserEditUsername, "bob");
+        assert_eq!(app.popup_kind, Some(PopupKind::UserAddPassword));
+
+        submit(&mut app, PopupKind::UserAddPassword, "");
+        assert_eq!(app.popup_kind, Some(PopupKind::Info));
+        handle_enter(&mut app);
+        assert_eq!(app.popup_kind, Some(PopupKind::UserAddPassword));
     }
 
     #[test]
