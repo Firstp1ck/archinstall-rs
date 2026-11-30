@@ -98,3 +98,11 @@ equals = "root=UUID="
 name = "the current boot entry is the Arch Linux EFISTUB entry"
 cmd = "sh -c 'cur=$(efibootmgr | sed -n \"s/^BootCurrent: //p\"); efibootmgr | grep -c \"^Boot$cur\\*\\? Arch Linux\"'"
 equals = "1"
+
+[[assert]]
+# The ESP copy is what the firmware loads. mkinitcpio's post hook refreshes it after every
+# rebuild, also one no kernel package caused.
+name = "a mkinitcpio reinstall (no kernel package) restores the ESP copy of the initramfs"
+cmd = "sh -c 'rm -f /boot/EFI/Linux/initramfs-linux.img; pacman -S --noconfirm mkinitcpio >/dev/null 2>&1; cmp -s /boot/initramfs-linux.img /boot/EFI/Linux/initramfs-linux.img && echo same'"
+equals = "same"
+timeout = 600

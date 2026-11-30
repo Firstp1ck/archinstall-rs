@@ -47,6 +47,6 @@
 
 ## Post-Install Maintenance
 
-- [ ] Confirm pacman hook refreshes `EFI/Linux` artifacts after kernel upgrades.
+- [ ] Confirm the mkinitcpio post hook refreshes `EFI/Linux` artifacts after kernel, microcode and mkinitcpio upgrades.
 - [ ] After each kernel update, verify `efibootmgr --verbose` still points to valid files.
 - [ ] Keep at least one known-good fallback path (`BOOTX64.EFI` or startup script).

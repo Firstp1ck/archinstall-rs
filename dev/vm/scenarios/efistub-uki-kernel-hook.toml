@@ -1,10 +1,12 @@
-# EFISTUB with Unified Kernel Images on the best-effort layout, plus a kernel reinstall that
+# EFISTUB with Unified Kernel Images on the best-effort layout, plus package reinstalls that
 # must refresh the removable-media copy of the UKI.
 #
 # Audit F17: the pacman hook that copies the UKI to EFI/BOOT/BOOTX64.EFI was written through an
 # unquoted heredoc, so its `$f` was expanded (to nothing) during the install and the hook
-# never copied anything. The assertion deletes that copy, reinstalls the kernel and checks
-# the hook put it back.
+# never copied anything. Follow-up: that hook fired only for kernel packages, so a UKI rebuilt
+# after a microcode, firmware or mkinitcpio update was not copied. The copy is now a mkinitcpio
+# post hook. The assertions delete the copy, reinstall the kernel or mkinitcpio and check the
+# hook put it back.
 #
 # Owner: fix/misc follow-ups (F17). Status: see the README table.
 
@@ -86,12 +88,18 @@ cmd = "test -e /sys/firmware/efi/efivars/StubInfo-4a67b082-0a4c-41cf-b6c7-440b29
 expect_rc = 0
 
 [[assert]]
-name = "the fallback hook keeps its loop variable"
-cmd = "grep -c '\"$f\"' /etc/pacman.d/hooks/99-efistub-uki-fallback.hook"
+name = "the UKI post hook keeps its loop variable"
+cmd = "grep -c '\"$f\"' /etc/initcpio/post/archinstall-uki-fallback"
 equals = "1"
 
 [[assert]]
 name = "a kernel reinstall restores EFI/BOOT/BOOTX64.EFI from the UKI"
 cmd = "sh -c 'esp=$(bootctl --print-esp-path 2>/dev/null || echo /boot); rm -f $esp/EFI/BOOT/BOOTX64.EFI; pacman -S --noconfirm linux >/dev/null 2>&1; cmp -s $esp/EFI/Linux/arch-linux.efi $esp/EFI/BOOT/BOOTX64.EFI && echo same'"
+equals = "same"
+timeout = 600
+
+[[assert]]
+name = "a mkinitcpio reinstall (no kernel package) restores EFI/BOOT/BOOTX64.EFI"
+cmd = "sh -c 'esp=$(bootctl --print-esp-path 2>/dev/null || echo /boot); rm -f $esp/EFI/BOOT/BOOTX64.EFI; pacman -S --noconfirm mkinitcpio >/dev/null 2>&1; cmp -s $esp/EFI/Linux/arch-linux.efi $esp/EFI/BOOT/BOOTX64.EFI && echo same'"
 equals = "same"
 timeout = 600

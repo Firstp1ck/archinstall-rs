@@ -6,8 +6,14 @@ use std::process::Command;
 const GRUB_BOOT_DIR: &str = "/boot";
 
 /// Target-side script that copies EFISTUB kernels to the ESP and rewrites `startup.nsh`;
-/// run once at install time and by the `99-efistub-direct` pacman hook.
+/// run once at install time and by the `archinstall-efistub` mkinitcpio post hook.
 pub const EFISTUB_REFRESH_HELPER: &str = "/usr/local/sbin/archinstall-efistub-refresh";
+/// mkinitcpio runs executables in this directory after each image it builds.
+pub const MKINITCPIO_POST_DIR: &str = "/etc/initcpio/post";
+/// Post hook that reruns [`EFISTUB_REFRESH_HELPER`] (EFISTUB without UKI).
+pub const EFISTUB_POST_HOOK: &str = "archinstall-efistub";
+/// Post hook that copies the UKI to `EFI/BOOT/BOOTX64.EFI` (EFISTUB with UKI).
+pub const UKI_FALLBACK_POST_HOOK: &str = "archinstall-uki-fallback";
 
 #[derive(Clone, Debug)]
 pub struct BootloaderPlan {
@@ -573,27 +579,21 @@ HOOK_EOF"
                             uki_default = first_ka.uki_default,
                         )));
 
-                        // Pacman hook: refresh fallback copy on kernel upgrade (any selected kernel).
-                        // The heredoc is quoted: `$f` belongs to the hook's shell, and an
-                        // unquoted one expanded it to nothing while writing the file.
-                        let hook_targets: String = state
-                            .selected_kernels
-                            .iter()
-                            .map(|k| format!("Target = {k}\n"))
-                            .collect();
+                        // mkinitcpio post hook: refresh the removable-media copy after every UKI
+                        // rebuild, whether a kernel, microcode, firmware or mkinitcpio update
+                        // caused it. The heredoc is quoted: `$f` belongs to the hook's shell.
                         cmds.push(chroot_cmd(&format!(
-                            "install -d -m 0755 /etc/pacman.d/hooks && cat > /etc/pacman.d/hooks/99-efistub-uki-fallback.hook <<'HOOK_EOF'\n\
-[Trigger]\n\
-Operation = Install\n\
-Operation = Upgrade\n\
-Type = Package\n\
-{hook_targets}\
-\n\
-[Action]\n\
-Description = Refresh UEFI fallback UKI copy after kernel upgrade\n\
-When = PostTransaction\n\
-Exec = /bin/sh -c 'for f in {esp}/EFI/Linux/{uki_default} {esp}/EFI/Linux/{uki_fallback}; do [ -f \"$f\" ] && /usr/bin/install -Dm 0644 \"$f\" {esp}/EFI/BOOT/BOOTX64.EFI && break; done'\n\
-HOOK_EOF",
+                            "install -d -m 0755 {post_dir} && cat > {post_dir}/{UKI_FALLBACK_POST_HOOK} <<'HOOK_EOF'\n\
+#!/bin/sh\n\
+# Written by archinstall-rs: copies the rebuilt UKI to the UEFI removable-media path.\n\
+for f in {esp}/EFI/Linux/{uki_default} {esp}/EFI/Linux/{uki_fallback}; do\n\
+  if [ -f \"$f\" ]; then exec /usr/bin/install -Dm 0644 \"$f\" {esp}/EFI/BOOT/BOOTX64.EFI; fi\n\
+done\n\
+echo \"archinstall-rs: no UKI in {esp}/EFI/Linux to copy to EFI/BOOT/BOOTX64.EFI\" >&2\n\
+exit 1\n\
+HOOK_EOF\n\
+chmod 0755 {post_dir}/{UKI_FALLBACK_POST_HOOK}",
+                            post_dir = MKINITCPIO_POST_DIR,
                             uki_default = first_ka.uki_default,
                             uki_fallback = first_ka.uki_fallback,
                         )));
@@ -702,25 +702,16 @@ HELPER_EOF\n\
                             initramfs = first_ka.initramfs,
                         )));
 
-                        // Pacman hook: rerun the helper after kernel upgrades
-                        let hook_targets: String = state
-                            .selected_kernels
-                            .iter()
-                            .map(|k| format!("Target = {k}\n"))
-                            .collect();
+                        // mkinitcpio post hook: rerun the helper after every initramfs rebuild,
+                        // whether a kernel, microcode, firmware or mkinitcpio update caused it.
                         cmds.push(chroot_cmd(&format!(
-                            "install -d -m 0755 /etc/pacman.d/hooks && cat > /etc/pacman.d/hooks/99-efistub-direct.hook <<'HOOK_EOF'\n\
-[Trigger]\n\
-Operation = Install\n\
-Operation = Upgrade\n\
-Type = Package\n\
-{hook_targets}\
-\n\
-[Action]\n\
-Description = Refresh EFISTUB startup.nsh after kernel upgrade\n\
-When = PostTransaction\n\
-Exec = {helper}\n\
-HOOK_EOF",
+                            "install -d -m 0755 {post_dir} && cat > {post_dir}/{EFISTUB_POST_HOOK} <<'HOOK_EOF'\n\
+#!/bin/sh\n\
+# Written by archinstall-rs: copies the rebuilt EFISTUB files to the ESP.\n\
+exec {helper}\n\
+HOOK_EOF\n\
+chmod 0755 {post_dir}/{EFISTUB_POST_HOOK}",
+                            post_dir = MKINITCPIO_POST_DIR,
                             helper = EFISTUB_REFRESH_HELPER,
                         )));
 

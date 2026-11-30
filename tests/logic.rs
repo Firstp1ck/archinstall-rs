@@ -730,8 +730,8 @@ fn bootloader_efistub_creates_efibootmgr_entry() {
         "non-UKI EFISTUB should write startup.nsh for firmware without persistent NVRAM: {joined}"
     );
     assert!(
-        joined.contains("99-efistub-direct.hook"),
-        "non-UKI EFISTUB should install pacman hook to refresh startup.nsh: {joined}"
+        joined.contains("/etc/initcpio/post/archinstall-efistub"),
+        "non-UKI EFISTUB should install a mkinitcpio post hook to refresh the ESP: {joined}"
     );
     assert!(
         joined.contains("efibootmgr -b"),
@@ -1050,8 +1050,8 @@ fn uki_efistub_points_to_uki_loader() {
         "EFISTUB UKI should install UEFI fallback copy: {joined}"
     );
     assert!(
-        joined.contains("99-efistub-uki-fallback.hook"),
-        "EFISTUB UKI should install pacman hook to refresh fallback: {joined}"
+        joined.contains("/etc/initcpio/post/archinstall-uki-fallback"),
+        "EFISTUB UKI should install a mkinitcpio post hook to refresh the fallback: {joined}"
     );
 }
 
@@ -1749,10 +1749,11 @@ fn btrfs_subvol_efistub_non_uki_nvram_cmdline_carries_rootflags() {
     }
 }
 
-/// Runs the generated EFISTUB startup.nsh writer and pacman hook writer in a sandbox:
+/// Runs the generated EFISTUB startup.nsh writer and post hook writer in a sandbox:
 /// `arch-chroot`, `findmnt`, `blkid` and `cryptsetup` are stubs on a private PATH, and
 /// `/boot`, `/etc` and `/usr/local/sbin` are rewritten into a temp dir, so nothing on the
-/// host is read or written. Returns (startup.nsh kernel line, hook text, helper path, sandbox).
+/// host is read or written. Returns (startup.nsh kernel line, post hook path, helper path,
+/// sandbox).
 #[cfg(unix)]
 fn run_efistub_writers(preset: usize, luks: bool) -> (String, String, String, tempfile::TempDir) {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1837,11 +1838,9 @@ fn run_efistub_writers(preset: usize, luks: bool) -> (String, String, String, te
         .find(|l| l.starts_with("%d:"))
         .unwrap_or_else(|| panic!("no kernel line in startup.nsh:\n{nsh}"))
         .to_string();
-    let hook =
-        std::fs::read_to_string(tmp.path().join("etc/pacman.d/hooks/99-efistub-direct.hook"))
-            .expect("hook");
+    let hook = tmp.path().join("etc/initcpio/post/archinstall-efistub");
     let helper_path = format!("{root}/sbin/archinstall-efistub-refresh");
-    (kernel_line, hook, helper_path, tmp)
+    (kernel_line, hook.display().to_string(), helper_path, tmp)
 }
 
 #[cfg(unix)]
@@ -1863,20 +1862,22 @@ fn btrfs_subvol_efistub_startup_nsh_and_hook_carry_rootflags() {
             "{ctx}"
         );
 
-        // pacman runs Exec without a shell: the hook must name the helper and nothing else.
-        let exec: Vec<&str> = hook.lines().filter(|l| l.starts_with("Exec")).collect();
-        assert_eq!(exec, vec![format!("Exec = {helper}").as_str()], "{hook}");
-        assert!(hook.contains("Target = linux\n"), "{hook}");
-
-        // What the hook does on a kernel upgrade: rerun the helper with no install-time state.
+        // mkinitcpio runs the post hook after each rebuild, whatever package caused it, with the
+        // kernel and image paths as arguments and none of the install-time state.
+        let hook_text = std::fs::read_to_string(&hook).expect("post hook");
+        assert!(
+            hook_text.contains(&format!("exec {helper}\n")),
+            "{hook_text}"
+        );
         let nsh = tmp.path().join("boot/startup.nsh");
         let before = std::fs::read_to_string(&nsh).expect("startup.nsh");
         std::fs::remove_file(&nsh).expect("rm startup.nsh");
-        let out = std::process::Command::new(&helper)
+        let out = std::process::Command::new(&hook)
+            .args(["/boot/vmlinuz-linux", "/boot/initramfs-linux.img"])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .output()
-            .expect("run helper");
+            .expect("run post hook");
         assert!(
             out.status.success(),
             "{}",
@@ -2089,9 +2090,10 @@ fn run_chroot_cmd_under(cmd: &str, root: &std::path::Path) {
 }
 
 #[test]
-fn efistub_uki_fallback_hook_keeps_its_loop_variable() {
-    // Earlier releases wrote this hook through an unquoted heredoc, so `$f` was expanded
-    // (to nothing) while installing and the hook never copied anything.
+fn efistub_uki_post_hook_copies_the_rebuilt_uki_to_the_removable_media_path() {
+    // Earlier releases wrote the fallback hook through an unquoted heredoc, so `$f` was
+    // expanded (to nothing) while installing and the hook never copied anything. The hook was
+    // also a pacman hook on kernel packages only; mkinitcpio now runs it after every rebuild.
     let mut state = make_state(); // UEFI
     state.disks_selected_device = Some("/dev/sda".into());
     state.bootloader_index = 2;
@@ -2103,37 +2105,47 @@ fn efistub_uki_fallback_hook_keeps_its_loop_variable() {
         "/dev/sda",
         &storage_plan,
     );
+    let hook_name = ai::core::services::bootloader::UKI_FALLBACK_POST_HOOK;
     let cmd = plan
         .commands
         .iter()
-        .find(|c| c.contains("99-efistub-uki-fallback.hook"))
-        .expect("fallback hook command");
+        .find(|c| c.contains(hook_name))
+        .expect("UKI post hook command");
 
-    let root = std::env::temp_dir().join(format!("ai-uki-hook-{}", std::process::id()));
-    std::fs::create_dir_all(root.join(format!(".{esp}/EFI/Linux"))).unwrap();
-    run_chroot_cmd_under(cmd, &root);
-    let hook =
-        std::fs::read_to_string(root.join("etc/pacman.d/hooks/99-efistub-uki-fallback.hook"))
-            .unwrap();
-    let exec = hook
-        .lines()
-        .find_map(|l| l.strip_prefix("Exec = "))
-        .expect("Exec line");
-    assert!(exec.contains("\"$f\""), "{hook}");
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let esp_dir = root.join(format!(".{esp}"));
+    std::fs::create_dir_all(esp_dir.join("EFI/Linux")).unwrap();
+    // The hook names the ESP by its chroot path; map it under the temporary root.
+    run_chroot_cmd_under(
+        &cmd.replace(&format!(" {esp}/"), &format!(" {}/", esp_dir.display())),
+        root,
+    );
+    let hook = root.join(format!("etc/initcpio/post/{hook_name}"));
+    let text = std::fs::read_to_string(&hook).unwrap();
+    assert!(text.contains("\"$f\""), "{text}");
 
-    // Run the Exec line as pacman would (it splits the line into words, honouring quotes):
-    // the default UKI must be copied to the removable-media path.
-    let uki = root.join(format!(".{esp}/EFI/Linux/arch-linux.efi"));
-    std::fs::write(&uki, b"uki").unwrap();
-    let exec = exec.replace(&format!("{esp}/"), &format!("{}{esp}/", root.display()));
-    let status = std::process::Command::new("bash")
-        .args(["-c", "eval \"set -- $1\"; exec \"$@\"", "_", &exec])
-        .status()
-        .unwrap();
-    assert!(status.success(), "{exec}");
-    let copied = std::fs::read(root.join(format!(".{esp}/EFI/BOOT/BOOTX64.EFI"))).unwrap();
+    let run_hook = || {
+        std::process::Command::new(&hook)
+            .args(["/boot/vmlinuz-linux", "/boot/initramfs-linux.img", "uki"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap()
+    };
+    // Without a UKI there is nothing to boot: the hook fails so mkinitcpio reports it.
+    let out = run_hook();
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no UKI"),
+        "{out:?}"
+    );
+
+    std::fs::write(esp_dir.join("EFI/Linux/arch-linux.efi"), b"uki").unwrap();
+    let out = run_hook();
+    assert!(out.status.success(), "{out:?}");
+    let copied = std::fs::read(esp_dir.join("EFI/BOOT/BOOTX64.EFI")).unwrap();
     assert_eq!(copied, b"uki");
-    std::fs::remove_dir_all(&root).ok();
 }
 
 /// A directory of stub commands (`name` → shell body) to put first on PATH.

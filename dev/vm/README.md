@@ -150,8 +150,8 @@ task owns it and whether it has been validated.
 | `bios-grub-manual-gpt` | F12: BIOS firmware, manual GPT with BIOS_BOOT + ext4 root at the default "rest of disk" size, GRUB | fix/misc | validated |
 | `bios-grub-manual-no-biosboot-refused` | F12: the same with an ESP instead of BIOS_BOOT is refused before erasing | fix/misc | validated; pre-fix binaries ask to erase the disk |
 | `premounted-retry-fstab` | F13: pre-mounted root with a stale `/etc/fstab` and a pre-mounted swap partition; fstab is rewritten (one root entry), swap is active, no failed units | fix/misc | validated |
-| `efistub-uki-kernel-hook` | F17: EFISTUB + UKI boots through systemd-stub; after deleting `EFI/BOOT/BOOTX64.EFI`, reinstalling `linux` restores it from the UKI (the pacman hook keeps its `$f`) | fix/misc | validated |
-| `efistub-no-uki` | F20: EFISTUB without UKI; the firmware entry starts the kernel directly (no stub, no loader) with a non-empty root UUID | fix/misc | validated |
+| `efistub-uki-kernel-hook` | F17: EFISTUB + UKI boots through systemd-stub; after deleting `EFI/BOOT/BOOTX64.EFI`, reinstalling `linux` and then `mkinitcpio` each restore it from the UKI (mkinitcpio post hook, keeps its `$f`) | fix/misc | validated; pre-fix binaries miss the mkinitcpio reinstall |
+| `efistub-no-uki` | F20: EFISTUB without UKI; the firmware entry starts the kernel directly (no stub, no loader) with a non-empty root UUID; a `mkinitcpio` reinstall refreshes the ESP copy of the initramfs | fix/misc | validated; pre-fix binaries miss the mkinitcpio reinstall |
 | `user-loaded-edit-password` | F23: the config lists the user without a password; Edit user keeps the name, sets the password and turns sudo on; login works, the account is in wheel and exists once | fix/misc | validated; pre-fix binaries close Edit user after the rename |
 | `hostname-shell-syntax-refused` | F26: a loaded hostname `vmh;reboot` is refused before the disk is touched | fix/misc | validated; pre-fix binaries ask to erase the disk |
 | `locale-de-utf8` | F27: de_DE.UTF-8 reaches /etc/locale.conf and `locale -a` on the installed system (its login prompt is German) | fix/misc | validated |
