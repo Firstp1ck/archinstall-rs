@@ -140,7 +140,7 @@ Follow-ups found while doing them, and their status on `fix/misc`:
 
 | Follow-up | Status |
 | --- | --- |
-| Best-effort auto layout supports btrfs only | Done on `feat/auto-layout-filesystems`: btrfs (default), ext4 or xfs root (`2443b7b`, `[disks] root_filesystem`; older configs load as btrfs) and the root's tools package. No defect: nothing offered a filesystem choice before. VM: `auto-ext4-luks-swap-sdboot` and `auto-xfs-grub-bios` pass (`b8ca698`), and a `69597c5` binary fails the xfs scenario. Manual and pre-mounted installs now get the tools of every filesystem they create or mount (`417da3d`); VM `manual-btrfs-xfs-f2fs-tools` and `premounted-xfs-f2fs-tools` pass (`52f3ba9`), and a `69597c5` binary installs none of the four packages. |
+| Best-effort auto layout supports btrfs only | Done on `feat/auto-layout-filesystems`: btrfs (default), ext4 or xfs root (`0ad1339`, `[disks] root_filesystem`; older configs load as btrfs) and the root's tools package. No defect: nothing offered a filesystem choice before. VM: `auto-ext4-luks-swap-sdboot` and `auto-xfs-grub-bios` pass (`4356e69`), and a `69597c5` binary fails the xfs scenario. Manual and pre-mounted installs now get the tools of every filesystem they create or mount (`3c6d0a4`); VM `manual-btrfs-xfs-f2fs-tools` and `premounted-xfs-f2fs-tools` pass (`a8dacc1`), and a `69597c5` binary installs none of the four packages. |
 | Manual "rest of disk" ROOT size can end past the device | Already fixed before this pass. |
 | zram and RAM disks offered as targets | Fixed in `69954f2`. |
 | GRUB with an encrypted `/boot` | Fixed in `cc373c8`. Best-effort on BIOS with LUKS puts `/boot` inside the LUKS2 root (manual mode cannot encrypt, pre-mounted is F10), and `grub-install` refused it after the disk was erased. GRUB now gets `GRUB_ENABLE_CRYPTODISK=y`; GRUB 2.16 unlocks the default Argon2id keyslot, so no PBKDF2 fallback is needed. VM: `bios-grub-luks-encrypted-boot` passes; the pre-fix binary stops at `grub-install`. Limine on BIOS: see the next row. |
@@ -163,7 +163,7 @@ Follow-ups found while doing them, and their status on `fix/misc`:
 | `*_reopen_after_info` flags survive Esc | Fixed in `d4cb728`. |
 
 Limine on BIOS now checks that `/boot` is FAT (`d6e1fce`). On `feat/auto-layout-filesystems`,
-`3c95b84` names the filesystem of a manual or pre-mounted `/boot` that is not FAT. The first VM run
-then showed that `limine bios-install` also needs a BIOS boot partition on GPT; `7c13f7a` requires
+`bb5fff4` names the filesystem of a manual or pre-mounted `/boot` that is not FAT. The first VM run
+then showed that `limine bios-install` also needs a BIOS boot partition on GPT; `cc7003d` requires
 one, as GRUB already did. VM: `bios-limine-manual-fat-boot` boots, `bios-limine-manual-no-biosboot-refused`
-passes (`52f3ba9`), and a `69597c5` binary asks to erase the disk in the refusal case.
+passes (`a8dacc1`), and a `69597c5` binary asks to erase the disk in the refusal case.

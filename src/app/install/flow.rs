@@ -1461,11 +1461,11 @@ mod tests {
 
     #[test]
     fn limine_on_bios_without_a_fat_boot_is_refused() {
+        // On BIOS the helper lays out BIOS_BOOT, the FAT partition and root; dropping the FAT
+        // partition leaves /boot on the ext4 root.
         let mut state = manual_state_with_esp_at("/boot", 3, false, false);
-        state.disks_partitions[0].role = Some("BIOS_BOOT".into());
-        state.disks_partitions[0].fs = None;
-        state.disks_partitions[0].mountpoint = None;
-        state.disks_partitions[0].size = Some("1048576".into());
+        let fat = state.disks_partitions.remove(1);
+        assert_eq!(fat.fs.as_deref(), Some("fat32"));
         let errors = StoragePlanner::compile(&state).expect_err("Limine BIOS without FAT /boot");
         let msg = &errors.last().expect("boot layout error").message;
         assert!(msg.starts_with("Limine on BIOS reads its files"), "{msg}");

@@ -5,7 +5,7 @@
 #
 # Limine's BIOS stage reads only FAT, and it loads limine.conf, limine-bios.sys and the
 # kernels from /boot. With a FAT partition at /boot the installer accepts Limine on BIOS;
-# with /boot on any other filesystem it refuses (bios-limine-auto-refused).
+# with /boot on any other filesystem it refuses. The best-effort layout gets a FAT /boot (bios-limine-luks-auto).
 #
 # Owner: feat/auto-layout-filesystems. Status: see the README table.
 

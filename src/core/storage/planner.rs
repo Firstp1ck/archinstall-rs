@@ -857,21 +857,6 @@ pub fn boot_layout_error(state: &AppState, plan: &StoragePlan) -> Option<Validat
         return limine_bios_layout_error(plan).map(|message| ValidationError { message });
     }
     if plan.esp_chroot_mountpoint() != "/efi" {
-        // Limine reads limine-bios.sys, limine.conf and the kernels only from FAT; on any
-        // other filesystem the installed disk stops at "Stage 3 file not found". The ESP
-        // test above already resolves /boot to a vfat mount when there is one.
-        let fat_boot = plan
-            .mounts
-            .iter()
-            .any(|m| m.target == "/mnt/boot" && !m.is_swap && m.fstype == "vfat");
-        if state.bootloader_index == 3 && !state.is_uefi() && !fat_boot {
-            return Some(ValidationError {
-                message: "Limine on BIOS reads its files and the kernels only from a FAT \
-                          partition, but /boot is not on one. Mount a FAT32 partition at \
-                          /boot, or choose GRUB."
-                    .into(),
-            });
-        }
         return None;
     }
     let message = match (state.bootloader_index, state.is_uefi(), state.uki_enabled) {
@@ -894,9 +879,10 @@ pub fn boot_layout_error(state: &AppState, plan: &StoragePlan) -> Option<Validat
 }
 
 /// Limine on BIOS loads `limine.conf`, `limine-bios.sys` and the kernels from `/boot`, and
-/// its BIOS stage reads only FAT (and ISO 9660). A `/boot` on the root filesystem (the
-/// best-effort layout on BIOS) or on any other type installs without an error but cannot
-/// boot, so it is refused before the disk is touched.
+/// its BIOS stage reads only FAT (and ISO 9660); on any other filesystem the installed disk
+/// stops at "Stage 3 file not found". The best-effort layout gives Limine on BIOS a FAT
+/// `/boot`; a manual or pre-mounted `/boot` on the root filesystem or on any other type is
+/// refused before the disk is touched.
 fn limine_bios_layout_error(plan: &StoragePlan) -> Option<String> {
     if plan.esp_chroot_mountpoint() == "/efi" {
         return Some(
@@ -912,14 +898,14 @@ fn limine_bios_layout_error(plan: &StoragePlan) -> Option<String> {
     match boot {
         Some(m) if m.fstype == "vfat" => None,
         Some(m) => Some(format!(
-            "Limine on BIOS can only read FAT, but /boot is {}. Format the partition at /boot \
-             as FAT32, or choose GRUB.",
+            "Limine on BIOS reads its files and the kernels only from FAT, but /boot is {}. \
+             Format the partition at /boot as FAT32, or choose GRUB.",
             m.fstype
         )),
         None => Some(
-            "Limine on BIOS can only read FAT, but /boot is on the root filesystem (the \
-             best-effort layout on BIOS has no /boot partition). Choose GRUB, or partition \
-             manually with a FAT32 partition at /boot (and a BIOS_BOOT partition on GPT)."
+            "Limine on BIOS reads its files and the kernels only from FAT, but /boot is on the \
+             root filesystem. Add a FAT32 partition at /boot (and a BIOS_BOOT partition on \
+             GPT), or choose GRUB."
                 .into(),
         ),
     }
@@ -3855,24 +3841,26 @@ mod tests {
     }
 
     #[test]
-    fn limine_on_bios_is_refused_with_boot_on_the_auto_root() {
+    fn limine_on_bios_auto_layout_has_a_fat_boot_for_every_root_filesystem() {
         for fs in AutoRootFilesystem::ALL {
             for luks in [false, true] {
                 let mut state = auto_state(fs, false, false, luks);
                 state.bootloader_index = 3;
-                let err = limine_bios_error(&state)
-                    .unwrap_or_else(|| panic!("{fs:?} luks={luks} must be refused"));
+                assert_eq!(limine_bios_error(&state), None, "{fs:?} luks={luks}");
+                let plan = StoragePlanner::compile(&state).expect("Limine BIOS auto plan");
                 assert!(
-                    err.contains("/boot is on the root filesystem") && err.contains("GRUB"),
-                    "{err}"
+                    plan.mounts
+                        .iter()
+                        .any(|m| m.target == "/mnt/boot" && m.fstype == "vfat"),
+                    "{fs:?} luks={luks}: {:?}",
+                    plan.mounts
                 );
-                // GRUB reads /boot from the root and stays accepted; Limine on UEFI loads
-                // from the ESP.
-                state.bootloader_index = 1;
-                assert_eq!(limine_bios_error(&state), None);
-                state.bootloader_index = 3;
-                state.firmware_uefi_override = Some(true);
-                assert_eq!(limine_bios_error(&state), None);
+                let root = plan
+                    .mounts
+                    .iter()
+                    .find(|m| m.target == "/mnt")
+                    .expect("root mount");
+                assert_eq!(root.fstype, fs.name(), "{fs:?} luks={luks}");
             }
         }
     }
