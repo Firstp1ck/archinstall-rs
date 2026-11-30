@@ -98,6 +98,29 @@ class RetentionTest(unittest.TestCase):
         self.assertEqual(removed, [old_overlay.resolve()])
         self.assertTrue(old_install.exists() and new_install.exists())
 
+    def test_symlinked_run_and_its_target_survive(self):
+        # An archived run outside runs/, linked back in under a matching run name.
+        archive = Path(self._tmp.name) / "archive" / "20261130T000001Z-ext4-grub-uefi"
+        archive.mkdir(parents=True)
+        (archive / "sentinel").write_text("keep me")
+        link = self.runs / archive.name
+        link.symlink_to(archive, target_is_directory=True)
+        new = self.run_dir("000002", "ext4-grub-uefi")
+        self.assertEqual(self.prune("ext4-grub-uefi", new), [])
+        self.assertTrue(link.is_symlink())
+        self.assertEqual((archive / "sentinel").read_text(), "keep me")
+
+    def test_install_backing_a_symlinked_overlay_survives(self):
+        base = self.run_dir("000001", "ext4-grub-uefi")
+        archive = Path(self._tmp.name) / "archive" / "20261130T000002Z-selftest"
+        archive.mkdir(parents=True)
+        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b",
+                        str(base / "disk.qcow2"), str(archive / "disk.qcow2"), "16M"], check=True)
+        (self.runs / archive.name).symlink_to(archive, target_is_directory=True)
+        new = self.run_dir("000003", "ext4-grub-uefi")
+        self.assertEqual(self.prune("ext4-grub-uefi", new), [])
+        self.assertTrue(base.exists())
+
     def test_unreadable_chain_prunes_nothing(self):
         old = self.run_dir("000001", "a")
         broken = self.run_dir("000002", "b")

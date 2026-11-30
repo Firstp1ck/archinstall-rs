@@ -635,7 +635,15 @@ def prune_old_runs(
     an older install must not delete the scenario's newest install. Returns what was removed.
     """
     runs = runs or SCRATCH_ROOT / "runs"
-    all_dirs = {d.resolve() for d in runs.iterdir() if d.is_dir() and RUN_DIR_RE.fullmatch(d.name)}
+    runs_real = runs.resolve()
+    entries = [d for d in runs.iterdir() if RUN_DIR_RE.fullmatch(d.name) and d.is_dir()]
+    # A symlinked run (e.g. an archived run linked back in) points outside the scratch root:
+    # never delete it or its target, but still protect what its overlay is backed by.
+    linked = {d.resolve() for d in entries if d.is_symlink()}
+    all_dirs = {
+        d.resolve() for d in entries
+        if not d.is_symlink() and d.resolve().parent == runs_real
+    }
     candidates = {
         d for d in all_dirs
         if RUN_DIR_RE.fullmatch(d.name).group("scenario") == scenario_name
@@ -644,7 +652,7 @@ def prune_old_runs(
     try:
         if overlays_only:
             candidates = {d for d in candidates if is_overlay(d)}
-        retained = all_dirs - candidates
+        retained = (all_dirs - candidates) | linked
         pending = list(retained)
         while pending:
             for parent in backing_run_dirs(pending.pop(), runs):
@@ -656,6 +664,7 @@ def prune_old_runs(
         log(f"retention: not pruning, cannot read backing chains: {e}")
         return []
     for d in sorted(candidates):
+        assert d.parent == runs_real and not d.is_symlink(), d
         shutil.rmtree(d, ignore_errors=True)
         log(f"retention: removed {d}")
     return sorted(candidates)
