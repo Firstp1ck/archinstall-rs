@@ -7,9 +7,11 @@
 /// shadow's `useradd` rejects longer names by default (`USER_NAME_MAX_LENGTH`).
 pub const USERNAME_MAX_LEN: usize = 32;
 
-/// shadow's chpasswd reads each line into a `BUFSIZ` buffer (8192 on glibc) and aborts
-/// the whole batch on a longer line; this cap keeps `name:password\n` well inside it.
-pub const PASSWORD_MAX_BYTES: usize = 4096;
+/// Arch builds chpasswd with PAM, and `pam_unix` rejects passwords longer than
+/// `PAM_MAX_RESP_SIZE` (512 bytes), even for root. Rejecting them here reports the problem
+/// before any destructive step instead of failing in "System configuration" after pacstrap.
+/// The secondary bound, chpasswd's `BUFSIZ` line buffer (8192 on glibc), is far above this.
+pub const PASSWORD_MAX_BYTES: usize = 512;
 
 /// Returns why `name` cannot be used as a login name, or `None` when it is valid.
 ///

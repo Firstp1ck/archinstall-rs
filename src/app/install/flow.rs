@@ -916,6 +916,50 @@ impl AppState {
 mod tests {
     use crate::app::AppState;
 
+    /// Markers taken from a shell-hostile password; none may appear in a shell step.
+    const HOSTILE_PW: &str = "a$HOME b`id`c$(touch /tmp/pwned)d\\e\"f'g:h i";
+
+    #[test]
+    fn no_install_section_puts_a_secret_in_a_shell_step() {
+        for dry_run in [false, true] {
+            let mut state = AppState::new(dry_run);
+            state.disks_selected_device = Some("/dev/sda".into());
+            state.firmware_uefi_override = Some(true);
+            state.root_password = HOSTILE_PW.into();
+            state.root_password_confirm = HOSTILE_PW.into();
+            state.disk_encryption_type_index = 1;
+            state.disk_encryption_password = format!("luks-{HOSTILE_PW}");
+            state.disk_encryption_password_confirm = format!("luks-{HOSTILE_PW}");
+            state.users.push(crate::core::types::UserAccount {
+                username: "eve".into(),
+                password: format!("user-{HOSTILE_PW}"),
+                password_hash: None,
+                is_sudo: true,
+            });
+            let sections = state.build_install_sections("/dev/sda");
+            assert!(
+                sections.iter().all(|(name, _)| name != "Error"),
+                "storage plan must compile: {sections:?}"
+            );
+            let mut structured = 0;
+            for (name, cmds) in &sections {
+                for cmd in cmds {
+                    let Some(shell) = cmd.as_shell() else {
+                        structured += 1;
+                        continue;
+                    };
+                    for marker in ["pwned", "$HOME b", "chpasswd"] {
+                        assert!(!shell.contains(marker), "{name}: {shell}");
+                    }
+                }
+            }
+            assert!(
+                structured >= 3,
+                "expected LUKS and chpasswd steps: {sections:?}"
+            );
+        }
+    }
+
     fn luks_state() -> AppState {
         let mut state = AppState::new(true);
         state.disks_selected_device = Some("/dev/sda".into());
