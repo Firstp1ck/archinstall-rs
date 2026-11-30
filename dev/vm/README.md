@@ -1,0 +1,223 @@
+# VM install/reboot harness
+
+Unattended, headless check that a real archinstall-rs install boots. One command installs
+into a QEMU/KVM guest by driving the real TUI with keystrokes, boots the installed disk,
+logs in on the serial console and runs assertions.
+
+```bash
+cargo build --release --locked
+dev/vm/run-scenario baseline-ext4-sdboot --binary target/release/archinstall-rs
+```
+
+Exit status 0 means both phases passed. The last stdout line is
+`VMH_RESULT {...}` (JSON with `ok`, `error`, `timings`, `run_dir`); the same data, plus every
+assertion's output, is in `<run_dir>/result.json`.
+
+## Prerequisites
+
+- `qemu-system-x86_64` with KVM (`/dev/kvm` accessible), `qemu-img`, OVMF from `edk2-ovmf`
+  (`/usr/share/edk2/x64/OVMF_CODE.4m.fd`, `OVMF_VARS.4m.fd`), `bsdtar`.
+- Python 3.11+ with `pexpect` (host side). The guest side uses the ISO's own Python and tmux.
+- An Arch ISO, default `/mnt/SSD_NVME_4TB/ISO/archlinux-x86_64.iso` (`--iso <path>` to
+  override). Tested with the 2026.03 ISO (volume `ARCH_202603`).
+- Network access for the guest (SLIRP user networking); packages are downloaded per run.
+
+## How it works
+
+1. **Install phase.** The kernel, initramfs and boot options are read from the ISO's
+   `loader/entries/01-archiso-linux.conf` and cached under
+   `/mnt/SSD_NVME_4TB/Development/Caches/archinstall-rs-vm/iso-<sha256>/`. QEMU boots them
+   directly (`-kernel/-initrd`, `console=ttyS0,115200` appended), so there is no boot menu.
+   The harness logs in as root on the serial console, mounts two 9p shares (read-only payload
+   with the binary, `job.json` and `guest/drive.py`; writable results) and starts the guest
+   driver.
+2. **Guest driver** (`guest/drive.py`). Runs an optional pre-install hook, writes the
+   scenario config to `/root/work/archinstall-rs.config.toml`, starts
+   `archinstall-rs --debug` in a 160x48 tmux session and drives it with `tmux send-keys`.
+   Every step waits on `tmux capture-pane` text (the `▶` highlight, popup titles), never on
+   fixed sleeps alone. It loads the config through Configuration → Load Configuration (row 0
+   is the file in the working directory), then sets what configs cannot carry: target disk
+   (or manual partitions), disk-encryption passphrase, root password, user. It then presses
+   `[ Install ]` and waits for the installer's own completion marker in `debug.log`
+   (`state: install_completed=true`), declines the reboot prompt, copies `run.log`,
+   `debug.log` and screen captures to the results share and powers off.
+3. **Boot phase.** QEMU boots the qcow2 alone with the same OVMF VARS copy. The harness waits
+   for `login:` on serial, logs in as the scenario user, then `su -` with the root password
+   (both credentials are checked), runs each assertion between printed markers and powers off.
+
+**The only change the harness makes to the installed system** is
+`systemctl --root=/mnt enable serial-getty@ttyS0.service` after a successful install, so the
+boot phase can log in over serial. Everything else is the installer's work.
+
+### Timeouts and failure handling
+
+- Every wait has a timeout: ISO shell 240 s, each TUI step 30 s, install
+  `scenario.install_timeout` (default 3600 s), boot to login `scenario.boot_timeout`
+  (default 300 s), power-off 120 s. `run-scenario` adds an outer `timeout`
+  (`VMH_OUTER_TIMEOUT`, default 5400 s).
+- Boot-phase failures that can never reach a login prompt (firmware could not start the
+  entry, missing initrd, kernel panic, emergency mode, `grub rescue>`) fail immediately
+  instead of waiting out the timeout.
+- On any failure or signal (SIGTERM from `timeout`, Ctrl-C) QEMU is stopped via the monitor
+  `quit`, then killed; the VGA screen is saved as `screen-<phase>-failure.ppm`.
+- The guest driver stops when the installer ends without its completion marker and reports
+  the last screen; `run.log` in the results shows the failing command.
+
+## Artifacts
+
+`/mnt/SSD_NVME_4TB/Development/Scratch/archinstall-rs-vm/runs/<UTC>-<scenario>/`:
+
+| Path | Content |
+| --- | --- |
+| `result.json` | phases, timings, assertions, error |
+| `serial-install.log`, `serial-boot.log` | full serial console of each phase |
+| `guest-driver.log` | guest driver output |
+| `results/run.log`, `results/debug.log` | installer logs from the guest |
+| `results/screens/NNN-<step>.txt` | TUI screen after each driver step |
+| `results/target-findmnt.txt` | target mounts at the end of the install |
+| `disk.qcow2`, `OVMF_VARS.4m.fd` | installed disk (20 GiB sparse) and its firmware vars |
+| `qemu-<phase>.cmd` | exact QEMU command lines |
+
+Only the newest run per scenario is kept (older ones are deleted at the end of a run; create
+a `KEEP` file in a run directory to protect it). `--keep-old-runs` disables pruning. Clean up
+everything with:
+
+```bash
+rm -rf /mnt/SSD_NVME_4TB/Development/Scratch/archinstall-rs-vm/runs
+rm -rf /mnt/SSD_NVME_4TB/Development/Caches/archinstall-rs-vm   # ISO boot-file cache
+```
+
+The harness writes nothing else, except a short-lived QEMU monitor socket in `/tmp/vmh-*`
+(unix socket paths are limited to 108 bytes). It only ever writes qcow2 images; no host block
+device is touched.
+
+## Lock
+
+`run-scenario` holds `/mnt/SSD_NVME_4TB/Development/Build/tmp/archinstall-rs-vm.lock` for the
+whole run, so only one VM runs at a time on the host. Calling `run_scenario.py` directly
+skips the lock; do that only for development.
+
+## Options
+
+```text
+dev/vm/run-scenario <scenario> --binary <path>   full run
+  --boot-only <run_dir>     skip install; boot a copy-on-write overlay of that run's disk
+  --wrong-password          harness self-test: log in with a wrong user password
+  --install-only            stop after the install phase
+  --iso <path>              other ISO
+  --keep-old-runs           do not prune older runs of the scenario
+```
+
+`--boot-only` makes assertion work cheap: install once, then iterate on assertions against
+the same disk in about a minute per run.
+
+## Scenarios
+
+One TOML file per scenario in `scenarios/`. The comment header says what it covers, which
+task owns it and whether it has been validated.
+
+| Scenario | Covers | Owner | Status |
+| --- | --- | --- | --- |
+| `baseline-ext4-sdboot` | manual ESP at /boot + ext4, systemd-boot, Minimal | F00 | blocked by a product bug (see below) |
+| `ext4-grub-uefi` | same layout with GRUB | F00 | validated |
+| `auto-btrfs-flat-sdboot` | Best-effort layout, btrfs flat, systemd-boot | F00 | install validated; boot blocked by the same bug |
+| `harness-selftest-wrong-fstype` | negative test: an assertion that must fail | F00 | validated |
+| `btrfs-std-sdboot` | F03 plain: `rootflags=subvol=@` | F03 | unvalidated |
+| `btrfs-std-luks-uki` | F03/F02: LUKS + subvolumes + UKI | F03 | unvalidated |
+| `grub-efi-at-efi-premounted` | F04: pre-mounted, ESP at /efi, GRUB | F04 | unvalidated |
+| `credentials-special-chars` | F05: `$ \` ( ) \ " ' :` in passwords | F05 | unvalidated |
+
+### Writing a scenario
+
+```toml
+# What it covers, owner, status.
+
+config = '''
+# An archinstall-rs config, as written by Configuration -> Save. Mirror regions use the
+# placeholder @REGION:<Country>@, resolved in the guest from `reflector --list-countries`
+# (the installer matches the whole row, including the changing mirror count).
+'''
+
+[scenario]
+base = "other-scenario"   # optional: inherit everything, override tables shallowly
+description = "..."
+owner = "F0x"
+status = "unvalidated"    # or "validated"
+firmware = "uefi"         # or "bios" (SeaBIOS; no OVMF)
+disk_size = "20G"
+install_timeout = 2400
+boot_timeout = 240
+
+[credentials]             # test-only literals, never real secrets
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+luks_passphrase = "lukspass42"   # optional; [a-z0-9] only (typed via QEMU sendkey)
+
+[install]
+disk_mode = "auto"        # "auto" (Best-effort), "manual" or "premounted"
+target_disk = "/dev/vda"
+# manual only: partitions created in the free space, in order
+partitions = [
+  { kind = "BOOT", fs = "fat32", mountpoint = "/boot", size_gib = 1 },
+  { kind = "ROOT", fs = "ext4", mountpoint = "/" },
+]
+# optional shell run as root in the ISO before the TUI starts (bash -euo pipefail)
+pre_install = '''
+parted -s /dev/vda mklabel gpt mkpart ESP fat32 1MiB 1025MiB set 1 esp on mkpart root ext4 1025MiB 100%
+udevadm settle; mkfs.fat -F 32 /dev/vda1; mkfs.ext4 -F -q /dev/vda2
+mount /dev/vda2 /mnt; mount --mkdir /dev/vda1 /mnt/efi
+'''
+
+[[assert]]                # run as root after login; all given checks must hold
+name = "root filesystem is ext4"
+cmd = "findmnt -no FSTYPE /"
+equals = "ext4"           # or contains = "...", expect_rc = 0 (default when nothing else)
+```
+
+- **Pre-mounted layouts** (for example the ESP at `/efi`): partition, format and mount under
+  `/mnt` in `pre_install`, and set `disk_mode = "premounted"`.
+- **LUKS**: set `encryption_type = "LUKS"` in the config and `credentials.luks_passphrase`.
+  The driver enters it in the Disk Encryption screen; at boot the passphrase prompt is only
+  on the VGA console, so the harness types it through the QEMU monitor (`sendkey`) every 20 s
+  until a serial login prompt appears. This path is not validated yet.
+- **Credentials**: the TUI's text popups treat `q`, `/` and Space as commands (audit F22), so
+  the driver refuses passwords containing them.
+- The config loader reports every empty field as "missing". The driver fails only when a
+  field that matters did not load (locales, regions, disk mode, bootloader, hostname,
+  timezone, experience, kernels, network, swap, audio); extend with
+  `install.required_loaded_sections`.
+
+## Timings
+
+Measured on the development host (32 cores, NVMe, KVM, 4 vCPU / 4 GiB guest), warm ISO cache:
+
+| Phase | Time |
+| --- | --- |
+| ISO boot to root shell | ~13 s |
+| TUI configuration by keystrokes | ~2-5 s |
+| Installer (Minimal, one kernel, downloads included) | ~40-60 s |
+| Guest power-off | ~3 s |
+| Installed system boot to serial login | see `result.json` |
+
+The first run also hashes the ISO and extracts the kernel (a few seconds). Package downloads
+dominate the installer time and depend on the mirror; nothing is cached between runs.
+
+## Known product findings from the harness
+
+Found while bringing the harness up on `fix/misc` @ `433584c` (not fixed here; F00 changes no
+product code):
+
+1. **systemd-boot entries are unbootable on Intel/AMD CPUs without UKI.**
+   `src/core/services/bootloader.rs:460` builds the microcode line as
+   `format!("initrd  /{u}\\n")`; the escaped `\n` reaches the heredoc literally, so
+   `arch.conf` contains `initrd  /amd-ucode.img\ninitrd  /initramfs-linux.img` and
+   systemd-boot fails with `Error preparing initrd: Not found`. This blocks
+   `baseline-ext4-sdboot`, `auto-btrfs-flat-sdboot` and `btrfs-std-sdboot`.
+2. **Network mode `CopyISO` aborts the install.** The step
+   `arch-chroot /mnt bash -lc '... rm -f /etc/resolv.conf && ln -s ...'` fails with
+   `rm: cannot remove '/etc/resolv.conf': Device or resource busy`, because `arch-chroot`
+   bind-mounts the host's resolv.conf over it. Scenarios use `NetworkManager` instead.
+3. **Best-effort layout is btrfs-only.** An ext4 root needs manual partitioning, which is why
+   the baseline uses it.

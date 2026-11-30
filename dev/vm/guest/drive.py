@@ -35,13 +35,13 @@ SELECTED = "▶ "  # "▶ ", ratatui highlight symbol used by the menu and list 
 # `/` starts a search and Space toggles. Typed credentials must avoid them.
 TEXT_POPUP_RESERVED = set("q/ ")
 
-# Load warnings that are expected for every harness config: the installer deliberately drops
-# the target disk and partitions on load, and passwords/users are entered in the UI.
-ALLOWED_MISSING = (
-    "Disks: reconfigure partitioning (safety)",
-    "Disks: selected_device",
-    "Users: list",
-    "System: root_password_hash",
+# The installer reports every empty or dropped config field as a "missing section" (empty
+# lists, the deliberately dropped target disk, passwords). Only these prefixes indicate that
+# the scenario config did not apply; a scenario can extend the list via
+# install.required_loaded_sections.
+REQUIRED_LOADED = (
+    "Locales", "Mirrors: regions", "Disks: mode", "Bootloader", "System: hostname",
+    "System: timezone", "Experience", "Kernels", "Network", "Swap", "Audio",
 )
 
 
@@ -262,12 +262,11 @@ class Driver:
         self.tui.keys("Enter")
         self.wait_popup_closed("config load info closed")
         missing = self.load_missing_sections()
-        unexpected = [m for m in missing if m not in ALLOWED_MISSING]
-        allowed_extra = set(self.install.get("allowed_missing_sections", []))
-        unexpected = [m for m in unexpected if m not in allowed_extra]
+        required = REQUIRED_LOADED + tuple(self.install.get("required_loaded_sections", []))
+        unexpected = [m for m in missing if m.startswith(required)]
         log(f"config loaded; missing sections: {missing}")
         if unexpected:
-            raise DriveError(f"config load reported unexpected missing sections: {unexpected}")
+            raise DriveError(f"scenario config did not apply; missing sections: {unexpected}")
 
     def load_missing_sections(self) -> list[str]:
         text = (WORKDIR / "debug.log").read_text(errors="replace")
@@ -289,6 +288,17 @@ class Driver:
             title = self.popup_title_containing(s, target)
             self.popup_select(target, title)
             self.wait_popup_closed("disk selected")
+        elif mode == "manual":
+            self.select_decision("Manual Partitioning")
+            self.tui.keys("Enter")
+            target = self.install.get("target_disk", "/dev/vda")
+            s = self.tui.wait_text(target, "disk device list popup")
+            self.popup_select(target, self.popup_title_containing(s, target))
+            for spec in self.install.get("partitions", []):
+                self.create_manual_partition(spec)
+            self.tui.snap("manual-table-done")
+            self.tui.keys("Escape")
+            s = self.wait_popup_closed("manual partition table closed")
         elif mode == "premounted":
             self.select_decision("Pre-mounted configuration")
             self.tui.keys("Enter")
@@ -301,6 +311,64 @@ class Driver:
         else:
             raise DriveError(f"unsupported install.disk_mode {mode!r}")
         self.tui.snap("disk-done")
+
+    def create_manual_partition(self, spec: dict) -> None:
+        """Create one partition in the free space via the Manual Partitioning popups.
+
+        spec: kind (BOOT|SWAP|ROOT|OTHER), fs (e.g. fat32, ext4), mountpoint, and optional
+        size_gib (default: the installer's own default, 1 GiB for BOOT, rest of disk for ROOT).
+        """
+        kind = spec["kind"]
+        # These popups draw their list in a box titled "Options" (the window title stays
+        # blank), so each step is recognised by its content instead.
+        self.wait_partition_table()
+        self.popup_select("free", "Options")
+        s = self.tui.wait(lambda t: "OTHER" in t and "SWAP" in t, "partition type popup")
+        self.popup_select(kind, self.popup_title_containing(s, "OTHER"))
+        s = self.tui.wait_text("--UNITS--", "partition size popup")
+        if "size_gib" in spec:
+            for _ in range(12):
+                self.tui.keys("BSpace")
+            self.tui.type_text(str(int(spec["size_gib"])))
+        self.tui.snap(f"size-{kind}")
+        # First Enter moves focus to the units list (GiB preselected), the second confirms.
+        self.tui.keys("Enter")
+        time.sleep(0.3)  # focus-only change; confirmed by the next text wait
+        self.tui.keys("Enter")
+        if kind == "SWAP":
+            self.wait_partition_table()
+            return
+        fs = spec["fs"]
+        s = self.tui.wait(lambda t: "--UNITS--" not in t and f" {fs}" in t, "filesystem popup")
+        self.tui.snap(f"fs-{kind}")
+        self.popup_select_exact(fs, self.popup_title_containing(s, fs))
+        s = self.tui.wait(
+            lambda t: "Status   | Path" not in t and f"{SELECTED}{fs}" not in t, "mountpoint popup"
+        )
+        self.tui.snap(f"mountpoint-{kind}")
+        for _ in range(16):
+            self.tui.keys("BSpace")
+        self.enter_text(spec["mountpoint"], "mountpoint")
+        self.wait_partition_table()
+        self.tui.snap(f"created-{kind}")
+
+    def wait_partition_table(self) -> str:
+        return self.tui.wait(
+            lambda t: "Status   | Path" in t and "Free space" in t, "manual partition table"
+        )
+
+    def popup_select_exact(self, value: str, title: str) -> None:
+        """Like popup_select, but the highlighted row must equal `value` exactly."""
+        for _ in range(30):
+            s = self.tui.screen()
+            cur = selected_row(panel(s, title))
+            if cur == value:
+                break
+            self.tui.keys("Down")
+            self.tui.wait_change(s, f"popup move towards {value!r}")
+        else:
+            raise DriveError(f"popup row {value!r} not found in {title!r}")
+        self.tui.keys("Enter")
 
     def popup_title_containing(self, screen: str, needle: str) -> str:
         """Find the title text of the bordered box that contains `needle`."""
@@ -483,10 +551,19 @@ def resolve_regions(config: str) -> str:
     names = re.findall(r"@REGION:([^@]+)@", config)
     if not names:
         return config
-    out = subprocess.run(
-        ["reflector", "--list-countries"], capture_output=True, text=True, timeout=120
-    )
-    rows = [line.strip() for line in out.stdout.splitlines() if line.strip()]
+    rows: list[str] = []
+    # The list comes from archlinux.org, which can fail while the ISO's network is still
+    # coming up; retry a bounded number of times.
+    for attempt in range(1, 7):
+        out = subprocess.run(
+            ["reflector", "--list-countries"], capture_output=True, text=True, timeout=60
+        )
+        rows = [line.strip() for line in out.stdout.splitlines() if line.strip()]
+        if out.returncode == 0 and len(rows) > 10:
+            break
+        log(f"reflector --list-countries attempt {attempt} failed (rc={out.returncode}): "
+            f"{out.stderr.strip()[:200]}")
+        time.sleep(10)
     for name in names:
         match = [r for r in rows if re.match(rf"{re.escape(name)}\s{{2,}}[A-Z]{{2}}\s", r)]
         if not match:

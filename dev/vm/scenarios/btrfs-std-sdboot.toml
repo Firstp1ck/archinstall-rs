@@ -1,0 +1,98 @@
+# Best-effort partitioning with the btrfs "standard" subvolume preset (root on @), systemd-boot
+# without UKI, Minimal experience, no LUKS.
+#
+# Covers: F03 plain case -- the kernel command line must carry rootflags=subvol=@ so the
+# installed system boots with / on the @ subvolume.
+#
+# Owner: F03. Status: UNVALIDATED (written by F00; F03 validates it against its fix).
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Best-effort partition layout"
+btrfs_subvolume_preset = "standard"
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "systemd-boot"
+
+[system]
+hostname = "vmhbtrfs"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+description = "Best-effort layout, btrfs standard subvolumes, systemd-boot"
+owner = "F03"
+status = "unvalidated"
+firmware = "uefi"
+install_timeout = 2400
+boot_timeout = 240
+
+[credentials]
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+
+[install]
+disk_mode = "auto"
+target_disk = "/dev/vda"
+
+[[assert]]
+name = "root filesystem is btrfs"
+cmd = "findmnt -no FSTYPE /"
+equals = "btrfs"
+
+[[assert]]
+name = "root is mounted from the @ subvolume"
+cmd = "findmnt -no OPTIONS /"
+contains = "subvol=/@"
+
+[[assert]]
+name = "kernel command line selects the subvolume"
+cmd = "cat /proc/cmdline"
+contains = "rootflags=subvol=@"
+
+[[assert]]
+name = "systemd-boot is installed"
+cmd = "bootctl is-installed"
+expect_rc = 0

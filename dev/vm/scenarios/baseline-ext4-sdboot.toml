@@ -1,0 +1,113 @@
+# Baseline: UEFI, whole-disk manual partitioning (1 GiB FAT32 ESP at /boot + ext4 root),
+# systemd-boot without UKI, Minimal experience, one sudo user with a simple password, no LUKS,
+# no swap.
+#
+# Covers: the reference install every other scenario is compared with. The installed disk must
+# boot under OVMF, accept the user and root passwords on the serial console, mount an ext4
+# root and report systemd-boot as installed.
+#
+# Why manual partitioning: the Best-effort layout always formats the root as btrfs, so an ext4
+# root needs the Manual Partitioning popups (driven through the TUI, see guest/drive.py).
+#
+# Owner: F00. Status: validated by F00.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Manual Partitioning"
+label = "gpt"
+wipe = true
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "systemd-boot"
+
+[system]
+hostname = "vmhbase"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+description = "Manual ESP + ext4 root, systemd-boot (no UKI), Minimal"
+owner = "F00"
+status = "validated"
+firmware = "uefi"
+install_timeout = 2400
+boot_timeout = 240
+
+[credentials]
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+
+[install]
+disk_mode = "manual"
+target_disk = "/dev/vda"
+partitions = [
+  { kind = "BOOT", fs = "fat32", mountpoint = "/boot", size_gib = 1 },
+  { kind = "ROOT", fs = "ext4", mountpoint = "/" },
+]
+
+[[assert]]
+name = "root filesystem is ext4"
+cmd = "findmnt -no FSTYPE /"
+equals = "ext4"
+
+[[assert]]
+name = "systemd-boot is installed"
+cmd = "bootctl is-installed"
+expect_rc = 0
+
+[[assert]]
+name = "ESP mounted at /boot"
+cmd = "findmnt -no FSTYPE /boot"
+equals = "vfat"
+
+[[assert]]
+name = "hostname from config"
+cmd = "cat /etc/hostname"
+equals = "vmhbase"
+
+[[assert]]
+name = "user is in the wheel group"
+cmd = "id -nG tester"
+contains = "wheel"

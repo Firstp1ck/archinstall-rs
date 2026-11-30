@@ -29,6 +29,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from pathlib import Path
@@ -52,6 +53,17 @@ POWEROFF_TIMEOUT = 120
 SHELL_PROMPT = "VMH-PS1# "
 # The prompt is printed via an escape so the echoed `export PS1=...` line never matches it.
 SHELL_PROMPT_SET = r"export PS1='VMH-PS1\043 '"
+
+
+# Serial output that means the boot phase can no longer reach a login prompt; failing on it
+# avoids waiting out the whole boot timeout (OVMF falls through to PXE/HTTP boot otherwise).
+BOOT_FAILURE_PATTERNS = [
+    (r"BdsDxe: failed to start Boot", "firmware could not start the boot entry"),
+    (r"Error preparing initrd", "boot loader could not load the initrd"),
+    (r"Kernel panic", "kernel panic"),
+    (r"You are in emergency mode", "systemd emergency mode"),
+    (r"grub rescue>", "GRUB rescue shell"),
+]
 
 
 class HarnessError(Exception):
@@ -175,9 +187,11 @@ class Vm:
     def __init__(self, run_dir: Path, tag: str, args: list[str]):
         self.run_dir = run_dir
         self.tag = tag
-        self.monitor_path = run_dir / f"monitor-{tag}.sock"
+        # Unix socket paths are limited to 108 bytes, too short for the run directory; this
+        # tiny runtime socket is the only thing the harness puts on /tmp.
+        self.sock_dir = Path(tempfile.mkdtemp(prefix="vmh-", dir="/tmp"))
+        self.monitor_path = self.sock_dir / "monitor.sock"
         self.serial_log_path = run_dir / f"serial-{tag}.log"
-        self.monitor_path.unlink(missing_ok=True)
         cmd = [
             "qemu-system-x86_64",
             "-name", f"archinstall-rs-vmh-{tag}",
@@ -264,7 +278,7 @@ class Vm:
         except pexpect.ExceptionPexpect:
             pass
         self.serial_log.close()
-        self.monitor_path.unlink(missing_ok=True)
+        shutil.rmtree(self.sock_dir, ignore_errors=True)
 
     def screendump(self, name: str) -> None:
         """Save the VGA screen (PPM) for post-mortem; best effort."""
@@ -395,6 +409,9 @@ def phase_install(
         )
         timings["install_s"] = round(time.monotonic() - t1, 1)
         (run_dir / "guest-driver.log").write_text(out)
+        guest_timings = results / "guest-timings.json"
+        if guest_timings.is_file():
+            timings["guest"] = json.loads(guest_timings.read_text())
         tail = "\n".join(out.strip().splitlines()[-15:])
         if rc != 0:
             raise HarnessError(f"guest driver failed (rc={rc}); last lines:\n{tail}")
@@ -430,7 +447,14 @@ def phase_boot(run_dir: Path, scenario: dict, wrong_password: bool, timings: dic
     try:
         if creds.get("luks_passphrase"):
             unlock_luks(vm, creds["luks_passphrase"], timeout)
-        vm.expect(r"login: ", timeout, "serial login prompt on the installed system")
+        idx = vm.expect(
+            [r"login: "] + [p for p, _ in BOOT_FAILURE_PATTERNS],
+            timeout, "serial login prompt on the installed system",
+        )
+        if idx > 0:
+            # Let the firmware/kernel finish printing the error for the serial log.
+            vm.child.expect([pexpect.TIMEOUT, pexpect.EOF], timeout=3)
+            raise HarnessError(f"installed system failed to boot: {BOOT_FAILURE_PATTERNS[idx - 1][1]}")
         timings["boot_to_login_s"] = round(time.monotonic() - t0, 1)
         log(f"boot: login prompt after {timings['boot_to_login_s']}s")
         vm.child.sendline(user)

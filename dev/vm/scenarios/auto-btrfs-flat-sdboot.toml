@@ -57,7 +57,7 @@ login_manager_user_set = false
 graphic_drivers = []
 
 [network]
-mode = "CopyISO"
+mode = "NetworkManager"
 '''
 
 [scenario]
