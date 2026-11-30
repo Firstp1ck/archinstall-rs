@@ -6,17 +6,24 @@
 //! `/etc/profile` cannot change the result), and a stub `run-tui.sh` records the
 //! argv it receives. Nothing is installed, downloaded or displayed.
 
+// boot.sh and these stubs need a Unix shell and Unix file APIs; the crate's
+// Windows dry-run builds must still compile the remaining test targets.
+#![cfg(unix)]
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const TOOLS: &[&str] = &["dirname", "date", "mkdir", "touch", "tee", "chmod", "cat"];
+/// External binaries boot.sh runs on the tested paths (QUIET=1, binary present).
+const TOOLS: &[&str] = &["dirname", "date", "mkdir", "touch"];
 
 fn find_tool(name: &str) -> Option<PathBuf> {
-    ["/usr/bin", "/bin"]
-        .iter()
-        .map(|dir| Path::new(dir).join(name))
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .chain(["/usr/bin".into(), "/bin".into()])
+        .map(|dir| dir.join(name))
         .find(|p| p.is_file())
 }
 
@@ -31,11 +38,28 @@ struct Sandbox {
     script_dir: PathBuf,
     stub_bin: PathBuf,
     bash: PathBuf,
+    display: bool,
 }
 
 impl Sandbox {
-    /// Returns `None` when the host lacks bash or a needed coreutils binary.
+    /// Sandbox with a graphical session (`DISPLAY` set) and one terminal stub.
+    /// Returns `None` only when the host has no bash.
     fn new(terminal: &str) -> Option<Self> {
+        Self::build(&[terminal], true)
+    }
+
+    /// Sandbox without a graphical session: boot.sh takes the TTY path, which
+    /// calls `pacman` (stubbed as a no-op) and then cage/foot or xinit/xterm.
+    fn without_display(stubs: &[&str]) -> Option<Self> {
+        let sb = Self::build(stubs, false)?;
+        write_exec(
+            &sb.stub_bin.join("pacman"),
+            &format!("#!{}\nexit 0\n", sb.bash.display()),
+        );
+        Some(sb)
+    }
+
+    fn build(terminals: &[&str], display: bool) -> Option<Self> {
         let bash = find_tool("bash")?;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
@@ -45,7 +69,9 @@ impl Sandbox {
         fs::create_dir_all(&stub_bin).unwrap();
 
         for tool in TOOLS {
-            std::os::unix::fs::symlink(find_tool(tool)?, stub_bin.join(tool)).unwrap();
+            let found = find_tool(tool)
+                .unwrap_or_else(|| panic!("bash exists but required tool `{tool}` is missing"));
+            std::os::unix::fs::symlink(found, stub_bin.join(tool)).unwrap();
         }
 
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("boot.sh");
@@ -61,14 +87,16 @@ impl Sandbox {
                 bash.display()
             ),
         );
-        write_exec(
-            &stub_bin.join(terminal),
-            &format!(
-                "#!{bash}\nprintf '%s' {terminal} > \"$TERM_OUT\"\n\
-                 while (( $# > 0 )); do\n  if [[ \"$1\" == -lc ]]; then exec {bash} -c \"$2\"; fi\n  shift\ndone\nexit 97\n",
-                bash = bash.display(),
-            ),
-        );
+        for terminal in terminals {
+            write_exec(
+                &stub_bin.join(terminal),
+                &format!(
+                    "#!{bash}\nprintf '%s' {terminal} > \"$TERM_OUT\"\n\
+                     while (( $# > 0 )); do\n  if [[ \"$1\" == -lc ]]; then exec {bash} -c \"$2\"; fi\n  shift\ndone\nexit 97\n",
+                    bash = bash.display(),
+                ),
+            );
+        }
 
         Some(Self {
             _tmp: tmp,
@@ -76,6 +104,7 @@ impl Sandbox {
             script_dir,
             stub_bin,
             bash,
+            display,
         })
     }
 
@@ -94,11 +123,13 @@ impl Sandbox {
             .env_clear()
             .env("PATH", &self.stub_bin)
             .env("HOME", &self.root)
-            .env("DISPLAY", ":99")
             .env("LOG_FILE", self.root.join("boot.log"))
             .env("ARGS_OUT", self.args_out())
             .env("TERM_OUT", self.term_out())
             .current_dir(&self.root);
+        if self.display {
+            cmd.env("DISPLAY", ":99");
+        }
         if let Some(flags) = installer_flags {
             cmd.env("INSTALLER_FLAGS", flags);
         }
@@ -108,19 +139,24 @@ impl Sandbox {
     /// The argv `run-tui.sh` received, or `None` if it never ran.
     fn wrapper_args(&self) -> Option<Vec<String>> {
         let raw = fs::read(self.args_out()).ok()?;
-        Some(
-            raw.split(|b| *b == 0)
-                .filter(|s| !s.is_empty())
-                .map(|s| String::from_utf8(s.to_vec()).unwrap())
-                .collect(),
-        )
+        let mut args: Vec<String> = raw
+            .split(|b| *b == 0)
+            .map(|s| String::from_utf8(s.to_vec()).unwrap())
+            .collect();
+        // Every arg is NUL-terminated, so the final split element is always empty;
+        // dropping only that one keeps genuinely empty args.
+        args.pop();
+        Some(args)
     }
 }
 
 fn sandbox(terminal: &str) -> Option<Sandbox> {
-    let sb = Sandbox::new(terminal);
+    skip_notice(Sandbox::new(terminal))
+}
+
+fn skip_notice(sb: Option<Sandbox>) -> Option<Sandbox> {
     if sb.is_none() {
-        eprintln!("skipping boot.sh test: bash or coreutils not found in /usr/bin or /bin");
+        eprintln!("skipping boot.sh test: bash not found");
     }
     sb
 }
@@ -172,6 +208,33 @@ fn boot_sh_keeps_positional_args_with_spaces_intact() {
     let Some(sb) = sandbox("foot") else { return };
     let out = sb.run(None, &["--config", "my config.toml", "it's"]);
     assert_forwarded(&sb, &out, &["--config", "my config.toml", "it's"]);
+}
+
+#[test]
+fn boot_sh_keeps_empty_positional_args() {
+    let Some(sb) = sandbox("foot") else { return };
+    let out = sb.run(None, &["--x", ""]);
+    assert_forwarded(&sb, &out, &["--x", ""]);
+}
+
+#[test]
+fn boot_sh_forwards_flags_through_tty_cage_launcher() {
+    let Some(sb) = skip_notice(Sandbox::without_display(&["cage", "foot"])) else {
+        return;
+    };
+    let out = sb.run(Some("--dry-run"), &["--debug"]);
+    assert_forwarded(&sb, &out, &["--dry-run", "--debug"]);
+    assert_eq!(fs::read_to_string(sb.term_out()).unwrap(), "cage");
+}
+
+#[test]
+fn boot_sh_forwards_flags_through_tty_xinit_launcher() {
+    let Some(sb) = skip_notice(Sandbox::without_display(&["xinit", "xterm"])) else {
+        return;
+    };
+    let out = sb.run(Some("--dry-run"), &["--debug"]);
+    assert_forwarded(&sb, &out, &["--dry-run", "--debug"]);
+    assert_eq!(fs::read_to_string(sb.term_out()).unwrap(), "xinit");
 }
 
 #[test]
