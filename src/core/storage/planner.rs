@@ -78,9 +78,11 @@ impl StoragePlanner {
         let align = state.disks_align.clone().unwrap_or_else(|| "1MiB".into());
         let is_uefi = state.is_uefi();
         // Limine reads its stage 3, limine.conf and the kernels only from FAT, so on BIOS it
-        // gets a FAT /boot partition after the BIOS boot partition, which `limine
-        // bios-install` needs on GPT for its stage 2 just as GRUB does for its core image.
+        // gets a FAT /boot partition. On GPT that follows a BIOS boot partition, which `limine
+        // bios-install` needs for its stage 2 just as GRUB does for its core image; on msdos
+        // both use the gap after the MBR, and msdos has no BIOS boot partition type.
         let limine_bios = !is_uefi && state.bootloader_index == 3;
+        let bios_boot = !is_uefi && label == DiskLabel::Gpt;
         let luks = state.disk_encryption_type_index == 1;
 
         let mut partitions = Vec::new();
@@ -113,11 +115,9 @@ impl StoragePlanner {
             subvolume: None,
         };
 
-        if is_uefi {
-            partitions.push(fat_boot_partition(part_num, align.clone(), "1025MiB"));
-            mounts.push(fat_boot_mount(part_num));
-            part_num += 1;
-        } else {
+        // The MiB where the partitions after the boot partitions start.
+        let mut next_mib: u64 = 1;
+        if bios_boot {
             partitions.push(PlannedPartition {
                 number: part_num,
                 role: PartitionRole::BiosBoot,
@@ -132,25 +132,40 @@ impl StoragePlanner {
                 subvolumes: vec![],
             });
             part_num += 1;
-            if limine_bios {
-                partitions.push(fat_boot_partition(part_num, "2MiB".into(), "1026MiB"));
-                mounts.push(fat_boot_mount(part_num));
-                part_num += 1;
-            }
+            next_mib = 2;
+        }
+        if is_uefi || limine_bios {
+            let start = if next_mib == 1 {
+                align.clone()
+            } else {
+                format!("{next_mib}MiB")
+            };
+            next_mib += 1024;
+            partitions.push(fat_boot_partition(
+                part_num,
+                start,
+                &format!("{next_mib}MiB"),
+            ));
+            mounts.push(fat_boot_mount(part_num));
+            part_num += 1;
         }
 
-        let swap_start_mib: u64 = match (is_uefi, limine_bios) {
-            (true, _) => 1025,
-            (false, true) => 1026,
-            (false, false) => 2,
-        };
+        let swap_start_mib = next_mib;
         let swap_end_mib = swap_start_mib + state.swap_size_mib;
+        // The first partition honours the alignment setting, as the boot partitions do.
+        let mib_or_align = |mib: u64| {
+            if mib == 1 {
+                align.clone()
+            } else {
+                format!("{mib}MiB")
+            }
+        };
 
         if state.swap_enabled {
             partitions.push(PlannedPartition {
                 number: part_num,
                 role: PartitionRole::Swap,
-                start: format!("{swap_start_mib}MiB"),
+                start: mib_or_align(swap_start_mib),
                 end: format!("{swap_end_mib}MiB"),
                 filesystem: FilesystemSpec {
                     fstype: "linux-swap".into(),
@@ -175,7 +190,7 @@ impl StoragePlanner {
         let root_start = if state.swap_enabled {
             format!("{swap_end_mib}MiB")
         } else {
-            format!("{swap_start_mib}MiB")
+            mib_or_align(swap_start_mib)
         };
 
         let encryption = if luks {
@@ -912,20 +927,14 @@ fn firmware_layout_errors(state: &AppState, plan: &StoragePlan) -> Vec<Validatio
                     ));
                 }
             }
-        } else if state.bootloader_index == 1 {
-            match device.label {
-                DiskLabel::Gpt if !has_bios_boot => error(
-                    "GRUB on a BIOS machine with a GPT disk needs a BIOS boot partition: add a \
-                     BIOS_BOOT partition (1 MiB, no filesystem)."
-                        .into(),
-                ),
-                DiskLabel::Msdos if has_bios_boot => error(
-                    "A BIOS boot partition only works on a GPT disk; remove it (GRUB uses the \
-                     gap after the MBR on msdos disks)."
-                        .into(),
-                ),
-                _ => {}
-            }
+        } else if state.bootloader_index == 1 && device.label == DiskLabel::Gpt && !has_bios_boot {
+            // A BIOS boot partition on msdos is refused for every bootloader by
+            // `StoragePlan::validate`.
+            error(
+                "GRUB on a BIOS machine with a GPT disk needs a BIOS boot partition: add a \
+                 BIOS_BOOT partition (1 MiB, no filesystem)."
+                    .into(),
+            );
         }
     }
     errors
@@ -1987,6 +1996,48 @@ mod tests {
             msgs.iter().any(|m| m.contains("only works on a GPT disk")),
             "{msgs:?}"
         );
+        assert_eq!(msgs.len(), 1, "reported once: {msgs:?}");
+        // parted has no bios_grub flag on msdos, so this holds for every bootloader.
+        state.bootloader_index = 3;
+        let msgs = messages(&state);
+        assert!(
+            msgs.iter().any(|m| m.contains("only works on a GPT disk")),
+            "{msgs:?}"
+        );
+    }
+
+    #[test]
+    fn msdos_layout_holds_at_most_four_partitions() {
+        let mut state = make_manual_state();
+        state.disks_label = Some("msdos".into());
+        let gib = 1024 * 1024 * 1024_u64;
+        let spec = |role: &str, fs: &str, i: u64, mp: &str| crate::core::types::DiskPartitionSpec {
+            name: Some("/dev/sda".into()),
+            role: Some(role.into()),
+            fs: Some(fs.into()),
+            start: Some((1024 * 1024 + i * gib).to_string()),
+            size: Some(gib.to_string()),
+            mountpoint: Some(mp.into()),
+            ..Default::default()
+        };
+        state.disks_partitions = vec![
+            spec("BOOT", "fat32", 0, "/boot"),
+            spec("ROOT", "ext4", 1, "/"),
+            spec("OTHER", "ext4", 2, "/srv"),
+            spec("OTHER", "ext4", 3, "/opt"),
+        ];
+        assert_eq!(messages(&state), Vec::<String>::new());
+        state
+            .disks_partitions
+            .push(spec("OTHER", "ext4", 4, "/data"));
+        let msgs = messages(&state);
+        assert!(
+            msgs.iter()
+                .any(|m| m.contains("at most 4 partitions") && m.contains("has 5")),
+            "{msgs:?}"
+        );
+        state.disks_label = Some("gpt".into());
+        assert_eq!(messages(&state), Vec::<String>::new());
     }
 
     #[test]

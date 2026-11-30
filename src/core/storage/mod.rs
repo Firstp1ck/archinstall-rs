@@ -432,11 +432,14 @@ impl StoragePlan {
             cmds.push(InstallCmd::shell("udevadm settle"));
 
             for part in &device.partitions {
-                let parted_type = match part.role {
-                    PartitionRole::Esp => "ESP",
-                    PartitionRole::BiosBoot => "biosboot",
-                    PartitionRole::Swap => "swap",
-                    PartitionRole::Root => "root",
+                // GPT takes a partition name here; msdos takes a partition type and refuses
+                // anything but primary/logical/extended ("invalid token").
+                let parted_type = match (&device.label, &part.role) {
+                    (DiskLabel::Msdos, _) => "primary",
+                    (_, PartitionRole::Esp) => "ESP",
+                    (_, PartitionRole::BiosBoot) => "biosboot",
+                    (_, PartitionRole::Swap) => "swap",
+                    (_, PartitionRole::Root) => "root",
                     _ => "primary",
                 };
 
@@ -662,7 +665,34 @@ impl StoragePlan {
 
         // Which boot partitions the firmware and bootloader need is checked by the planner
         // (`firmware_layout_errors`), which knows the real firmware; auto layouts are built
-        // for it.
+        // for it. What the partition table itself can hold is checked here, for every mode.
+        for device in &self.devices {
+            if device.label != DiskLabel::Msdos {
+                continue;
+            }
+            if device
+                .partitions
+                .iter()
+                .any(|p| p.role == PartitionRole::BiosBoot)
+            {
+                errors.push(ValidationError {
+                    message: "A BIOS boot partition only works on a GPT disk; remove it (GRUB \
+                              and Limine use the gap after the MBR on msdos disks)."
+                        .into(),
+                });
+            }
+            // Every partition is created as primary; logical partitions are not supported.
+            if device.partitions.len() > 4 {
+                errors.push(ValidationError {
+                    message: format!(
+                        "An msdos disk holds at most 4 partitions here, but {} has {}. Use a \
+                         GPT label or fewer partitions.",
+                        device.path,
+                        device.partitions.len()
+                    ),
+                });
+            }
+        }
 
         for device in &self.devices {
             for part in &device.partitions {

@@ -2488,3 +2488,131 @@ fn efistub_without_uki_fails_when_no_firmware_entry_is_created() {
     assert!(ok, "{out}");
     std::fs::remove_dir_all(&base).ok();
 }
+
+/// Best-effort state for `bootloader` on an `label` disk at `device`, with swap.
+fn auto_label_state(uefi: bool, bootloader: usize, label: &str, device: &str) -> ai::app::AppState {
+    let mut state = make_state();
+    state.disks_selected_device = Some(device.into());
+    state.firmware_uefi_override = Some(uefi);
+    state.bootloader_index = bootloader;
+    state.disks_label = Some(label.into());
+    state.swap_enabled = true;
+    state.swap_size_mib = 512;
+    state
+}
+
+/// (uefi, bootloader) pairs whose Best-effort layouts differ: GRUB on BIOS, Limine on BIOS
+/// (FAT /boot) and UEFI (ESP).
+const AUTO_LAYOUT_CASES: [(bool, usize); 3] = [(false, 1), (false, 3), (true, 0)];
+
+/// parted's msdos `mkpart` takes a partition type where GPT takes a name, and msdos has no
+/// BIOS boot partition type; GRUB and Limine use the gap after the MBR instead.
+#[test]
+fn auto_layout_on_msdos_uses_primary_partitions_without_a_bios_boot_partition() {
+    use ai::core::storage::{PartitionFlag, PartitionRole};
+    for (uefi, bootloader) in AUTO_LAYOUT_CASES {
+        let ctx = format!("uefi={uefi} bootloader={bootloader}");
+        let state = auto_label_state(uefi, bootloader, "msdos", "/dev/sda");
+        let plan =
+            ai::core::storage::planner::StoragePlanner::compile(&state).unwrap_or_else(|e| {
+                panic!(
+                    "{ctx}: {:?}",
+                    e.iter().map(|e| &e.message).collect::<Vec<_>>()
+                )
+            });
+        let parts = &plan.devices[0].partitions;
+        let roles: Vec<&PartitionRole> = parts.iter().map(|p| &p.role).collect();
+        let expected: &[PartitionRole] = if uefi || bootloader == 3 {
+            &[PartitionRole::Esp, PartitionRole::Swap, PartitionRole::Root]
+        } else {
+            &[PartitionRole::Swap, PartitionRole::Root]
+        };
+        assert_eq!(roles, expected.iter().collect::<Vec<_>>(), "{ctx}");
+        assert_eq!(
+            parts[0].start, "1MiB",
+            "{ctx}: the first partition starts after the MBR gap"
+        );
+        if parts[0].role == PartitionRole::Esp {
+            assert_eq!(parts[0].end, "1025MiB", "{ctx}");
+            assert_eq!(parts[0].flags == [PartitionFlag::Esp], uefi, "{ctx}");
+        }
+        let log = logged(&plan.partition_commands());
+        let mkparts: Vec<&str> = log.lines().filter(|l| l.contains(" mkpart ")).collect();
+        assert_eq!(mkparts.len(), parts.len(), "{ctx}: {log}");
+        assert!(
+            mkparts.iter().all(|l| l.contains(" mkpart primary ")),
+            "{ctx}: {log}"
+        );
+        assert!(!log.contains("bios_grub"), "{ctx}: {log}");
+    }
+}
+
+/// Runs the generated parted commands of each Best-effort layout against a sparse disk image
+/// with the real parted (no root needed for a file), on both labels, and reads the table back.
+#[cfg(unix)]
+#[test]
+fn auto_layout_parted_commands_run_on_both_labels() {
+    let have_parted = std::process::Command::new("parted")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    assert!(
+        have_parted,
+        "parted is required for this test (the installer runs it)"
+    );
+    for label in ["gpt", "msdos"] {
+        for (uefi, bootloader) in AUTO_LAYOUT_CASES {
+            let ctx = format!("label={label} uefi={uefi} bootloader={bootloader}");
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let img = tmp.path().join("disk.img");
+            std::fs::File::create(&img)
+                .and_then(|f| f.set_len(8 << 30))
+                .expect("sparse image");
+            let img = img.to_str().expect("utf-8 path").to_string();
+            let state = auto_label_state(uefi, bootloader, label, &img);
+            let plan =
+                ai::core::storage::planner::StoragePlanner::compile(&state).unwrap_or_else(|e| {
+                    panic!(
+                        "{ctx}: {:?}",
+                        e.iter().map(|e| &e.message).collect::<Vec<_>>()
+                    )
+                });
+            let mut ran = 0;
+            for cmd in plan.partition_commands() {
+                let line = cmd.for_log();
+                let Some(args) = line.strip_prefix("parted -s ") else {
+                    continue;
+                };
+                let out = std::process::Command::new("parted")
+                    .arg("-s")
+                    .args(args.split_whitespace())
+                    .output()
+                    .expect("run parted");
+                assert!(
+                    out.status.success(),
+                    "{ctx}: `{line}` failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                ran += 1;
+            }
+            assert!(ran > 1, "{ctx}: no parted commands");
+            let print = std::process::Command::new("parted")
+                .args(["-s", "-m", &img, "unit", "MiB", "print"])
+                .output()
+                .expect("parted print");
+            let table = String::from_utf8_lossy(&print.stdout).into_owned();
+            let rows: Vec<&str> = table
+                .lines()
+                .filter(|l| l.starts_with(|c: char| c.is_ascii_digit()) && l.contains(':'))
+                .collect();
+            assert!(table.contains(&format!(":{label}:")), "{ctx}: {table}");
+            assert_eq!(
+                rows.len(),
+                plan.devices[0].partitions.len(),
+                "{ctx}: {table}"
+            );
+            let bios_grub = rows.iter().any(|r| r.contains("bios_grub"));
+            assert_eq!(bios_grub, label == "gpt" && !uefi, "{ctx}: {table}");
+        }
+    }
+}
