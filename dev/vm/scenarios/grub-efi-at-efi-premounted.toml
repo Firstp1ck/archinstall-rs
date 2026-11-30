@@ -5,8 +5,8 @@
 # Covers: F04 -- GRUB writes its config to /boot/grub/grub.cfg (explicit
 # --boot-directory=/boot) while the EFI binary lives on the ESP at /efi, and the system boots.
 #
-# Owner: F04. Status: UNVALIDATED (written by F00; the pre-install hook and pre-mounted UI
-# path have not been exercised yet).
+# Owner: F04. Status: validated with F04: install, boot to login and all asserts pass. A
+# pre-F04 binary stops the install at `grub-mkconfig -o /efi/grub/grub.cfg` (no such file).
 
 config = '''
 additional_packages = []
@@ -63,7 +63,7 @@ mode = "NetworkManager"
 [scenario]
 description = "Pre-mounted ext4 root, ESP at /efi, GRUB (UEFI)"
 owner = "F04"
-status = "unvalidated"
+status = "validated"
 firmware = "uefi"
 install_timeout = 2400
 boot_timeout = 240

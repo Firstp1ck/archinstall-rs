@@ -140,7 +140,7 @@ task owns it and whether it has been validated.
 | `harness-selftest-wrong-fstype` | negative test: an assertion that must fail (`--boot-only`) | F00 | validated (fails as expected) |
 | `btrfs-std-sdboot` | F03 plain: `rootflags=subvol=@` | F03 | unvalidated |
 | `btrfs-std-luks-uki` | F03/F02: LUKS + subvolumes + UKI | F03 | install validated; boot unvalidated |
-| `grub-efi-at-efi-premounted` | F04: pre-mounted, ESP at /efi, GRUB | F04 | unvalidated |
+| `grub-efi-at-efi-premounted` | F04: pre-mounted, ESP at /efi, GRUB | F04 | validated (F04); pre-F04 binaries fail at `grub-mkconfig -o /efi/grub/grub.cfg` |
 | `credentials-special-chars` | F05: `$(…)`, `` ` ``, `\`, `"`, `'`, `:` in passwords, execution canary | F05 | validated (F05, 783b704) |
 
 ### Writing a scenario
