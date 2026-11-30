@@ -44,7 +44,8 @@ impl AppState {
             regions: self
                 .mirrors_regions_selected
                 .iter()
-                .filter_map(|&i| self.mirrors_regions_options.get(i).cloned())
+                .filter_map(|&i| self.mirrors_regions_options.get(i))
+                .map(|row| region_country(row).to_string())
                 .collect(),
             optional_repos: self
                 .optional_repos_selected
@@ -375,6 +376,53 @@ impl AppState {
         Ok(())
     }
 
+    /// Maps a saved name to its index in `names`. An empty value is reported as a missing
+    /// section and an unknown one as a warning; both use `default`, the fresh-session value.
+    fn load_named_option(
+        &mut self,
+        section: &str,
+        value: &str,
+        names: &[&str],
+        default: usize,
+    ) -> usize {
+        if value.is_empty() {
+            self.last_load_missing_sections.push(section.into());
+            return default;
+        }
+        names.iter().position(|n| *n == value).unwrap_or_else(|| {
+            self.last_load_warnings.push(format!(
+                "{section} '{value}' is not known; using '{}'.",
+                names[default]
+            ));
+            default
+        })
+    }
+
+    /// Like [`Self::load_named_option`] for lists discovered on this machine (keymaps,
+    /// locales). Returns the index and whether the saved value was found.
+    fn load_listed_option(
+        &mut self,
+        section: &str,
+        value: &str,
+        options: &[String],
+        default: usize,
+    ) -> (usize, bool) {
+        if value.is_empty() {
+            self.last_load_missing_sections.push(section.into());
+            return (default, false);
+        }
+        match options.iter().position(|o| o == value) {
+            Some(idx) => (idx, true),
+            None => {
+                let fallback = options.get(default).map_or("<none>", String::as_str);
+                self.last_load_warnings.push(format!(
+                    "{section} '{value}' is not available here; using '{fallback}'."
+                ));
+                (default, false)
+            }
+        }
+    }
+
     pub fn load_config(&mut self) -> Result<(), ConfigLoadError> {
         self.load_config_from_path(&Self::config_path())
     }
@@ -397,58 +445,42 @@ impl AppState {
         self.last_load_missing_sections.clear();
         self.last_load_warnings.clear();
 
-        // Locales
-        // When updating a section successfully, remove its missing marker if present
-        if !cfg.locales.keyboard_layout.is_empty() {
-            if let Some(idx) = self
-                .keyboard_layout_options
-                .iter()
-                .position(|s| s == &cfg.locales.keyboard_layout)
-            {
-                self.keyboard_layout_index = idx;
-                self.last_load_missing_sections
-                    .retain(|s| s != "Locales: keyboard_layout");
-                // Apply to live environment immediately
-                if let Some(layout) = self
-                    .keyboard_layout_options
-                    .get(self.keyboard_layout_index)
-                    .cloned()
-                {
-                    self.apply_live_keyboard_layout(&layout);
-                }
-            }
-        } else {
-            self.last_load_missing_sections
-                .push("Locales: keyboard_layout".into());
+        // Locales. An empty or unavailable value falls back to the fresh-session default, so
+        // the result never depends on what an earlier load left behind.
+        let keyboard_default = default_index(&self.keyboard_layout_options, |k| k == "us");
+        let (idx, applied) = self.load_listed_option(
+            "Locales: keyboard_layout",
+            &cfg.locales.keyboard_layout,
+            &self.keyboard_layout_options.clone(),
+            keyboard_default,
+        );
+        self.keyboard_layout_index = idx;
+        if applied && let Some(layout) = self.keyboard_layout_options.get(idx).cloned() {
+            self.apply_live_keyboard_layout(&layout);
         }
-        if !cfg.locales.locale_language.is_empty() {
-            if let Some(idx) = self
-                .locale_language_options
-                .iter()
-                .position(|s| s == &cfg.locales.locale_language)
-            {
-                self.locale_language_index = idx;
-                self.last_load_missing_sections
-                    .retain(|s| s != "Locales: locale_language");
-            }
-        } else {
-            self.last_load_missing_sections
-                .push("Locales: locale_language".into());
-        }
-        if !cfg.locales.locale_encoding.is_empty() {
-            if let Some(idx) = self
-                .locale_encoding_options
-                .iter()
-                .position(|s| s == &cfg.locales.locale_encoding)
-            {
-                self.locale_encoding_index = idx;
-                self.last_load_missing_sections
-                    .retain(|s| s != "Locales: locale_encoding");
-            }
-        } else {
-            self.last_load_missing_sections
-                .push("Locales: locale_encoding".into());
-        }
+        let language_default = default_index(&self.locale_language_options, |l| l == "en_US.UTF-8");
+        self.locale_language_index = self
+            .load_listed_option(
+                "Locales: locale_language",
+                &cfg.locales.locale_language,
+                &self.locale_language_options.clone(),
+                language_default,
+            )
+            .0;
+        let encoding_default = default_index(&self.locale_encoding_options, |e| {
+            e.eq_ignore_ascii_case("UTF-8")
+        });
+        self.locale_encoding_index = self
+            .load_listed_option(
+                "Locales: locale_encoding",
+                &cfg.locales.locale_encoding,
+                &self.locale_encoding_options.clone(),
+                encoding_default,
+            )
+            .0;
+        self.draft_keyboard_layout_index = self.keyboard_layout_index;
+        self.draft_locale_language_index = self.locale_language_index;
+        self.draft_locale_encoding_index = self.locale_encoding_index;
 
         // Mirrors (best effort)
         self.mirrors_regions_selected.clear();
@@ -456,9 +488,21 @@ impl AppState {
             self.last_load_missing_sections
                 .push("Mirrors: regions".into());
         }
+        // Regions are matched by country name: the rows also carry a mirror count that
+        // changes over time. Older configurations stored the whole row.
         for name in cfg.mirrors.regions {
-            if let Some(idx) = self.mirrors_regions_options.iter().position(|s| s == &name) {
-                self.mirrors_regions_selected.insert(idx);
+            let country = region_country(&name);
+            match self
+                .mirrors_regions_options
+                .iter()
+                .position(|row| region_country(row) == country)
+            {
+                Some(idx) => {
+                    self.mirrors_regions_selected.insert(idx);
+                }
+                None => self.last_load_warnings.push(format!(
+                    "Mirrors: region '{country}' is not in the mirror list; skipped."
+                )),
             }
         }
         if !self.mirrors_regions_selected.is_empty() {
@@ -471,23 +515,39 @@ impl AppState {
                 .push("Mirrors: optional_repos".into());
         }
         for name in cfg.mirrors.optional_repos {
-            if let Some(idx) = self.optional_repos_options.iter().position(|s| s == &name) {
-                self.optional_repos_selected.insert(idx);
+            match self.optional_repos_options.iter().position(|s| s == &name) {
+                Some(idx) => {
+                    self.optional_repos_selected.insert(idx);
+                }
+                None => self.last_load_warnings.push(format!(
+                    "Mirrors: optional repository '{name}' is not offered; skipped."
+                )),
             }
         }
         if !self.optional_repos_selected.is_empty() {
             self.last_load_missing_sections
                 .retain(|s| s != "Mirrors: optional_repos");
         }
-        // Load aur_helper
-        if let Some(helper) = cfg.mirrors.aur_helper.clone() {
-            self.aur_selected = true;
-            self.aur_helper_index = Some(if helper.eq_ignore_ascii_case("paru") {
-                1
-            } else {
-                0
-            });
-        }
+        // AUR state comes only from this file: the AUR entry among the optional
+        // repositories and the helper.
+        let aur_listed = self.optional_repos_selected.iter().any(|&i| {
+            self.optional_repos_options
+                .get(i)
+                .is_some_and(|l| l == "AUR")
+        });
+        self.aur_helper_index = cfg.mirrors.aur_helper.as_deref().map(|helper| {
+            match helper.to_ascii_lowercase().as_str() {
+                "yay" => 0,
+                "paru" => 1,
+                _ => {
+                    self.last_load_warnings.push(format!(
+                        "Mirrors: AUR helper '{helper}' is not known; using 'yay'."
+                    ));
+                    0
+                }
+            }
+        });
+        self.aur_selected = aur_listed || self.aur_helper_index.is_some();
         if cfg.mirrors.custom_servers.is_empty() {
             self.last_load_missing_sections
                 .push("Mirrors: custom_servers".into());
@@ -498,20 +558,33 @@ impl AppState {
             .custom_repos
             .into_iter()
             .map(|r| CustomRepo {
-                name: r.name,
-                url: r.url,
                 signature: match r.signature.as_str() {
                     "Never" => RepoSignature::Never,
                     "Optional" => RepoSignature::Optional,
-                    _ => RepoSignature::Required,
+                    "Required" => RepoSignature::Required,
+                    other => {
+                        self.last_load_warnings.push(format!(
+                            "Mirrors: custom repository '{}' signature '{other}' is not \
+                             known; using 'Required'.",
+                            r.name
+                        ));
+                        RepoSignature::Required
+                    }
                 },
-                sign_option: r.sign_option.as_deref().map(|s| {
-                    if s == "TrustedOnly" {
-                        RepoSignOption::TrustedOnly
-                    } else {
+                sign_option: r.sign_option.as_deref().map(|s| match s {
+                    "TrustedOnly" => RepoSignOption::TrustedOnly,
+                    "TrustedAll" => RepoSignOption::TrustedAll,
+                    other => {
+                        self.last_load_warnings.push(format!(
+                            "Mirrors: custom repository '{}' sign option '{other}' is not \
+                             known; using 'TrustedAll'.",
+                            r.name
+                        ));
                         RepoSignOption::TrustedAll
                     }
                 }),
+                name: r.name,
+                url: r.url,
             })
             .collect();
         if self.custom_repos.is_empty() {
@@ -526,14 +599,16 @@ impl AppState {
         // Disks
         self.load_disks_devices();
         let loaded_selected_device = cfg.disks.selected_device.clone();
-        if cfg.disks.mode.is_empty() {
-            self.last_load_missing_sections.push("Disks: mode".into());
-        }
-        self.disks_mode_index = match cfg.disks.mode.as_str() {
-            "Best-effort partition layout" => 0,
-            "Manual Partitioning" => 1,
-            _ => 2,
-        };
+        self.disks_mode_index = self.load_named_option(
+            "Disks: mode",
+            &cfg.disks.mode,
+            &[
+                "Best-effort partition layout",
+                "Manual Partitioning",
+                "Pre-mounted configuration",
+            ],
+            0,
+        );
         self.pre_mounted_cache_instant = None;
         self.disks_selected_device =
             loaded_selected_device.filter(|p| self.disks_devices.iter().any(|d| &d.path == p));
@@ -576,9 +651,13 @@ impl AppState {
             self.disks_align = Some(a);
         }
         self.btrfs_subvolume_preset = match cfg.disks.btrfs_subvolume_preset.as_deref() {
-            Some("standard") => 1,
-            Some("extended") => 2,
-            _ => 0,
+            None => 0,
+            Some(preset) => self.load_named_option(
+                "Disks: btrfs_subvolume_preset",
+                preset,
+                &["flat", "standard", "extended"],
+                0,
+            ),
         };
         self.disks_partitions = cfg
             .disks
@@ -604,15 +683,12 @@ impl AppState {
             .push("Disks: reconfigure partitioning (safety)".into());
 
         // Disk encryption
-        if cfg.disk_encryption.encryption_type.is_empty() {
-            self.last_load_missing_sections
-                .push("DiskEncryption: encryption_type".into());
-        }
-        self.disk_encryption_type_index = if cfg.disk_encryption.encryption_type == "LUKS" {
-            1
-        } else {
-            0
-        };
+        self.disk_encryption_type_index = self.load_named_option(
+            "DiskEncryption: encryption_type",
+            &cfg.disk_encryption.encryption_type,
+            &["None", "LUKS"],
+            0,
+        );
         self.disk_encryption_selected_partition = cfg.disk_encryption.partition;
         if self.disk_encryption_selected_partition.is_none() {
             self.last_load_missing_sections
@@ -627,20 +703,12 @@ impl AppState {
         self.swap_enabled = cfg.swap.enabled;
 
         // Bootloader
-        if cfg.bootloader.kind.is_empty() {
-            self.last_load_missing_sections
-                .push("Bootloader: kind".into());
-        } else {
-            self.last_load_missing_sections
-                .retain(|s| s != "Bootloader: kind");
-        }
-        let bootloader_kind = cfg.bootloader.kind.clone();
-        self.bootloader_index = match bootloader_kind.as_str() {
-            "systemd-boot" => 0,
-            "grub" => 1,
-            "efistub" => 2,
-            _ => 3,
-        };
+        self.bootloader_index = self.load_named_option(
+            "Bootloader: kind",
+            &cfg.bootloader.kind,
+            &["systemd-boot", "grub", "efistub", "limine"],
+            0,
+        );
 
         // System
         if cfg.system.hostname.is_empty() {
@@ -681,20 +749,20 @@ impl AppState {
         }
 
         // Audio
-        self.audio_index = match cfg.audio.kind.as_str() {
-            "pipewire" => 1,
-            "pulseaudio" => 2,
-            _ => 0,
-        };
+        self.audio_index = self.load_named_option(
+            "Audio: kind",
+            &cfg.audio.kind,
+            &["None", "pipewire", "pulseaudio"],
+            1,
+        );
 
         // Experience
-        self.experience_mode_index = match cfg.experience.mode.as_str() {
-            "Desktop" => 0,
-            "Minimal" => 1,
-            "Server" => 2,
-            "Xorg" => 3,
-            _ => 0,
-        };
+        self.experience_mode_index = self.load_named_option(
+            "Experience: mode",
+            &cfg.experience.mode,
+            &["Desktop", "Minimal", "Server", "Xorg"],
+            0,
+        );
         self.selected_desktop_envs = cfg.experience.desktop_envs.into_iter().collect();
         self.selected_server_types = cfg.experience.server_types.into_iter().collect();
         self.selected_xorg_types = cfg.experience.xorg_types.into_iter().collect();
@@ -745,11 +813,12 @@ impl AppState {
         }
 
         // Network
-        self.network_mode_index = match cfg.network.mode.as_str() {
-            "CopyISO" => 0,
-            "Manual" => 1,
-            _ => 2,
-        };
+        self.network_mode_index = self.load_named_option(
+            "Network: mode",
+            &cfg.network.mode,
+            &["CopyISO", "Manual", "NetworkManager"],
+            2,
+        );
 
         // Additional packages
         self.additional_packages = cfg
@@ -785,9 +854,230 @@ impl AppState {
     }
 }
 
+/// The country name of a `reflector --list-countries` row such as
+/// `United States          US   186`: the text before the column gap. A bare name is
+/// returned unchanged.
+pub(crate) fn region_country(row: &str) -> &str {
+    row.split("  ").next().unwrap_or(row).trim()
+}
+
+fn default_index(options: &[String], is_default: impl Fn(&str) -> bool) -> usize {
+    options.iter().position(|o| is_default(o)).unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::app::AppState;
+
+    /// A dry-run state with fixed option lists, so loads do not depend on the host's
+    /// keymaps, locale.gen or reflector.
+    fn state_with_fixed_options() -> AppState {
+        let mut app = AppState::new(true);
+        app.keyboard_layout_options = vec!["de".into(), "us".into()];
+        app.locale_language_options = vec!["de_DE.UTF-8".into(), "en_US.UTF-8".into()];
+        app.locale_encoding_options = vec!["ISO-8859-1".into(), "UTF-8".into()];
+        app.locales_loaded = true;
+        app.mirrors_regions_options = vec![
+            "Germany                DE   120".into(),
+            "United States          US   186".into(),
+        ];
+        app.mirrors_loaded = true;
+        app
+    }
+
+    fn load(app: &mut AppState, text: &str) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("archinstall-rs.config.toml");
+        std::fs::write(&path, text).expect("write config");
+        app.load_config_from_path(&path).expect("load config");
+    }
+
+    const FULL: &str = r#"
+[locales]
+keyboard_layout = "de"
+locale_language = "de_DE.UTF-8"
+locale_encoding = "ISO-8859-1"
+
+[mirrors]
+regions = ["Germany                DE   99"]
+optional_repos = ["AUR"]
+aur_helper = "paru"
+
+[disks]
+mode = "Manual Partitioning"
+
+[disk_encryption]
+encryption_type = "LUKS"
+
+[bootloader]
+kind = "grub"
+
+[audio]
+kind = "pulseaudio"
+
+[experience]
+mode = "Server"
+
+[network]
+mode = "CopyISO"
+"#;
+
+    const UNKNOWN: &str = r#"
+[locales]
+keyboard_layout = "dvorak-xx"
+locale_language = "xx_XX.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["Atlantis"]
+optional_repos = ["community"]
+
+[disks]
+mode = "Whole disk"
+
+[disk_encryption]
+encryption_type = "VeraCrypt"
+
+[bootloader]
+kind = "refind"
+
+[audio]
+kind = "jack"
+
+[experience]
+mode = "Kiosk"
+
+[network]
+mode = "iwd"
+"#;
+
+    #[test]
+    fn a_second_load_keeps_nothing_from_the_first() {
+        let mut app = state_with_fixed_options();
+        load(&mut app, FULL);
+        assert!(
+            app.last_load_warnings.is_empty(),
+            "{:?}",
+            app.last_load_warnings
+        );
+        assert_eq!(app.keyboard_layout_index, 0);
+        assert_eq!(app.locale_language_index, 0);
+        assert_eq!(app.locale_encoding_index, 0);
+        assert_eq!(
+            app.mirrors_regions_selected
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            [0]
+        );
+        assert!(app.aur_selected);
+        assert_eq!(app.aur_helper_index, Some(1));
+        assert_eq!(app.disks_mode_index, 1);
+        assert_eq!(app.disk_encryption_type_index, 1);
+        assert_eq!(app.bootloader_index, 1);
+        assert_eq!(app.audio_index, 2);
+        assert_eq!(app.experience_mode_index, 2);
+        assert_eq!(app.network_mode_index, 0);
+
+        load(&mut app, UNKNOWN);
+        let fresh = state_with_fixed_options();
+        assert_eq!(app.keyboard_layout_index, 1, "keymap falls back to us");
+        assert_eq!(
+            app.locale_language_index, 1,
+            "language falls back to en_US.UTF-8"
+        );
+        assert_eq!(app.locale_encoding_index, 1);
+        assert!(app.mirrors_regions_selected.is_empty());
+        assert!(app.optional_repos_selected.is_empty());
+        assert!(!app.aur_selected, "AUR came only from the first file");
+        assert_eq!(app.aur_helper_index, None);
+        assert_eq!(app.disks_mode_index, fresh.disks_mode_index);
+        assert_eq!(
+            app.disk_encryption_type_index,
+            fresh.disk_encryption_type_index
+        );
+        assert_eq!(app.bootloader_index, fresh.bootloader_index);
+        assert_eq!(app.audio_index, fresh.audio_index);
+        assert_eq!(app.experience_mode_index, fresh.experience_mode_index);
+        assert_eq!(app.network_mode_index, fresh.network_mode_index);
+        for needle in [
+            "Locales: keyboard_layout 'dvorak-xx'",
+            "Locales: locale_language 'xx_XX.UTF-8'",
+            "region 'Atlantis'",
+            "optional repository 'community'",
+            "Disks: mode 'Whole disk'",
+            "DiskEncryption: encryption_type 'VeraCrypt'",
+            "Bootloader: kind 'refind'",
+            "Audio: kind 'jack'",
+            "Experience: mode 'Kiosk'",
+            "Network: mode 'iwd'",
+        ] {
+            assert!(
+                app.last_load_warnings.iter().any(|w| w.contains(needle)),
+                "no warning for {needle}: {:?}",
+                app.last_load_warnings
+            );
+        }
+    }
+
+    #[test]
+    fn empty_modes_are_reported_missing_and_use_the_session_defaults() {
+        let mut app = state_with_fixed_options();
+        load(&mut app, FULL);
+        load(
+            &mut app,
+            "[disks]\nmode = \"\"\n[bootloader]\nkind = \"\"\n[disk_encryption]\nencryption_type = \"\"\n",
+        );
+        let fresh = state_with_fixed_options();
+        assert_eq!(app.disks_mode_index, fresh.disks_mode_index);
+        assert_eq!(app.bootloader_index, fresh.bootloader_index);
+        assert_eq!(
+            app.disk_encryption_type_index,
+            fresh.disk_encryption_type_index
+        );
+        for section in [
+            "Disks: mode",
+            "Bootloader: kind",
+            "DiskEncryption: encryption_type",
+        ] {
+            assert!(
+                app.last_load_missing_sections.iter().any(|s| s == section),
+                "{section} not reported: {:?}",
+                app.last_load_missing_sections
+            );
+        }
+    }
+
+    #[test]
+    fn regions_are_saved_by_country_and_found_whatever_the_mirror_count() {
+        let mut app = state_with_fixed_options();
+        load(
+            &mut app,
+            "[mirrors]\nregions = [\"United States\", \"Germany   DE   7\"]\n",
+        );
+        assert!(
+            app.last_load_warnings.is_empty(),
+            "{:?}",
+            app.last_load_warnings
+        );
+        let mut selected: Vec<_> = app.mirrors_regions_selected.iter().copied().collect();
+        selected.sort();
+        assert_eq!(selected, [0, 1]);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("archinstall-rs.config.toml");
+        app.save_config_to(&path).expect("save");
+        let saved: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&path).expect("read")).expect("parse");
+        let mut regions: Vec<_> = saved["mirrors"]["regions"]
+            .as_array()
+            .expect("regions")
+            .iter()
+            .map(|v| v.as_str().expect("string"))
+            .collect();
+        regions.sort();
+        assert_eq!(regions, ["Germany", "United States"]);
+    }
 
     #[test]
     fn save_reports_a_write_failure() {

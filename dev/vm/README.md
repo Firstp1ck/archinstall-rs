@@ -156,6 +156,7 @@ task owns it and whether it has been validated.
 | `hostname-shell-syntax-refused` | F26: a loaded hostname `vmh;reboot` is refused before the disk is touched | fix/misc | validated; pre-fix binaries ask to erase the disk |
 | `locale-de-utf8` | F27: de_DE.UTF-8 reaches /etc/locale.conf and `locale -a` on the installed system (its login prompt is German) | fix/misc | validated |
 | `locale-encoding-mismatch-refused` | F27: de_DE.UTF-8 with ISO-8859-1 is refused before the disk is touched | fix/misc | validated; pre-fix binaries ask to erase the disk |
+| `mirrors-regions-by-name` | F25: regions saved as a country name or as an old row with a stale count both reach reflector; an unknown audio kind uses the session default (pipewire) | fix/misc | validated; pre-fix binaries ignore both regions |
 | `credentials-special-chars` | F05, F22: `$(…)`, `` ` ``, `\`, `"`, `'`, `:`, `q`, `/` and spaces in passwords, execution canary | F05, F22 | validated |
 
 ### Writing a scenario

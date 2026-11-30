@@ -652,8 +652,9 @@ def run_shell(script: str, what: str, timeout: float = 600) -> None:
 def resolve_regions(config: str) -> str:
     """Replace `@REGION:<Country>@` with the live `reflector --list-countries` row.
 
-    The installer matches regions by the whole row ("Germany   DE   150"), and the mirror
-    count changes over time, so configs cannot hard-code it.
+    Installers before the F25 fix matched regions by the whole row ("Germany   DE   150"),
+    whose mirror count changes over time; current ones also accept the bare country name.
+    Scenarios keep the placeholder so they still run against older control binaries.
     """
     names = re.findall(r"@REGION:([^@]+)@", config)
     if not names:

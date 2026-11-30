@@ -1,0 +1,81 @@
+# Saved regions by country name, and an unknown audio kind.
+#
+# Audit F25: regions were matched by the whole `reflector --list-countries` row, including a
+# mirror count that changes over time, so a saved region silently stopped matching; unknown
+# mode values were mapped to some other mode without a word. Configurations now store the
+# country name and the loader accepts both forms (here "Germany" and an old France row with a
+# stale count). An unknown audio kind falls back to the fresh-session default (pipewire) and
+# is reported as a load warning.
+#
+# Owner: fix/misc follow-ups (F25). Status: see the README table.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["Germany", "France                 FR   1"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Manual Partitioning"
+label = "gpt"
+wipe = true
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "systemd-boot"
+
+[system]
+hostname = "vmhregions"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "jack"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+
+[scenario]
+base = "baseline-ext4-sdboot"
+description = "Regions saved by name or with a stale count; unknown audio uses the default"
+owner = "fix/misc"
+status = "validated"
+
+[[assert]]
+name = "reflector built the mirrorlist for Germany and France"
+cmd = "grep -E '^# With:' /etc/pacman.d/mirrorlist | grep -E -- \"-c '?DE'?( |$)\" | grep -cE -- \"-c '?FR'?( |$)\""
+equals = "1"
+
+[[assert]]
+name = "unknown audio kind fell back to pipewire"
+cmd = "pacman -Q pipewire >/dev/null && echo installed"
+equals = "installed"
