@@ -90,7 +90,7 @@ Logs go to the path printed at startup.
 7. **Unified kernel images** — Toggle UKI when not using GRUB: adds `systemd-ukify`, adjusts mkinitcpio `linux.preset`, writes `/etc/kernel/cmdline`, and switches bootloader entries to `/EFI/Linux/arch-linux.efi` (see [STATUS.md](STATUS.md)).
 8. **System** — Hostname, root password, users, sudo.
 9. **Experience mode** — Desktop, Minimal, Server or Xorg. Only the active mode's selections are installed and enabled:
-   - **Desktop**: desktop environments and their packages, the display (login) manager (installed and enabled), polkit for Hyprland/Sway, graphics drivers.
+   - **Desktop**: desktop environments and their packages (an environment whose package list was never opened, or that a config names without `desktop_env_packages`, gets the list's defaults), the display (login) manager (installed and enabled), polkit for Hyprland/Sway, graphics drivers.
    - **Minimal**: no experience packages, no display manager, no graphics drivers.
    - **Server**: server types and their packages (for example `sshd` installs `openssh` and enables `sshd`), graphics drivers if selected.
    - **Xorg**: Xorg types and their packages, graphics drivers; no display manager.
@@ -116,6 +116,7 @@ Automatic mode and the manual editor always mount the ESP (the manual BOOT parti
 | EFISTUB | UEFI | on | supported | supported |
 | Limine | UEFI | off | supported | refused: `boot():` paths point at the ESP |
 | Limine | UEFI | on | supported | supported |
-| Limine | BIOS | off or on | supported without UKI | refused: `boot():` paths point at the `/efi` partition; mount it at `/boot` or choose GRUB |
+| Limine | BIOS | off | supported | refused: `boot():` paths point at the `/efi` partition; mount it at `/boot` or choose GRUB |
+| Limine | BIOS | on | refused: Limine cannot boot UKIs (EFI executables) from BIOS | refused |
 
-On BIOS firmware, systemd-boot and EFISTUB are not available: Install switches them to GRUB. Limine's UKI entries use the EFI protocol, so UKI does not boot with Limine on BIOS. Secure Boot with EFISTUB requires UKI.
+On BIOS firmware, systemd-boot and EFISTUB are not available: Install switches them to GRUB. Limine's UKI entries use the EFI protocol, so Install refuses UKI with Limine on BIOS. Secure Boot with EFISTUB requires UKI.

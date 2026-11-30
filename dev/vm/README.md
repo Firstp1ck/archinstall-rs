@@ -142,6 +142,7 @@ task owns it and whether it has been validated.
 | `btrfs-std-luks-uki` | F03/F02: LUKS + subvolumes + UKI | F03 | install validated; boot unvalidated |
 | `grub-efi-at-efi-premounted` | F04: pre-mounted, ESP at /efi, GRUB | F04 | validated (F04); pre-F04 binaries fail at `grub-mkconfig -o /efi/grub/grub.cfg` |
 | `sdboot-uki-at-efi-premounted` | F04: pre-mounted, ESP at /efi, systemd-boot + UKI (stays supported) | F04 | validated (F04) |
+| `desktop-copyiso-aur` | Xfce4 without a package map, Copy ISO network, lightdm, yay as the last install step | fix/misc | validated; pre-fix binaries fail at the resolv.conf link, then at `enable lightdm-gtk-greeter` |
 | `credentials-special-chars` | F05: `$(…)`, `` ` ``, `\`, `"`, `'`, `:` in passwords, execution canary | F05 | validated (F05, 783b704) |
 
 ### Writing a scenario

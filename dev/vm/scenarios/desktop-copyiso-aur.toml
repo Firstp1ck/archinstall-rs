@@ -1,0 +1,124 @@
+# Desktop end-to-end: UEFI, manual ESP at /boot + ext4 root, systemd-boot, Xfce4 desktop with
+# no stored package map, "Copy ISO network", yay AUR helper.
+#
+# Covers:
+# - The desktop fallback: the config names Xfce4 but carries no `desktop_env_packages`, so the
+#   install must use the package pane's defaults (before the fix it installed no Xfce packages).
+# - Copy ISO network: the resolv.conf link is made from the host. Before the fix the install
+#   aborted with "rm: cannot remove '/etc/resolv.conf': Device or resource busy" because
+#   arch-chroot bind-mounts the host's resolv.conf.
+# - The AUR helper build runs in the last section after the network change, so it also checks
+#   DNS inside later arch-chroot calls, and that the TUI reaches its completion marker after
+#   the longest end-of-install path (the documented log hang has not been reproduced).
+#
+# Owner: fix/misc follow-ups. Status: see the README table.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+aur_helper = "yay"
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Manual Partitioning"
+label = "gpt"
+wipe = true
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "systemd-boot"
+
+[system]
+hostname = "vmhdesk"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Desktop"
+desktop_envs = ["Xfce4"]
+server_types = []
+xorg_types = []
+login_manager = "lightdm-gtk-greeter"
+login_manager_user_set = true
+graphic_drivers = []
+
+[network]
+mode = "CopyISO"
+'''
+
+[scenario]
+description = "Xfce4 without a package map, Copy ISO network, yay"
+owner = "fix/misc"
+status = "validated"
+firmware = "uefi"
+install_timeout = 3600
+boot_timeout = 240
+
+[credentials]
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+
+[install]
+disk_mode = "manual"
+target_disk = "/dev/vda"
+partitions = [
+  { kind = "BOOT", fs = "fat32", mountpoint = "/boot", size_gib = 1 },
+  # Explicit size: the default "rest of disk" ends exactly at the device end, which parted
+  # rejects (see README, product findings).
+  { kind = "ROOT", fs = "ext4", mountpoint = "/", size_gib = 18 },
+]
+
+[[assert]]
+name = "Xfce4 packages from the pane defaults are installed"
+cmd = "pacman -Q xfce4-session xfce4-terminal gvfs pavucontrol xarchiver htop"
+expect_rc = 0
+
+[[assert]]
+name = "login manager enabled"
+cmd = "systemctl is-enabled lightdm"
+equals = "enabled"
+
+[[assert]]
+name = "resolv.conf links to the resolved stub"
+cmd = "readlink /etc/resolv.conf"
+equals = "../run/systemd/resolve/stub-resolv.conf"
+
+[[assert]]
+name = "systemd-networkd enabled"
+cmd = "systemctl is-enabled systemd-networkd"
+equals = "enabled"
+
+[[assert]]
+name = "DNS works after boot"
+cmd = "sh -c 'for i in $(seq 30); do getent hosts archlinux.org >/dev/null && echo ok && exit 0; sleep 1; done; echo fail'"
+equals = "ok"
+
+[[assert]]
+name = "yay installed from the AUR"
+cmd = "pacman -Q yay"
+expect_rc = 0
