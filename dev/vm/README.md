@@ -121,7 +121,7 @@ task owns it and whether it has been validated.
 | `baseline-ext4-sdboot` | manual ESP at /boot + ext4, systemd-boot, Minimal | F00 | blocked by a product bug (see below) |
 | `ext4-grub-uefi` | same layout with GRUB | F00 | validated |
 | `auto-btrfs-flat-sdboot` | Best-effort layout, btrfs flat, systemd-boot | F00 | install validated; boot blocked by the same bug |
-| `harness-selftest-wrong-fstype` | negative test: an assertion that must fail | F00 | validated |
+| `harness-selftest-wrong-fstype` | negative test: an assertion that must fail (`--boot-only`) | F00 | validated (fails as expected) |
 | `btrfs-std-sdboot` | F03 plain: `rootflags=subvol=@` | F03 | unvalidated |
 | `btrfs-std-luks-uki` | F03/F02: LUKS + subvolumes + UKI | F03 | unvalidated |
 | `grub-efi-at-efi-premounted` | F04: pre-mounted, ESP at /efi, GRUB | F04 | unvalidated |
@@ -161,7 +161,7 @@ target_disk = "/dev/vda"
 # manual only: partitions created in the free space, in order
 partitions = [
   { kind = "BOOT", fs = "fat32", mountpoint = "/boot", size_gib = 1 },
-  { kind = "ROOT", fs = "ext4", mountpoint = "/" },
+  { kind = "ROOT", fs = "ext4", mountpoint = "/", size_gib = 18 },
 ]
 # optional shell run as root in the ISO before the TUI starts (bash -euo pipefail)
 pre_install = '''
@@ -184,6 +184,10 @@ equals = "ext4"           # or contains = "...", expect_rc = 0 (default when not
   until a serial login prompt appears. This path is not validated yet.
 - **Credentials**: the TUI's text popups treat `q`, `/` and Space as commands (audit F22), so
   the driver refuses passwords containing them.
+- **Manual mountpoints**: for the same reason a mountpoint containing `/` cannot be typed.
+  The driver accepts it only when it equals the installer's prefilled default (`/boot` for
+  BOOT, `/` for ROOT); other mountpoints need a pre-mounted layout.
+- **Manual sizes**: give the last partition an explicit `size_gib` (product finding 4).
 - The config loader reports every empty field as "missing". The driver fails only when a
   field that matters did not load (locales, regions, disk mode, bootloader, hostname,
   timezone, experience, kernels, network, swap, audio); extend with
@@ -191,18 +195,25 @@ equals = "ext4"           # or contains = "...", expect_rc = 0 (default when not
 
 ## Timings
 
-Measured on the development host (32 cores, NVMe, KVM, 4 vCPU / 4 GiB guest), warm ISO cache:
+Measured on the development host (KVM, 4 vCPU / 4 GiB guest, warm ISO cache), passing
+`ext4-grub-uefi` run `20261130T002433Z` (keys of `result.json` `timings`):
 
-| Phase | Time |
-| --- | --- |
-| ISO boot to root shell | ~13 s |
-| TUI configuration by keystrokes | ~2-5 s |
-| Installer (Minimal, one kernel, downloads included) | ~40-60 s |
-| Guest power-off | ~3 s |
-| Installed system boot to serial login | see `result.json` |
+| Phase | Key | Time |
+| --- | --- | --- |
+| ISO boot to root shell | `iso_boot_s` | 12.9 s |
+| Guest preparation (9p, reflector country list) | `guest.prepare_s` | 11.4 s (up to ~60 s when reflector needs retries) |
+| TUI configuration by keystrokes | `guest.configure_s` | 4.8 s |
+| Installer (Minimal, one kernel, downloads included) | `guest.installer_s` | 40.1 s |
+| Sync, unmount and guest power-off | `poweroff_s` | 92.8 s |
+| Installed system boot to serial login | `boot_to_login_s` | 11.2 s |
+| Whole boot phase (login, su, assertions, power-off) | `boot_phase_s` | 14.5 s |
+| Full run | `total_s` | 178.4 s |
 
-The first run also hashes the ISO and extracts the kernel (a few seconds). Package downloads
-dominate the installer time and depend on the mirror; nothing is cached between runs.
+A `--boot-only` run takes about 15 s. The first run also hashes the ISO and extracts the
+kernel (a few seconds). Package downloads dominate the installer time and depend on the
+mirror; nothing is cached between runs. `poweroff_s` was 2.6 s in most runs; the 92.8 s above
+came from `poweroff` waiting on a stop timeout for leftover processes, which is why the
+harness now lists them in `results/leftover-ps.txt` and uses `systemctl poweroff --force`.
 
 ## Known product findings from the harness
 
@@ -221,3 +232,9 @@ product code):
    bind-mounts the host's resolv.conf over it. Scenarios use `NetworkManager` instead.
 3. **Best-effort layout is btrfs-only.** An ext4 root needs manual partitioning, which is why
    the baseline uses it.
+4. **Manual partitioning's default "rest of disk" size ends outside the device.** On a 20 GiB
+   disk, ROOT after a 1 GiB ESP runs `parted -s /dev/vda mkpart root ext4 1024MiB 20480MiB`,
+   which fails with `The location 20480MiB is outside of the device /dev/vda`. Scenarios set
+   an explicit ROOT `size_gib`.
+
+Evidence logs are kept in `/mnt/SSD_NVME_4TB/Development/Scratch/archinstall-rs-vm/evidence-*`.

@@ -108,7 +108,7 @@ def load_scenario(name: str) -> dict:
         data = merged
     data.setdefault("scenario", {})["file"] = str(path)
     sc = data["scenario"]
-    sc.setdefault("name", path.stem)
+    sc["name"] = path.stem  # not inherited from a base scenario
     sc.setdefault("firmware", "uefi")
     sc.setdefault("disk_size", "20G")
     sc.setdefault("install_timeout", 3600)
@@ -358,8 +358,7 @@ def prepare_payload(run_dir: Path, scenario: dict, binary: Path) -> Path:
 
 
 def phase_install(
-    run_dir: Path, scenario: dict, binary: Path, iso: Path, timings: dict,
-    guest_script: str = "drive.py",
+    run_dir: Path, scenario: dict, binary: Path, iso: Path, timings: dict
 ) -> None:
     sc = scenario["scenario"]
     boot = iso_boot_files(iso)
@@ -403,7 +402,7 @@ def phase_install(
         # The guest driver enforces its own per-step timeouts; this outer bound only
         # catches a wedged guest.
         rc, out = shell.run(
-            f"python3 /run/vmh/payload/guest/{guest_script} /run/vmh/payload/job.json "
+            "python3 /run/vmh/payload/guest/drive.py /run/vmh/payload/job.json "
             "/run/vmh/results",
             budget + 120,
         )
@@ -416,9 +415,14 @@ def phase_install(
         if rc != 0:
             raise HarnessError(f"guest driver failed (rc={rc}); last lines:\n{tail}")
         log(f"install: guest driver passed after {timings['install_s']}s")
+        # Processes the installer left behind (for example a gpg-agent from pacman-key) made a
+        # normal `poweroff` wait ~90 s on session stop timeouts. The live ISO is disposable and
+        # the target is already unmounted, so list them for diagnosis, sync and skip unit
+        # shutdown; --force still kills processes and unmounts file systems.
+        shell.run("ps -eo pid,user,args --forest > /run/vmh/results/leftover-ps.txt", 30)
         shell.run("sync", 60, check=True)
         t2 = time.monotonic()
-        vm.child.sendline("poweroff")
+        vm.child.sendline("systemctl poweroff --force")
         if not vm.wait_exit(POWEROFF_TIMEOUT):
             raise HarnessError("ISO guest did not power off")
         timings["poweroff_s"] = round(time.monotonic() - t2, 1)
@@ -568,10 +572,6 @@ def main() -> int:
         "--wrong-password", action="store_true",
         help="harness self-test: log in with a wrong user password (boot phase must fail)",
     )
-    ap.add_argument(
-        "--guest-script", default="drive.py",
-        help="guest driver file under dev/vm/guest/ (development aid; default drive.py)",
-    )
     ap.add_argument("--install-only", action="store_true", help="stop after the install phase")
     ap.add_argument("--keep-old-runs", action="store_true", help="do not prune older runs")
     opts = ap.parse_args()
@@ -609,9 +609,7 @@ def main() -> int:
         else:
             if not opts.binary or not opts.binary.is_file():
                 raise HarnessError("--binary <path> is required for the install phase")
-            phase_install(
-                run_dir, scenario, opts.binary.resolve(), opts.iso, timings, opts.guest_script
-            )
+            phase_install(run_dir, scenario, opts.binary.resolve(), opts.iso, timings)
             result["phases"]["install"] = "pass"
         if not opts.install_only:
             result["assertions"] = phase_boot(run_dir, scenario, opts.wrong_password, timings)
