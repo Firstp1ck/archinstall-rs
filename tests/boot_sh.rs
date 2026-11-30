@@ -117,6 +117,15 @@ impl Sandbox {
     }
 
     fn run(&self, installer_flags: Option<&str>, args: &[&str]) -> Output {
+        self.run_with_env(installer_flags, args, &[])
+    }
+
+    fn run_with_env(
+        &self,
+        installer_flags: Option<&str>,
+        args: &[&str],
+        extra_env: &[(&str, &Path)],
+    ) -> Output {
         let mut cmd = Command::new(&self.bash);
         cmd.arg(self.script_dir.join("boot.sh"))
             .args(args)
@@ -132,6 +141,9 @@ impl Sandbox {
         }
         if let Some(flags) = installer_flags {
             cmd.env("INSTALLER_FLAGS", flags);
+        }
+        for (key, value) in extra_env {
+            cmd.env(key, value);
         }
         cmd.output().unwrap()
     }
@@ -269,4 +281,99 @@ fn boot_sh_rejects_installer_flags_as_positional_argument() {
         sb.wrapper_args().is_none(),
         "installer must not start in live mode after the mistake"
     );
+}
+
+/// Tools the download path needs on top of [`TOOLS`].
+const DOWNLOAD_TOOLS: &[&str] = &["mktemp", "grep", "sha256sum", "chmod", "mv", "rm", "cp"];
+
+/// A sandbox with no local binary and a "release" directory served by a stub `curl`, which
+/// copies `<release>/<name>` to its `-o` file and fails like `curl -f` when it is missing.
+fn download_sandbox(binary: &str, sums: Option<&str>) -> Option<(Sandbox, PathBuf)> {
+    let sb = sandbox("foot")?;
+    for tool in DOWNLOAD_TOOLS {
+        let found = find_tool(tool).unwrap_or_else(|| panic!("required tool `{tool}` is missing"));
+        std::os::unix::fs::symlink(found, sb.stub_bin.join(tool)).unwrap();
+    }
+    fs::remove_file(sb.script_dir.join("archinstall-rs")).unwrap();
+    let release = sb.root.join("release");
+    fs::create_dir_all(&release).unwrap();
+    fs::write(release.join("archinstall-rs"), binary).unwrap();
+    if let Some(sums) = sums {
+        fs::write(release.join("SHA256SUMS"), sums).unwrap();
+    }
+    write_exec(
+        &sb.stub_bin.join("curl"),
+        &format!(
+            "#!{}\nwhile (( $# > 1 )); do [[ $1 == -o ]] && out=$2; shift; done\n\
+             [[ -f $1 ]] || exit 22\ncp \"$1\" \"$out\"\n",
+            sb.bash.display()
+        ),
+    );
+    Some((sb, release))
+}
+
+fn sha256_hex(data: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn leftovers(sb: &Sandbox) -> Vec<String> {
+    fs::read_dir(&sb.script_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n != "boot.sh" && n != "run-tui.sh")
+        .collect()
+}
+
+#[test]
+fn boot_sh_installs_a_downloaded_binary_only_when_its_checksum_matches() {
+    let binary = "#!/bin/sh\nexit 0\n";
+    let sums = format!(
+        "{}  archinstall-rs\n{}  config-examples.tar.gz\n",
+        sha256_hex(binary),
+        sha256_hex("other")
+    );
+    let Some((sb, release)) = download_sandbox(binary, Some(&sums)) else {
+        return;
+    };
+    let out = sb.run_with_env(None, &[], &[("ARCHINSTALL_RS_RELEASE_URL", &release)]);
+    assert_forwarded(&sb, &out, &[]);
+    assert_eq!(leftovers(&sb), ["archinstall-rs"]);
+    assert_eq!(
+        fs::read_to_string(sb.script_dir.join("archinstall-rs")).unwrap(),
+        binary
+    );
+}
+
+#[test]
+fn boot_sh_rejects_a_download_that_does_not_match_its_checksum() {
+    let sums = format!("{}  archinstall-rs\n", sha256_hex("the real binary"));
+    let Some((sb, release)) = download_sandbox("truncated", Some(&sums)) else {
+        return;
+    };
+    let out = sb.run_with_env(None, &[], &[("ARCHINSTALL_RS_RELEASE_URL", &release)]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("does not match the release's SHA256SUMS"),
+        "{stderr}"
+    );
+    assert!(sb.wrapper_args().is_none(), "the installer was launched");
+    assert!(leftovers(&sb).is_empty(), "{:?}", leftovers(&sb));
+}
+
+#[test]
+fn boot_sh_stops_when_the_download_fails() {
+    let Some((sb, release)) = download_sandbox("binary", None) else {
+        return;
+    };
+    let out = sb.run_with_env(None, &[], &[("ARCHINSTALL_RS_RELEASE_URL", &release)]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("downloading the installer"), "{stderr}");
+    assert!(sb.wrapper_args().is_none(), "the installer was launched");
+    assert!(leftovers(&sb).is_empty(), "{:?}", leftovers(&sb));
 }
