@@ -830,6 +830,30 @@ mod tests {
     }
 
     #[test]
+    fn free_space_honours_fractional_unit_end_positions() {
+        // Worked case from the F01 round-2 review: ROOT from 1025 MiB to the end position
+        // 5.5GiB (as the planner passes it to parted) must not be offered as free space.
+        let spec = |role: &str, start: u64, size: &str| DiskPartitionSpec {
+            name: Some("/dev/vda".into()),
+            role: Some(role.into()),
+            start: Some(start.to_string()),
+            size: Some(size.into()),
+            ..Default::default()
+        };
+        let specs = vec![
+            spec("BOOT", MIB, &GIB.to_string()),
+            spec("ROOT", 1025 * MIB, "5.5GiB"),
+        ];
+        let (rows, meta) =
+            AppState::manual_partition_rows("/dev/vda", &lsblk_with_full_disk(), &specs);
+        assert_eq!(
+            free_ranges(&meta),
+            vec![(0, MIB), (5632 * MIB, 10 * GIB)],
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
     fn existing_partitions_match_the_device_exactly() {
         let lsblk = serde_json::json!({ "blockdevices": [
             { "name": "sda", "path": "/dev/sda", "type": "disk", "size": GIB, "children": [

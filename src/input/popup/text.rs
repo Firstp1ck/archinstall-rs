@@ -92,6 +92,14 @@ pub(crate) fn handle_text_char(app: &mut AppState, c: char) -> bool {
 }
 
 pub(crate) fn handle_search_slash(app: &mut AppState) -> bool {
+    // These confirmations render every option and highlight the visible index directly,
+    // so a search filter would show one option while Enter resolved another.
+    if matches!(
+        app.popup_kind,
+        Some(PopupKind::WipeConfirm) | Some(PopupKind::MinimalClearConfirm)
+    ) {
+        return false;
+    }
     app.popup_in_search = true;
     app.debug_log("popup: search enter");
     true

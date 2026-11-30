@@ -1229,6 +1229,21 @@ mod tests {
     }
 
     #[test]
+    fn erase_confirmation_ignores_search_keys() {
+        use crossterm::event::KeyCode;
+        let mut state = ready_auto_state();
+        state.show_wipe_confirm("/dev/nvme0n1", 3);
+        for c in ['/', 'n', 'o'] {
+            crate::input::popup::handle_popup_keys(&mut state, KeyCode::Char(c));
+        }
+        assert!(!state.popup_in_search);
+        assert!(state.popup_search_query.is_empty());
+        assert_eq!(state.popup_visible_indices, vec![0, 1]);
+        let selected = state.popup_visible_indices[state.popup_selected_visible];
+        assert_eq!(state.popup_items[selected], "No, cancel");
+    }
+
+    #[test]
     fn erase_confirmation_counts_partitions_in_words() {
         assert!(super::wipe_confirm_message("/dev/sda", 0).contains("/dev/sda: all data on it"));
         assert!(

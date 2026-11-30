@@ -895,12 +895,18 @@ pub(crate) fn manual_disk_spec_end_for_parted(start: &str, size: &str) -> Result
 }
 
 /// Byte position of a parted-style location: plain bytes, `<n>KiB|MiB|GiB|TiB` (binary),
-/// `<n>KB|MB|GB|TB` (decimal) or `<n>%` of `disk_size`. `None` for anything else.
+/// `<n>KB|MB|GB|TB` (decimal) or `<n>%` of `disk_size`; `<n>` may be fractional. `None` for anything else.
 fn parted_position_bytes(s: &str, disk_size: u64) -> Option<u64> {
     let s = s.trim();
     if let Some(p) = s.strip_suffix('%') {
-        let pct: u64 = p.trim().parse().ok()?;
-        return (pct <= 100).then(|| (u128::from(disk_size) * u128::from(pct) / 100) as u64);
+        let pct = p.trim();
+        if let Ok(pct) = pct.parse::<u64>() {
+            return (pct <= 100).then(|| (u128::from(disk_size) * u128::from(pct) / 100) as u64);
+        }
+        let pct: f64 = pct.parse().ok().filter(|v: &f64| v.is_finite())?;
+        return (0.0..=100.0)
+            .contains(&pct)
+            .then(|| (disk_size as f64 * pct / 100.0) as u64);
     }
     const UNITS: [(&str, u64); 8] = [
         ("KiB", 1 << 10),
@@ -914,10 +920,20 @@ fn parted_position_bytes(s: &str, disk_size: u64) -> Option<u64> {
     ];
     for (suffix, mult) in UNITS {
         if let Some(n) = s.strip_suffix(suffix) {
-            return n.trim().parse::<u64>().ok()?.checked_mul(mult);
+            return scaled_position(n.trim(), mult);
         }
     }
     s.parse::<u64>().ok()
+}
+
+/// `n * mult` in bytes. Integers stay exact; fractions (`5.5GiB`) are accepted because the
+/// planner passes them to `parted` unchanged. `None` for negative, non-finite or overflowing input.
+fn scaled_position(n: &str, mult: u64) -> Option<u64> {
+    if let Ok(v) = n.parse::<u64>() {
+        return v.checked_mul(mult);
+    }
+    let bytes = n.parse::<f64>().ok()? * mult as f64;
+    (bytes.is_finite() && bytes >= 0.0 && bytes < u64::MAX as f64).then_some(bytes as u64)
 }
 
 /// Byte range `[start, end)` that a manual partition spec occupies on a disk of
