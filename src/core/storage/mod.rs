@@ -775,29 +775,27 @@ impl StoragePlan {
     }
 
     pub fn esp_device_path(&self) -> Option<String> {
-        for mount in &self.mounts {
-            if (mount.target == "/mnt/boot" || mount.target == "/mnt/efi") && !mount.is_swap {
-                return Some(mount.source.clone());
-            }
-        }
-        None
+        self.esp_mount().map(|m| m.source.clone())
     }
 
     /// Returns the chroot-relative ESP mountpoint (`/boot` or `/efi`).
-    /// Checks `/mnt/efi` first: if both exist, `/mnt/efi` is the actual ESP
-    /// and `/mnt/boot` is a separate boot partition.  Falls back to `/boot`.
+    /// `/efi` wins when a FAT filesystem is mounted there (then `/boot` is a separate boot
+    /// partition); otherwise `/boot`.
     pub fn esp_chroot_mountpoint(&self) -> &str {
-        for mount in &self.mounts {
-            if mount.target == "/mnt/efi" && !mount.is_swap {
-                return "/efi";
-            }
+        match self.esp_mount() {
+            Some(m) if m.target == "/mnt/efi" => "/efi",
+            _ => "/boot",
         }
-        for mount in &self.mounts {
-            if mount.target == "/mnt/boot" && !mount.is_swap {
-                return "/boot";
-            }
-        }
-        "/boot"
+    }
+
+    /// The ESP: a FAT filesystem mounted at `/mnt/efi`, else at `/mnt/boot`. Any other
+    /// filesystem at `/efi` is an ordinary data mount, not the ESP.
+    fn esp_mount(&self) -> Option<&PlannedMount> {
+        ["/mnt/efi", "/mnt/boot"].into_iter().find_map(|target| {
+            self.mounts
+                .iter()
+                .find(|m| m.target == target && !m.is_swap && m.fstype == "vfat")
+        })
     }
 
     /// Collect setup commands for all device stacks (LVM, RAID, multi-layer).
@@ -1003,5 +1001,49 @@ fn parse_parted_to_mib(s: &str) -> Result<f64, ()> {
         Ok(f64::MAX)
     } else {
         s.parse::<f64>().map_err(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PlannedMount, StorageMode, StoragePlan};
+
+    fn mount(source: &str, target: &str, fstype: &str) -> PlannedMount {
+        PlannedMount {
+            source: source.into(),
+            target: target.into(),
+            fstype: fstype.into(),
+            options: Vec::new(),
+            is_swap: false,
+            subvolume: None,
+        }
+    }
+
+    fn plan(mounts: Vec<PlannedMount>) -> StoragePlan {
+        StoragePlan {
+            devices: Vec::new(),
+            mounts,
+            mode: StorageMode::PreMounted,
+            stacks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_a_fat_filesystem_at_efi_is_the_esp() {
+        let data_at_efi = plan(vec![
+            mount("/dev/vda2", "/mnt", "ext4"),
+            mount("/dev/vda1", "/mnt/boot", "vfat"),
+            mount("/dev/vda3", "/mnt/efi", "ext4"),
+        ]);
+        assert_eq!(data_at_efi.esp_chroot_mountpoint(), "/boot");
+        assert_eq!(data_at_efi.esp_device_path(), Some("/dev/vda1".into()));
+
+        let esp_at_efi = plan(vec![
+            mount("/dev/vda2", "/mnt", "ext4"),
+            mount("/dev/vda3", "/mnt/boot", "ext4"),
+            mount("/dev/vda1", "/mnt/efi", "vfat"),
+        ]);
+        assert_eq!(esp_at_efi.esp_chroot_mountpoint(), "/efi");
+        assert_eq!(esp_at_efi.esp_device_path(), Some("/dev/vda1".into()));
     }
 }

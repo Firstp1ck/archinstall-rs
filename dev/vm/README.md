@@ -162,6 +162,7 @@ task owns it and whether it has been validated.
 | `network-copyiso-dhcp` | F35: Copy ISO network on the DHCP link; the target gets the ISO's `20-ethernet.network`, no address file and no iwd, and comes up with its own lease | fix/misc | validated; pre-fix binaries write the lease as a static address |
 | `aur-build-failure-cleanup` | F37: the AUR host is blocked so the yay build fails (`expect_install_failure`); the build user, its home and its sudo rule are gone afterwards (`failure_check`) | fix/misc | validated; pre-fix binaries leave the user and the sudo rule |
 | `install-stop-during-pacstrap` | F38: Ctrl+C while pacstrap installs, then Stop (`stop_on`); the run reports `Installation cancelled` and no pacman, pacstrap, pacman lock or `/mnt/proc` mount remains | fix/misc | validated; pre-fix binaries quit the TUI on Ctrl+C |
+| `sdboot-data-at-efi-premounted` | Follow-up: pre-mounted, FAT ESP at /boot and an ext4 data partition at /efi, systemd-boot without UKI; installs and boots with systemd-boot on /boot | fix/misc | validated; pre-fix binaries took /efi as the ESP and refused the layout |
 | `credentials-special-chars` | F05, F22: `$(…)`, `` ` ``, `\`, `"`, `'`, `:`, `q`, `/` and spaces in passwords, execution canary | F05, F22 | validated |
 
 ### Writing a scenario
