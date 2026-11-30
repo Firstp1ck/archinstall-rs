@@ -1324,9 +1324,22 @@ mod tests {
             }
         };
         state.disks_partitions = vec![
-            part("EFI", "fat32", "1048576", "1073741824", esp),
-            part("ROOT", "ext4", "1074790400", "100%", "/"),
+            part("EFI", "fat32", "2097152", "1073741824", esp),
+            part("ROOT", "ext4", "1075838976", "100%", "/"),
         ];
+        if !uefi {
+            // GRUB and Limine on a BIOS machine with a GPT disk need a BIOS boot partition.
+            state.disks_partitions.insert(
+                0,
+                crate::core::types::DiskPartitionSpec {
+                    name: Some("/dev/sda".into()),
+                    role: Some("BIOS_BOOT".into()),
+                    start: Some("1048576".into()),
+                    size: Some("1048576".into()),
+                    ..Default::default()
+                },
+            );
+        }
         state
     }
 

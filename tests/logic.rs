@@ -927,9 +927,19 @@ fn bootloader_limine_bios_installs_and_creates_conf() {
     // Limine's BIOS stage reads only FAT, so the layout needs a FAT partition at /boot.
     state.disks_mode_index = 1;
     let mib: u64 = 1 << 20;
+    // On GPT, `limine bios-install` also needs a BIOS boot partition.
+    state
+        .disks_partitions
+        .push(ai::core::types::DiskPartitionSpec {
+            name: Some("/dev/sda".into()),
+            role: Some("BIOS_BOOT".into()),
+            start: Some(mib.to_string()),
+            size: Some(mib.to_string()),
+            ..Default::default()
+        });
     for (role, fs, start, size, mountpoint) in [
-        ("OTHER", "fat32", mib, 1024 * mib, "/boot"),
-        ("ROOT", "ext4", 1025 * mib, 8192 * mib, "/"),
+        ("OTHER", "fat32", 2 * mib, 1024 * mib, "/boot"),
+        ("ROOT", "ext4", 1026 * mib, 8192 * mib, "/"),
     ] {
         state
             .disks_partitions

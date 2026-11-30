@@ -919,7 +919,7 @@ fn limine_bios_layout_error(plan: &StoragePlan) -> Option<String> {
         None => Some(
             "Limine on BIOS can only read FAT, but /boot is on the root filesystem (the \
              best-effort layout on BIOS has no /boot partition). Choose GRUB, or partition \
-             manually with a FAT32 partition at /boot."
+             manually with a FAT32 partition at /boot (and a BIOS_BOOT partition on GPT)."
                 .into(),
         ),
     }
@@ -966,14 +966,22 @@ fn firmware_layout_errors(state: &AppState, plan: &StoragePlan) -> Vec<Validatio
                     ));
                 }
             }
-        } else if state.bootloader_index == 1 && device.label == DiskLabel::Gpt && !has_bios_boot {
-            // A BIOS boot partition on msdos is refused for every bootloader by
-            // `StoragePlan::validate`.
-            error(
-                "GRUB on a BIOS machine with a GPT disk needs a BIOS boot partition: add a \
+        } else if matches!(state.bootloader_index, 1 | 3)
+            && device.label == DiskLabel::Gpt
+            && !has_bios_boot
+        {
+            // grub-install and `limine bios-install` both embed their second stage in the
+            // BIOS boot partition on GPT, and both refuse to install without one. A BIOS boot
+            // partition on msdos is refused for every bootloader by `StoragePlan::validate`.
+            let loader = if state.bootloader_index == 1 {
+                "GRUB"
+            } else {
+                "Limine"
+            };
+            error(format!(
+                "{loader} on a BIOS machine with a GPT disk needs a BIOS boot partition: add a \
                  BIOS_BOOT partition (1 MiB, no filesystem)."
-                    .into(),
-            );
+            ));
         }
     }
     errors
@@ -2000,6 +2008,34 @@ mod tests {
             msgs.iter().any(|m| m.contains("only reads FAT")),
             "{msgs:?}"
         );
+    }
+
+    #[test]
+    fn manual_layout_for_limine_on_bios_gpt_needs_a_bios_boot_partition() {
+        // `limine bios-install` fails on GPT without one, after the disk was written.
+        let mut state = make_manual_state();
+        state.firmware_uefi_override = Some(false);
+        state.bootloader_index = 3;
+        esp_root_specs(&mut state);
+        let msgs = messages(&state);
+        assert!(
+            msgs.iter()
+                .any(|m| m.contains("Limine on a BIOS machine with a GPT disk needs a BIOS boot")),
+            "{msgs:?}"
+        );
+
+        state
+            .disks_partitions
+            .push(crate::core::types::DiskPartitionSpec {
+                name: Some("/dev/sda".into()),
+                role: Some("BIOS_BOOT".into()),
+                start: Some("1048576".into()),
+                size: Some("1048576".into()),
+                ..Default::default()
+            });
+        state.disks_partitions[0].start = Some("2097152".into());
+        state.disks_partitions[1].start = Some("1075838976".into());
+        assert_eq!(messages(&state), Vec::<String>::new());
     }
 
     #[test]
@@ -3849,8 +3885,9 @@ mod tests {
             state.firmware_uefi_override = Some(false);
             state.bootloader_index = 3;
             for (role, fs, start, size, mp) in [
-                ("OTHER", boot_fs, mib, 1024 * mib, "/boot"),
-                ("ROOT", "ext4", 1025 * mib, 8192 * mib, "/"),
+                ("BIOS_BOOT", "", mib, mib, ""),
+                ("OTHER", boot_fs, 2 * mib, 1024 * mib, "/boot"),
+                ("ROOT", "ext4", 1026 * mib, 8192 * mib, "/"),
             ] {
                 state
                     .disks_partitions
