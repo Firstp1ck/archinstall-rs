@@ -136,10 +136,28 @@ All seven fixes and the VM harness (F00) are merged on `fix/misc` (pushed). Revi
 | F06 | `f9d9163` | Not needed (package/service selection). |
 | F07 | `bdef48b` | Not needed (`tests/boot_sh.rs`). |
 
-New follow-ups found while doing them (not fixed):
+Follow-ups found while doing them, and their status on `fix/misc`:
 
-- Storage: best-effort auto layout supports btrfs only; the manual "rest of disk" ROOT size can end past the device; zram is offered as a target disk.
-- Boot: GRUB with an encrypted `/boot` is untested; encrypted GRUB `OPTS=$(…)` lacks `|| exit 1`; `findmnt`/`blkid`/`cryptsetup` failures in the shared options snippet still write an unbootable entry with exit 0; no VM scenario boots EFISTUB without UKI (the `initrd=` path forms are unverified on firmware); the EFISTUB hook only fires for kernel packages, not other initramfs rebuilds; an OTHER partition mounted at `/efi` is read as the ESP.
-- Tests: the systemd-boot, Limine and EFISTUB-NVRAM rootflags tests check generator text (extend the executed-writer sandbox), and the `|| exit 1` guards are not pinned at their call sites; pre-mounted mode has no `findmnt` test seam.
-- Accounts and install: chpasswd/cryptsetup stderr is not in the TUI install log; no stub test pins the LUKS stdin bytes; network `printf` quoting; AUR sudoers cleanup on failure; runners skip `wait()` after a stdin write error.
-- UI: the Yes option truncates device paths over ~50 characters; size units are case-sensitive; lsblk runs every frame in the manual info panel; popup titles hide under the search block; the pre-mounted Disks popup clips the last line of the bootloader note at 80 columns; `*_reopen_after_info` flags survive Esc.
+| Follow-up | Status |
+| --- | --- |
+| Best-effort auto layout supports btrfs only | Open (feature, not a defect). |
+| Manual "rest of disk" ROOT size can end past the device | Already fixed before this pass. |
+| zram and RAM disks offered as targets | Fixed in `69954f2`. |
+| GRUB with an encrypted `/boot` | Open: no VM scenario covers it yet. |
+| Encrypted GRUB `OPTS=$(…)` lacks `\|\| exit 1` | Already fixed before this pass. |
+| `findmnt`/`blkid`/`cryptsetup` failures in the options snippet exit 0 | Already fixed; executed-writer test added with the pre-mounted seam (see below). |
+| No VM scenario boots EFISTUB without UKI | Already covered by `efistub-no-uki`. |
+| EFISTUB hook fires only for kernel packages | Fixed in `b82c2c6` (mkinitcpio post hooks); both EFISTUB scenarios reinstall mkinitcpio, and a pre-fix binary fails that assert. |
+| A non-FAT partition at `/efi` is read as the ESP | Fixed in `1501ef5`; VM scenario `sdboot-data-at-efi-premounted`. |
+| Rootflags tests check generator text; `\|\| exit 1` guards not pinned; no pre-mounted `findmnt` seam | Fixed in `5641e6e`: executed-writer sandbox for systemd-boot, Limine, EFISTUB NVRAM and GRUB LUKS, plus a `findmnt`/`swapon` seam for pre-mounted mode, which now also requires a FAT ESP. |
+| chpasswd/cryptsetup stderr missing from the install log; LUKS stdin bytes not pinned | Fixed in `bef93d7`. |
+| Network `printf` quoting, AUR sudoers cleanup on failure | Already fixed (F34, F37). |
+| Runners skip `wait()` after a stdin write error | Already fixed (F38). |
+| Yes option truncates device paths over ~50 characters | Not reachable: paths come from `lsblk` kernel names, and loading a config clears the device. |
+| Size units are case-sensitive | Not reachable with the current inputs; no change. |
+| `lsblk` runs every frame in the manual info panel | Fixed in `1e3a921`. |
+| Popup titles hide under the search block | Fixed in `e2c2691`. |
+| Pre-mounted Disks popup clips the last note line at 80 columns | Fixed in `1cbe633`. |
+| `*_reopen_after_info` flags survive Esc | Fixed in `d4cb728`. |
+
+Known gap, not caused by this pass: Limine on BIOS does not check that `/boot` is FAT.
