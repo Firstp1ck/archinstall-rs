@@ -6,8 +6,8 @@
 # fallback). The boot phase types the passphrase on the VGA keyboard via QEMU's monitor,
 # so it must stay [a-z0-9].
 #
-# Owner: F03 (with F02). Status: install phase validated by F00 (--install-only); the boot
-# phase, including the harness's sendkey LUKS unlock, is UNVALIDATED.
+# Owner: F03 (with F02). Status: validated, install and boot (including the harness's sendkey
+# LUKS unlock), in the full sweep of fix/misc at e581d9c.
 
 config = '''
 additional_packages = []
@@ -65,7 +65,7 @@ mode = "NetworkManager"
 [scenario]
 description = "Best-effort layout, LUKS + btrfs standard subvolumes, systemd-boot with UKI"
 owner = "F03"
-status = "unvalidated"
+status = "validated"
 firmware = "uefi"
 install_timeout = 2700
 boot_timeout = 360

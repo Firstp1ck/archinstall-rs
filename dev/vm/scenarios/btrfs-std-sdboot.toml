@@ -4,7 +4,7 @@
 # Covers: F03 plain case -- the kernel command line must carry rootflags=subvol=@ so the
 # installed system boots with / on the @ subvolume.
 #
-# Owner: F03. Status: UNVALIDATED (written by F00; F03 validates it against its fix).
+# Owner: F03. Status: validated in the full sweep of fix/misc at e581d9c.
 
 config = '''
 additional_packages = []
@@ -62,7 +62,7 @@ mode = "NetworkManager"
 [scenario]
 description = "Best-effort layout, btrfs standard subvolumes, systemd-boot"
 owner = "F03"
-status = "unvalidated"
+status = "validated"
 firmware = "uefi"
 install_timeout = 2400
 boot_timeout = 240
