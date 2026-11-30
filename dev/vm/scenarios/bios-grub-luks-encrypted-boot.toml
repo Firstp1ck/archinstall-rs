@@ -1,0 +1,127 @@
+# GRUB on BIOS with Best-effort partitioning and LUKS: the layout has a BIOS boot partition
+# and a LUKS2 root, and no separate /boot, so the kernels, initramfs and /boot/grub lie
+# inside the encrypted container. GRUB must unlock it itself before it can read grub.cfg.
+#
+# Follow-up "GRUB with an encrypted /boot". The boot phase types the passphrase on the VGA
+# keyboard (QEMU sendkey) for both prompts, GRUB's and the initramfs', so it stays [a-z0-9].
+#
+# Installers without GRUB_ENABLE_CRYPTODISK handling erase the disk and then stop at
+# `grub-install: error: attempt to install to encrypted disk without cryptodisk enabled`.
+#
+# Owner: fix/misc follow-ups. Status: see the README table.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Best-effort partition layout"
+btrfs_subvolume_preset = "standard"
+
+[disk_encryption]
+encryption_type = "LUKS"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "grub"
+
+[system]
+hostname = "vmhgrubluks"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+description = "BIOS, Best-effort layout, LUKS2 root holding /boot, btrfs standard subvolumes, GRUB"
+owner = "fix/misc"
+status = "validated"
+firmware = "bios"
+install_timeout = 2700
+boot_timeout = 420
+
+[credentials]
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+luks_passphrase = "lukspass42"
+
+[install]
+disk_mode = "auto"
+target_disk = "/dev/vda"
+
+[[assert]]
+# -v drops the "[/@]" subvolume suffix; -s lists the device and then its parents.
+name = "root is backed by a dm-crypt device"
+cmd = "lsblk -nso TYPE \"$(findmnt -nvo SOURCE /)\""
+contains = "crypt"
+
+[[assert]]
+name = "/boot has no partition of its own: it lies in the encrypted root"
+cmd = "sh -c 'test \"$(findmnt -nvo SOURCE -T /boot)\" = \"$(findmnt -nvo SOURCE /)\" && echo same'"
+equals = "same"
+
+[[assert]]
+# GRUB sets BOOT_IMAGE to the kernel path it read; /@/boot is inside the LUKS container.
+name = "GRUB loaded the kernel from the encrypted btrfs subvolume"
+cmd = "cat /proc/cmdline"
+contains = "BOOT_IMAGE=/@/boot/vmlinuz-linux"
+
+[[assert]]
+name = "kernel command line names the LUKS container"
+cmd = "grep -oE '(cryptdevice|rd.luks.name)=[^ ]+' /proc/cmdline"
+contains = "cryptroot"
+
+[[assert]]
+name = "GRUB is told to unlock encrypted disks"
+cmd = "grep -x 'GRUB_ENABLE_CRYPTODISK=y' /etc/default/grub"
+expect_rc = 0
+
+[[assert]]
+# cryptsetup's default PBKDF for LUKS2. GRUB before 2.14 could not derive Argon2 keys; this
+# boot shows the installed GRUB (2.16) unlocks the default keyslot.
+name = "the keyslot GRUB unlocked uses Argon2id"
+cmd = "sh -c 'cryptsetup luksDump /dev/vda2 | grep -m1 PBKDF:'"
+contains = "argon2id"
+
+[[assert]]
+name = "GRUB has its LUKS2 and cryptodisk modules, and grub.cfg runs cryptomount"
+cmd = "sh -c 'ls /boot/grub/i386-pc/luks2.mod /boot/grub/i386-pc/cryptodisk.mod && grep -c cryptomount /boot/grub/grub.cfg'"
+expect_rc = 0
+
+[[assert]]
+name = "hostname from config"
+cmd = "cat /etc/hostname"
+equals = "vmhgrubluks"

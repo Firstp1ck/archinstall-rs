@@ -1938,6 +1938,72 @@ fn executed_option_writers_carry_rootflags_and_stop_without_a_root() {
     );
 }
 
+/// Best-effort on BIOS has no ESP, so with LUKS `/boot` lies inside the encrypted root and
+/// grub-install refuses to run unless GRUB_ENABLE_CRYPTODISK=y is set first. On UEFI the
+/// FAT ESP at /boot holds GRUB's files and nothing needs unlocking.
+#[cfg(unix)]
+#[test]
+fn grub_enables_cryptodisk_only_when_boot_is_inside_luks() {
+    let plan_for = |uefi: bool, luks: bool| {
+        let mut state = btrfs_state(PRESET_STANDARD, 1, false, luks);
+        state.firmware_uefi_override = Some(uefi);
+        let storage =
+            ai::core::storage::planner::StoragePlanner::compile(&state).expect("plan compiles");
+        let cmds = ai::core::services::bootloader::BootloaderService::build_plan(
+            &state, "/dev/sda", &storage,
+        )
+        .commands;
+        (storage.boot_dir_encrypted(), cmds)
+    };
+    for (uefi, luks, expected) in [
+        (false, true, true),
+        (false, false, false),
+        (true, true, false),
+    ] {
+        let ctx = format!("uefi={uefi} luks={luks}");
+        let (encrypted_boot, cmds) = plan_for(uefi, luks);
+        assert_eq!(encrypted_boot, expected, "{ctx}");
+        let enable = cmds
+            .iter()
+            .position(|c| c.contains("GRUB_ENABLE_CRYPTODISK"));
+        let install = cmds.iter().position(|c| c.contains("grub-install"));
+        assert!(install.is_some(), "{ctx}: {cmds:?}");
+        if expected {
+            assert!(
+                matches!((enable, install), (Some(e), Some(i)) if e < i),
+                "{ctx}: {cmds:?}"
+            );
+        } else {
+            assert_eq!(enable, None, "{ctx}: {cmds:?}");
+        }
+    }
+
+    // Executed against Arch's default line (commented out) and against a file without it.
+    let (_, cmds) = plan_for(false, true);
+    let enable = cmds
+        .iter()
+        .find(|c| c.contains("GRUB_ENABLE_CRYPTODISK"))
+        .expect("cryptodisk step");
+    for before in [
+        "GRUB_CMDLINE_LINUX=\"\"\n#GRUB_ENABLE_CRYPTODISK=y\nGRUB_TIMEOUT=5\n",
+        "GRUB_CMDLINE_LINUX=\"\"\n",
+    ] {
+        let sandbox = BootSandbox::new();
+        std::fs::write(sandbox.file("etc/default/grub"), before).expect("write default/grub");
+        assert!(sandbox.run(enable, true, false), "{enable}");
+        let after = sandbox.read("etc/default/grub").expect("default/grub");
+        assert_eq!(
+            after
+                .lines()
+                .filter(|l| l.contains("GRUB_ENABLE_CRYPTODISK"))
+                .collect::<Vec<_>>(),
+            ["GRUB_ENABLE_CRYPTODISK=y"],
+            "{after}"
+        );
+        assert!(after.starts_with("GRUB_CMDLINE_LINUX=\"\"\n"), "{after}");
+    }
+}
+
 /// Runs the generated EFISTUB startup.nsh writer and post hook writer in a sandbox:
 /// `arch-chroot`, `findmnt`, `blkid` and `cryptsetup` are stubs on a private PATH, and
 /// `/boot`, `/etc` and `/usr/local/sbin` are rewritten into a temp dir, so nothing on the

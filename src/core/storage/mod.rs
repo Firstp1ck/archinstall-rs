@@ -808,6 +808,30 @@ impl StoragePlan {
         cmds
     }
 
+    /// Whether `/boot` lies on a LUKS volume of this plan: the volume mounted at `/mnt/boot`,
+    /// or the root's when nothing is mounted there (Best-effort on BIOS has no ESP). A boot
+    /// loader then has to unlock the volume itself before it can read its own files.
+    pub fn boot_dir_encrypted(&self) -> bool {
+        let mount = |target: &str| {
+            self.mounts
+                .iter()
+                .find(|m| m.target == target && !m.is_swap)
+        };
+        let Some(source) = mount("/mnt/boot")
+            .or_else(|| mount("/mnt"))
+            .map(|m| &m.source)
+        else {
+            return false;
+        };
+        self.luks_mapper_names()
+            .iter()
+            .any(|name| *source == format!("/dev/mapper/{name}"))
+            || self.stacks.iter().any(|s| {
+                s.final_device_path() == *source
+                    && s.layers.iter().any(|l| matches!(l, VolumeLayer::Luks(_)))
+            })
+    }
+
     pub fn has_encryption(&self) -> bool {
         self.devices
             .iter()

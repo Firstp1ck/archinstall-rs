@@ -4,6 +4,10 @@ use std::process::Command;
 
 /// `--boot-directory` for every `grub-install`; grub.cfg is written to `<dir>/grub/grub.cfg`.
 const GRUB_BOOT_DIR: &str = "/boot";
+/// Sets `GRUB_ENABLE_CRYPTODISK=y` in /etc/default/grub, replacing the commented default
+/// line Arch ships or appending it.
+const GRUB_ENABLE_CRYPTODISK_CMD: &str = "sed -i -E 's/^#?[[:space:]]*GRUB_ENABLE_CRYPTODISK=.*/GRUB_ENABLE_CRYPTODISK=y/' /etc/default/grub && \
+{ grep -qx 'GRUB_ENABLE_CRYPTODISK=y' /etc/default/grub || echo 'GRUB_ENABLE_CRYPTODISK=y' >> /etc/default/grub; }";
 
 /// Target-side script that copies EFISTUB kernels to the ESP and rewrites `startup.nsh`;
 /// run once at install time and by the `archinstall-efistub` mkinitcpio post hook.
@@ -537,6 +541,13 @@ HOOK_EOF"
                 // GRUB's modules and grub.cfg live in /boot/grub on the root filesystem next to the
                 // kernels, whatever the ESP mountpoint: grub-install's prefix and grub-mkconfig's
                 // output must name the same directory, or GRUB stops at its prompt.
+                //
+                // When /boot is inside LUKS, grub-install refuses to run unless cryptodisk
+                // is enabled; with it, the core image unlocks the volume (asking for the
+                // passphrase) and grub-mkconfig emits the cryptomount lines.
+                if storage_plan.boot_dir_encrypted() {
+                    cmds.push(chroot_cmd(GRUB_ENABLE_CRYPTODISK_CMD));
+                }
                 if state.is_uefi() {
                     cmds.push(chroot_cmd(&format!(
                         "grub-install --target=x86_64-efi --efi-directory={esp} --boot-directory={GRUB_BOOT_DIR} --bootloader-id=GRUB"
