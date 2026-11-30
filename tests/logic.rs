@@ -107,6 +107,43 @@ fn network_manual_plan_contains_expected_config() {
 }
 
 #[test]
+fn network_file_is_written_byte_for_byte_by_the_shell() {
+    let mut state = make_state();
+    state.network_mode_index = 1;
+    state
+        .network_configs
+        .push(ai::core::types::NetworkInterfaceConfig {
+            interface: "eth0".into(),
+            mode: ai::core::types::NetworkConfigMode::Static,
+            ip_cidr: Some("10.0.0.2/8".into()),
+            gateway: Some("10.0.0.1".into()),
+            dns: Some("1.1.1.1,2606:4700:4700::1111".into()),
+        });
+    let plan = ai::core::services::network::NetworkService::build_plan(&state);
+    let write = plan
+        .commands
+        .iter()
+        .find(|c| c.contains("20-eth0.network"))
+        .expect("a command writes the eth0 file");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().display().to_string();
+    std::fs::create_dir_all(dir.path().join("etc/systemd/network")).expect("dirs");
+    let status = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(write.replace("/mnt/", &format!("{root}/")))
+        .status()
+        .expect("bash");
+    assert!(status.success(), "{write}");
+    let text = std::fs::read_to_string(dir.path().join("etc/systemd/network/20-eth0.network"))
+        .expect("read");
+    assert_eq!(
+        text,
+        "[Match]\nName=eth0\n\n[Network]\nAddress=10.0.0.2/8\nGateway=10.0.0.1\n\
+         DNS=1.1.1.1\nDNS=2606:4700:4700::1111\n"
+    );
+}
+
+#[test]
 fn usersetup_redacts_passwords_in_dry_run() {
     let mut state = make_state();
     state.users.push(ai::core::types::UserAccount {

@@ -38,9 +38,9 @@ pub fn draw(frame: &mut Frame, app: &mut AppState, popup_rect: Rect, title_text:
         Some(PopupKind::UserAddPasswordConfirm) => "Re-type user password:",
         Some(PopupKind::DiskEncryptionPassword) => "Type encryption password:",
         Some(PopupKind::DiskEncryptionPasswordConfirm) => "Re-type encryption password:",
-        Some(PopupKind::NetworkIP) => "Enter IPv4 optional), e.g., 192.168.1.1 or 192.168.1.1/24:",
-        Some(PopupKind::NetworkGateway) => "Enter gateway (optional):",
-        Some(PopupKind::NetworkDNS) => "Enter DNS (optional):",
+        Some(PopupKind::NetworkIP) => "IPv4 address with prefix length, e.g. 192.168.1.10/24:",
+        Some(PopupKind::NetworkGateway) => "Gateway in that subnet (optional):",
+        Some(PopupKind::NetworkDNS) => "DNS servers, comma separated (optional):",
         _ => "Enter value:",
     };
     let prompt = Paragraph::new(Line::from(prompt_text))

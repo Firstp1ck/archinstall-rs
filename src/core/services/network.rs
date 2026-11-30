@@ -340,12 +340,16 @@ impl NetworkService {
             }
         };
 
+        // Each line is a quoted printf argument, never part of the format string, so `%`,
+        // `\` and quotes in a value are written as they are.
+        let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+        let lines = config_content
+            .lines()
+            .map(quote)
+            .collect::<Vec<_>>()
+            .join(" ");
         let config_file = format!("/mnt/etc/systemd/network/20-{}.network", config.interface);
-        cmds.push(format!(
-            "printf '{}' > {}",
-            config_content.replace('\n', "\\n"),
-            config_file
-        ));
+        cmds.push(format!("printf '%s\\n' {lines} > {}", quote(&config_file)));
     }
 
     /// Build plan for NetworkManager mode (show actions in dry-run; safe in live)

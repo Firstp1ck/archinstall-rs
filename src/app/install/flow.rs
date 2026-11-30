@@ -662,6 +662,12 @@ impl AppState {
             ));
         }
 
+        if self.network_mode_index == 1
+            && let Some(e) = crate::core::network_input::manual_configs_error(&self.network_configs)
+        {
+            issues.push(e);
+        }
+
         // Packages come from the selected regions, the custom servers, or both.
         if self.mirrors_regions_selected.is_empty() && self.mirrors_custom_servers.is_empty() {
             issues.push("Mirrors & Repositories: select a region or add a custom server.".into());
@@ -1672,6 +1678,24 @@ mod tests {
             "{mirrors:#?}"
         );
         assert!(mirrors[2].starts_with("reflector "), "{mirrors:#?}");
+    }
+
+    #[test]
+    fn manual_network_needs_a_usable_interface() {
+        let mut state = ready_auto_state();
+        state.network_mode_index = 1;
+        let msg = state.validate_install_requirements().expect("blocked");
+        assert!(msg.contains("Manual mode has no interface"), "{msg}");
+        state
+            .network_configs
+            .push(crate::core::types::NetworkInterfaceConfig {
+                interface: "eth0".into(),
+                mode: crate::core::types::NetworkConfigMode::Static,
+                ip_cidr: Some("10.0.0.2/24".into()),
+                gateway: Some("10.0.0.1".into()),
+                dns: Some("1.1.1.1,9.9.9.9".into()),
+            });
+        assert!(state.validate_install_requirements().is_none());
     }
 
     #[test]

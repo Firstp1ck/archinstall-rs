@@ -170,6 +170,8 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                 if app.network_draft_mode_static {
                     app.open_network_ip_input();
                 } else if let Some(iface) = app.network_selected_interface.clone() {
+                    // Configuring an interface again replaces its earlier entry.
+                    app.network_configs.retain(|c| c.interface != iface);
                     app.network_configs
                         .push(crate::app::NetworkInterfaceConfig {
                             interface: iface,
@@ -208,71 +210,28 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
         Some(PopupKind::NetworkIP) => {
             let val = app.custom_input_buffer.trim().to_string();
             app.custom_input_buffer.clear();
-            let valid = {
-                let parts: Vec<&str> = val.split('/').collect();
-                let ip = parts.first().map(|s| s.trim()).unwrap_or("");
-                let cidr_ok = if parts.len() > 1 {
-                    if let Ok(n) = parts[1].trim().parse::<u8>() {
-                        n <= 32
-                    } else {
-                        false
-                    }
-                } else {
-                    true
-                };
-                let octets: Vec<&str> = ip.split('.').collect();
-                let ip_ok = octets.len() == 4
-                    && octets.iter().all(|o| {
-                        if o.is_empty() {
-                            return false;
-                        }
-                        if !o.chars().all(|c| c.is_ascii_digit()) {
-                            return false;
-                        }
-                        if let Ok(n) = o.parse::<u8>() {
-                            n >= 1
-                        } else {
-                            false
-                        }
-                    });
-                !val.is_empty() && cidr_ok && ip_ok
-            };
-            if !valid {
-                app.network_reopen_after_info_ip = true;
-                app.open_info_popup(
-                    "Invalid IP. Use IPv4 like 192.168.1.1 or 192.168.1.1/24".into(),
-                );
-            } else {
-                app.network_draft_ip_cidr = val;
-                app.close_popup();
-                app.open_network_gateway_input();
+            match crate::core::network_input::parse_ipv4_cidr(&val) {
+                Err(e) => {
+                    app.network_reopen_after_info_ip = true;
+                    app.open_info_popup(e);
+                }
+                Ok((addr, prefix)) => {
+                    app.network_draft_ip_cidr = format!("{addr}/{prefix}");
+                    app.close_popup();
+                    app.open_network_gateway_input();
+                }
             }
         }
         Some(PopupKind::NetworkGateway) => {
             let val = app.custom_input_buffer.trim().to_string();
             app.custom_input_buffer.clear();
-            let valid = if val.is_empty() {
-                true
-            } else {
-                let octets: Vec<&str> = val.split('.').collect();
-                octets.len() == 4
-                    && octets.iter().all(|o| {
-                        if o.is_empty() {
-                            return false;
-                        }
-                        if !o.chars().all(|c| c.is_ascii_digit()) {
-                            return false;
-                        }
-                        if let Ok(n) = o.parse::<u8>() {
-                            n >= 1
-                        } else {
-                            false
-                        }
-                    })
-            };
-            if !valid {
+            let error = crate::core::network_input::parse_ipv4_cidr(&app.network_draft_ip_cidr)
+                .map_or_else(Some, |(addr, prefix)| {
+                    crate::core::network_input::gateway_error(&val, addr, prefix)
+                });
+            if let Some(e) = error {
                 app.network_reopen_after_info_gateway = true;
-                app.open_info_popup("Invalid Gateway/Router. Use IPv4 like 192.168.1.1".into());
+                app.open_info_popup(e);
             } else {
                 app.network_draft_gateway = val;
                 app.close_popup();
@@ -282,49 +241,39 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
         Some(PopupKind::NetworkDNS) => {
             let val = app.custom_input_buffer.trim().to_string();
             app.custom_input_buffer.clear();
-            let valid = if val.is_empty() {
-                true
-            } else {
-                let octets: Vec<&str> = val.split('.').collect();
-                octets.len() == 4
-                    && octets.iter().all(|o| {
-                        if o.is_empty() {
-                            return false;
-                        }
-                        if !o.chars().all(|c| c.is_ascii_digit()) {
-                            return false;
-                        }
-                        if let Ok(n) = o.parse::<u8>() {
-                            n >= 1
-                        } else {
-                            false
-                        }
-                    })
-            };
-            if !valid {
-                app.network_reopen_after_info_dns = true;
-                app.open_info_popup("Invalid DNS. Use IPv4 like 1.1.1.1".into());
-            } else {
-                app.network_draft_dns = val;
-                app.close_popup();
-                if let Some(iface) = app.network_selected_interface.clone() {
-                    app.network_configs
-                        .push(crate::app::NetworkInterfaceConfig {
-                            interface: iface,
-                            mode: crate::app::NetworkConfigMode::Static,
-                            ip_cidr: Some(app.network_draft_ip_cidr.clone()),
-                            gateway: if app.network_draft_gateway.is_empty() {
-                                None
-                            } else {
-                                Some(app.network_draft_gateway.clone())
-                            },
-                            dns: if app.network_draft_dns.is_empty() {
-                                None
-                            } else {
-                                Some(app.network_draft_dns.clone())
-                            },
-                        });
-                    app.open_info_popup("Interface added with Static IP".into());
+            match crate::core::network_input::parse_dns_list(&val) {
+                Err(e) => {
+                    app.network_reopen_after_info_dns = true;
+                    app.open_info_popup(e);
+                }
+                Ok(servers) => {
+                    let val = servers
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    app.network_draft_dns = val;
+                    app.close_popup();
+                    if let Some(iface) = app.network_selected_interface.clone() {
+                        app.network_configs.retain(|c| c.interface != iface);
+                        app.network_configs
+                            .push(crate::app::NetworkInterfaceConfig {
+                                interface: iface,
+                                mode: crate::app::NetworkConfigMode::Static,
+                                ip_cidr: Some(app.network_draft_ip_cidr.clone()),
+                                gateway: if app.network_draft_gateway.is_empty() {
+                                    None
+                                } else {
+                                    Some(app.network_draft_gateway.clone())
+                                },
+                                dns: if app.network_draft_dns.is_empty() {
+                                    None
+                                } else {
+                                    Some(app.network_draft_dns.clone())
+                                },
+                            });
+                        app.open_info_popup("Interface added with Static IP".into());
+                    }
                 }
             }
         }
@@ -973,6 +922,46 @@ mod tests {
         app.popup_open = true;
         app.custom_input_buffer = input.into();
         handle_enter(app);
+    }
+
+    #[test]
+    fn static_network_popups_take_zero_octets_and_several_dns_servers() {
+        let mut app = AppState::new(true);
+        app.network_selected_interface = Some("eth0".into());
+        submit(&mut app, PopupKind::NetworkIP, "10.0.0.2");
+        assert_eq!(
+            app.popup_kind,
+            Some(PopupKind::Info),
+            "a prefix length is required"
+        );
+        submit(&mut app, PopupKind::NetworkIP, "10.0.0.2/8");
+        assert_eq!(app.popup_kind, Some(PopupKind::NetworkGateway));
+        submit(&mut app, PopupKind::NetworkGateway, "11.0.0.1");
+        assert_eq!(
+            app.popup_kind,
+            Some(PopupKind::Info),
+            "gateway outside the subnet"
+        );
+        submit(&mut app, PopupKind::NetworkGateway, "10.0.0.1");
+        assert_eq!(app.popup_kind, Some(PopupKind::NetworkDNS));
+        submit(&mut app, PopupKind::NetworkDNS, "1.0.0.1, 9.9.9.9");
+        let config = app.network_configs.last().expect("interface added");
+        assert_eq!(config.ip_cidr.as_deref(), Some("10.0.0.2/8"));
+        assert_eq!(config.gateway.as_deref(), Some("10.0.0.1"));
+        assert_eq!(config.dns.as_deref(), Some("1.0.0.1,9.9.9.9"));
+
+        submit(&mut app, PopupKind::NetworkIP, "10.0.0.3/8");
+        submit(&mut app, PopupKind::NetworkGateway, "");
+        submit(&mut app, PopupKind::NetworkDNS, "");
+        assert_eq!(
+            app.network_configs.len(),
+            1,
+            "configuring eth0 again replaces it"
+        );
+        assert_eq!(
+            app.network_configs[0].ip_cidr.as_deref(),
+            Some("10.0.0.3/8")
+        );
     }
 
     #[test]
