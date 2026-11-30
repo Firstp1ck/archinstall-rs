@@ -89,6 +89,21 @@ fn network_manual_plan_contains_expected_config() {
     assert!(joined.contains("Gateway=192.0.2.1"), "{joined}");
     assert!(joined.contains("DNS=1.1.1.1"), "{joined}");
     assert!(joined.contains("DNS=8.8.8.8"), "{joined}");
+    // arch-chroot bind-mounts the host's resolv.conf over the target's, so the link must be
+    // made from the host; removing it inside the chroot fails with EBUSY.
+    assert!(
+        plan.commands
+            .iter()
+            .any(|c| c == "ln -sfn ../run/systemd/resolve/stub-resolv.conf /mnt/etc/resolv.conf"),
+        "{joined}"
+    );
+    assert!(
+        !plan
+            .commands
+            .iter()
+            .any(|c| c.starts_with("arch-chroot") && c.contains("rm -f /etc/resolv.conf")),
+        "{joined}"
+    );
 }
 
 #[test]

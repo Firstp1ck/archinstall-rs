@@ -40,6 +40,16 @@ impl NetworkService {
         NetworkPlan::new(cmds)
     }
 
+    /// Point the target's `/etc/resolv.conf` at systemd-resolved's stub resolver.
+    ///
+    /// Runs on the host, not through `arch-chroot`: arch-chroot bind-mounts the host's
+    /// resolv.conf over the target's, so removing it inside the chroot fails with "Device or
+    /// resource busy" and aborts the install. The relative link resolves to `/run/...` once
+    /// booted, and later arch-chroot calls still bind the host's resolver onto its target.
+    fn link_resolv_conf_cmd() -> String {
+        "ln -sfn ../run/systemd/resolve/stub-resolv.conf /mnt/etc/resolv.conf".into()
+    }
+
     /// Build plan for copying ISO network configuration
     fn build_copy_iso_plan(_state: &AppState, cmds: &mut Vec<String>) {
         // Helper: wrap a command to run inside the target system via arch-chroot
@@ -74,10 +84,7 @@ impl NetworkService {
             }
         }
 
-        // Ensure resolv.conf is properly linked to systemd-resolved (idempotent)
-        cmds.push(chroot_cmd(
-            "target=/run/systemd/resolve/stub-resolv.conf; cur=$(readlink -f /etc/resolv.conf 2>/dev/null || true); if [ \"$cur\" = \"$target\" ]; then :; else rm -f /etc/resolv.conf && ln -s \"$target\" /etc/resolv.conf; fi"
-        ));
+        cmds.push(Self::link_resolv_conf_cmd());
 
         // Soft network availability check (does not fail install)
         cmds.push("getent hosts archlinux.org >/dev/null 2>&1 && echo 'Network check (host): archlinux.org OK' || echo 'WARN: Network check (host): archlinux.org FAILED'".into());
@@ -106,10 +113,7 @@ impl NetworkService {
             Self::create_networkd_config(config, cmds);
         }
 
-        // Ensure resolv.conf is properly linked to systemd-resolved (idempotent)
-        cmds.push(chroot_cmd(
-            "target=/run/systemd/resolve/stub-resolv.conf; cur=$(readlink -f /etc/resolv.conf 2>/dev/null || true); if [ \"$cur\" = \"$target\" ]; then :; else rm -f /etc/resolv.conf && ln -s \"$target\" /etc/resolv.conf; fi"
-        ));
+        cmds.push(Self::link_resolv_conf_cmd());
 
         // Soft network availability check (does not fail install)
         cmds.push("getent hosts archlinux.org >/dev/null 2>&1 && echo 'Network check (host): archlinux.org OK' || echo 'WARN: Network check (host): archlinux.org FAILED'".into());
