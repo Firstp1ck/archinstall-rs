@@ -12,6 +12,9 @@ impl StoragePlanner {
         if let Some(e) = credentials_error {
             errors.insert(0, e);
         }
+        if let Some(e) = plan.as_ref().and_then(|p| boot_layout_error(state, p)) {
+            errors.push(e);
+        }
         match plan {
             Some(plan) if errors.is_empty() => Ok(plan),
             _ => Err(errors),
@@ -767,6 +770,37 @@ pub fn luks_requested(state: &AppState) -> bool {
         }),
         _ => false,
     }
+}
+
+/// Bootloader and ESP mountpoint combinations whose generated boot setup cannot find the kernel.
+///
+/// Kernels and initramfs images are installed to `/boot`. systemd-boot and Limine without UKI
+/// read them from the ESP (Limine on BIOS: from the partition holding `limine.conf`), so an ESP
+/// mounted at `/efi` leaves their entries pointing at missing files; no XBOOTLDR partition or
+/// kernel-copy hook is set up. On BIOS the install gate switches systemd-boot to GRUB, and UKI
+/// is not offered as a remedy because Limine's UKI entries use the EFI protocol. EFISTUB keeps
+/// its own guard in `validate_install_requirements`. Part of `compile`, so the Disks screen and
+/// the install gate report it alike.
+pub fn boot_layout_error(state: &AppState, plan: &StoragePlan) -> Option<ValidationError> {
+    if plan.esp_chroot_mountpoint() != "/efi" {
+        return None;
+    }
+    let message = match (state.bootloader_index, state.is_uefi(), state.uki_enabled) {
+        (0, true, false) | (3, true, false) => format!(
+            "{} without UKI requires the ESP mounted at /boot (kernel files must reside on the \
+             ESP). Either mount the ESP at /boot, enable Unified Kernel Images, or choose GRUB.",
+            if state.bootloader_index == 0 {
+                "systemd-boot"
+            } else {
+                "Limine"
+            }
+        ),
+        (3, false, _) => "Limine on BIOS reads kernels from the partition mounted at /efi, but \
+             they are installed to /boot. Mount that partition at /boot, or choose GRUB."
+            .to_string(),
+        _ => return None,
+    };
+    Some(ValidationError { message })
 }
 
 /// Credential problem that blocks a LUKS install, if any.

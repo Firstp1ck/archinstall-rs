@@ -625,23 +625,6 @@ impl AppState {
                     .into(),
             );
         }
-        // systemd-boot and Limine read non-UKI kernels from the ESP, but kernels stay in /boot
-        // on the root filesystem; with the ESP at /efi the entries would name missing files.
-        // No XBOOTLDR partition or kernel-copy hook is set up, so only UKI works there.
-        if matches!(self.bootloader_index, 0 | 3)
-            && !self.uki_enabled
-            && StoragePlanner::layout_esp_chroot_mountpoint(self).as_deref() == Some("/efi")
-        {
-            let name = if self.bootloader_index == 0 {
-                "systemd-boot"
-            } else {
-                "Limine"
-            };
-            issues.push(format!(
-                "{name} without UKI requires the ESP mounted at /boot (kernel files must reside on \
-                 the ESP). Either mount the ESP at /boot, enable Unified Kernel Images, or choose GRUB."
-            ));
-        }
         if self.bootloader_index == 2 && self.is_secure_boot_enabled() && !self.uki_enabled {
             issues.push(
                 "Secure Boot with Efistub (experimental) requires Unified Kernel Images (UKI). \
@@ -1007,6 +990,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use crate::app::AppState;
+    use crate::core::storage::planner::StoragePlanner;
 
     /// Markers taken from a shell-hostile password; none may appear in a shell step.
     const HOSTILE_PW: &str = "a$HOME b`id`c$(touch /tmp/pwned)d\\e\"f'g:h i";
@@ -1145,10 +1129,14 @@ mod tests {
     }
 
     fn manual_uefi_state_with_esp_at(esp: &str, bootloader: usize, uki: bool) -> AppState {
+        manual_state_with_esp_at(esp, bootloader, uki, true)
+    }
+
+    fn manual_state_with_esp_at(esp: &str, bootloader: usize, uki: bool, uefi: bool) -> AppState {
         let mut state = AppState::new(true);
         state.disks_mode_index = 1;
         state.disks_selected_device = Some("/dev/sda".into());
-        state.firmware_uefi_override = Some(true);
+        state.firmware_uefi_override = Some(uefi);
         state.bootloader_index = bootloader;
         state.uki_enabled = uki;
         let part = |role: &str, fs: &str, start: &str, size: &str, mp: &str| {
@@ -1216,6 +1204,56 @@ mod tests {
             efistub.contains("Efistub (experimental) without UKI"),
             "{efistub}"
         );
+    }
+
+    #[test]
+    fn limine_on_bios_with_a_partition_at_efi_is_refused_without_offering_uki() {
+        for uki in [false, true] {
+            let state = manual_state_with_esp_at("/efi", 3, uki, false);
+            let errors = StoragePlanner::compile(&state).expect_err("Limine BIOS at /efi");
+            let msg = &errors.last().expect("boot layout error").message;
+            assert!(msg.starts_with("Limine on BIOS"), "uki={uki}: {msg}");
+            assert!(msg.contains("choose GRUB"), "{msg}");
+            assert!(!msg.contains("Unified Kernel Images"), "{msg}");
+        }
+        let at_boot = manual_state_with_esp_at("/boot", 3, false, false);
+        assert!(StoragePlanner::compile(&at_boot).is_ok());
+    }
+
+    #[test]
+    fn bios_systemd_boot_is_left_to_the_grub_switch() {
+        // The install gate replaces systemd-boot with GRUB on BIOS, so the layout is fine.
+        let state = manual_state_with_esp_at("/efi", 0, false, false);
+        assert!(StoragePlanner::compile(&state).is_ok());
+    }
+
+    #[test]
+    fn disks_screen_refuses_to_advance_with_an_unbootable_esp_layout() {
+        let mut state = manual_uefi_state_with_esp_at("/efi", 0, false);
+        state.disks_focus_index = 4;
+        let before = state.selected_index;
+        crate::input::screens::disks::handle_enter_disks(&mut state);
+        assert_eq!(state.selected_index, before, "Disks must not advance");
+        assert_eq!(state.popup_kind, Some(crate::core::types::PopupKind::Info));
+        let popup = state.popup_items.join("\n");
+        assert!(popup.starts_with("Partition layout issues:"), "{popup}");
+        assert!(popup.contains("systemd-boot without UKI"), "{popup}");
+
+        for (bootloader, uki) in [(1, false), (0, true)] {
+            let mut ok = manual_uefi_state_with_esp_at("/efi", bootloader, uki);
+            ok.disks_focus_index = 4;
+            let before = ok.selected_index;
+            crate::input::screens::disks::handle_enter_disks(&mut ok);
+            assert_eq!(ok.popup_kind, None, "bootloader {bootloader} uki={uki}");
+            assert_eq!(ok.selected_index, before + 1);
+        }
+    }
+
+    #[test]
+    fn esp_layout_error_is_reported_once_at_install() {
+        let state = manual_uefi_state_with_esp_at("/efi", 3, false);
+        let msg = state.validate_install_requirements().unwrap_or_default();
+        assert_eq!(msg.matches("Limine without UKI").count(), 1, "{msg}");
     }
 
     #[test]

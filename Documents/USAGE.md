@@ -104,7 +104,7 @@ Logs go to the path printed at startup.
 
 ## Supported boot layouts
 
-Automatic mode always mounts the ESP at `/boot`. Manual and pre-mounted modes can also mount it at `/efi`. Kernels and initramfs images always stay in `/boot` on the root filesystem; the installer sets up no XBOOTLDR partition and no hook that copies kernels to the ESP. The install is refused before anything is written when the layout is not supported.
+Automatic mode always mounts the ESP at `/boot`. Manual and pre-mounted modes can also mount it at `/efi`. Kernels and initramfs images are installed to `/boot`: on the ESP when it is mounted there, on the root filesystem when the ESP is at `/efi`. For systemd-boot and Limine the installer sets up no XBOOTLDR partition and no hook that copies kernels to the ESP; EFISTUB without UKI copies them with its own pacman hook, but only to an ESP at `/boot`. Unsupported layouts are reported on the Disks screen (manual and pre-mounted modes) and refused at Install before anything is written.
 
 | Bootloader | Firmware | UKI | ESP at `/boot` | ESP at `/efi` |
 | --- | --- | --- | --- | --- |
@@ -116,6 +116,6 @@ Automatic mode always mounts the ESP at `/boot`. Manual and pre-mounted modes ca
 | EFISTUB | UEFI | on | supported | supported |
 | Limine | UEFI | off | supported | refused: `boot():` paths point at the ESP |
 | Limine | UEFI | on | supported | supported |
-| Limine | BIOS | off | supported | refused: `boot():` paths point at the `/efi` partition |
+| Limine | BIOS | off or on | supported without UKI | refused: `boot():` paths point at the `/efi` partition; mount it at `/boot` or choose GRUB |
 
-systemd-boot and EFISTUB are refused on BIOS firmware in every layout. Secure Boot with EFISTUB additionally requires UKI.
+On BIOS firmware, systemd-boot and EFISTUB are not available: Install switches them to GRUB. Limine's UKI entries use the EFI protocol, so UKI does not boot with Limine on BIOS. Secure Boot with EFISTUB requires UKI.
