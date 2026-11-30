@@ -2,11 +2,11 @@ use crate::core::state::AppState;
 use crate::core::storage::{StoragePlan, ValidationError};
 use std::process::Command;
 
-/// Target-side script that copies EFISTUB kernels to the ESP and rewrites `startup.nsh`;
-/// run once at install time and by the `99-efistub-direct` pacman hook.
 /// `--boot-directory` for every `grub-install`; grub.cfg is written to `<dir>/grub/grub.cfg`.
 const GRUB_BOOT_DIR: &str = "/boot";
 
+/// Target-side script that copies EFISTUB kernels to the ESP and rewrites `startup.nsh`;
+/// run once at install time and by the `99-efistub-direct` pacman hook.
 pub const EFISTUB_REFRESH_HELPER: &str = "/usr/local/sbin/archinstall-efistub-refresh";
 
 #[derive(Clone, Debug)]

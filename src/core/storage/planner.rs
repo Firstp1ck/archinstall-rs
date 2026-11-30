@@ -5,13 +5,7 @@ pub struct StoragePlanner;
 
 impl StoragePlanner {
     pub fn compile(state: &AppState) -> Result<StoragePlan, Vec<ValidationError>> {
-        // Checked up front but reported together with layout errors, so a missing
-        // passphrase does not hide other problems on screens that show this result.
-        let credentials_error = luks_credentials_error(state);
-        let (plan, mut errors) = Self::compile_layout(state);
-        if let Some(e) = credentials_error {
-            errors.insert(0, e);
-        }
+        let (plan, mut errors) = Self::compile_storage(state);
         if let Some(e) = plan.as_ref().and_then(|p| boot_layout_error(state, p)) {
             errors.push(e);
         }
@@ -21,19 +15,32 @@ impl StoragePlanner {
         }
     }
 
-    /// Chroot mountpoint of the ESP for the selected layout, ignoring LUKS credentials.
+    /// The storage plan as the Disks screen judges it, with the boot-layout problem split off.
     ///
-    /// Bootloader checks need the layout even while the passphrase is still missing, so
-    /// their errors are reported together with the credential error. Returns only the
-    /// mountpoint, never the plan: a plan compiled without credentials must not reach
-    /// command generation.
-    pub fn layout_esp_chroot_mountpoint(state: &AppState) -> Option<String> {
-        match Self::compile_layout(state) {
+    /// The Bootloader and UKI screens come after Disks, so a layout that only conflicts with
+    /// the current (often still default) bootloader selection is returned as a notice, not an
+    /// error. `compile` keeps it an error, so Install still refuses the combination.
+    pub fn compile_with_boot_notice(
+        state: &AppState,
+    ) -> Result<(StoragePlan, Option<ValidationError>), Vec<ValidationError>> {
+        match Self::compile_storage(state) {
             (Some(plan), errors) if errors.is_empty() => {
-                Some(plan.esp_chroot_mountpoint().to_string())
+                let notice = boot_layout_error(state, &plan);
+                Ok((plan, notice))
             }
-            _ => None,
+            (_, errors) => Err(errors),
         }
+    }
+
+    fn compile_storage(state: &AppState) -> (Option<StoragePlan>, Vec<ValidationError>) {
+        // Checked up front but reported together with layout errors, so a missing
+        // passphrase does not hide other problems on screens that show this result.
+        let credentials_error = luks_credentials_error(state);
+        let (plan, mut errors) = Self::compile_layout(state);
+        if let Some(e) = credentials_error {
+            errors.insert(0, e);
+        }
+        (plan, errors)
     }
 
     fn compile_layout(state: &AppState) -> (Option<StoragePlan>, Vec<ValidationError>) {
@@ -777,10 +784,11 @@ pub fn luks_requested(state: &AppState) -> bool {
 /// Kernels and initramfs images are installed to `/boot`. systemd-boot and Limine without UKI
 /// read them from the ESP (Limine on BIOS: from the partition holding `limine.conf`), so an ESP
 /// mounted at `/efi` leaves their entries pointing at missing files; no XBOOTLDR partition or
-/// kernel-copy hook is set up. On BIOS the install gate switches systemd-boot to GRUB, and UKI
-/// is not offered as a remedy because Limine's UKI entries use the EFI protocol. EFISTUB keeps
-/// its own guard in `validate_install_requirements`. Part of `compile`, so the Disks screen and
-/// the install gate report it alike.
+/// kernel-copy hook is set up. EFISTUB without UKI copies kernels to the ESP only when it is
+/// at `/boot`. On BIOS the install gate switches systemd-boot and EFISTUB to GRUB, and UKI is
+/// not offered as a remedy because Limine's UKI entries use the EFI protocol. Install refuses
+/// these through `compile`; the Disks screen shows them as a notice
+/// (`compile_with_boot_notice`).
 pub fn boot_layout_error(state: &AppState, plan: &StoragePlan) -> Option<ValidationError> {
     if plan.esp_chroot_mountpoint() != "/efi" {
         return None;
@@ -795,6 +803,10 @@ pub fn boot_layout_error(state: &AppState, plan: &StoragePlan) -> Option<Validat
                 "Limine"
             }
         ),
+        (2, true, false) => "Efistub (experimental) without UKI requires the ESP mounted at /boot \
+             (kernel files must reside on the ESP). Either mount the ESP at /boot, or enable \
+             Unified Kernel Images."
+            .to_string(),
         (3, false, _) => "Limine on BIOS reads kernels from the partition mounted at /efi, but \
              they are installed to /boot. Mount that partition at /boot, or choose GRUB."
             .to_string(),

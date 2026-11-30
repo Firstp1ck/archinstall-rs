@@ -614,17 +614,6 @@ impl AppState {
                     .into(),
             );
         }
-        if self.bootloader_index == 2
-            && self.is_uefi()
-            && !self.uki_enabled
-            && StoragePlanner::layout_esp_chroot_mountpoint(self).as_deref() == Some("/efi")
-        {
-            issues.push(
-                "Efistub (experimental) without UKI requires the ESP mounted at /boot (kernel files must \
-                 reside on the ESP). Either mount the ESP at /boot, or enable Unified Kernel Images."
-                    .into(),
-            );
-        }
         if self.bootloader_index == 2 && self.is_secure_boot_enabled() && !self.uki_enabled {
             issues.push(
                 "Secure Boot with Efistub (experimental) requires Unified Kernel Images (UKI). \
@@ -1228,16 +1217,33 @@ mod tests {
     }
 
     #[test]
-    fn disks_screen_refuses_to_advance_with_an_unbootable_esp_layout() {
+    fn disks_screen_advances_and_notes_a_bootloader_conflict_with_the_default_selection() {
+        // Disks comes before the Bootloader and UKI screens, so the untouched default
+        // (systemd-boot, UKI off) must not block a layout that GRUB or UKI can boot.
         let mut state = manual_uefi_state_with_esp_at("/efi", 0, false);
+        assert_eq!(
+            (state.bootloader_index, state.uki_enabled),
+            (
+                AppState::new(true).bootloader_index,
+                AppState::new(true).uki_enabled
+            ),
+            "fixture must use the default bootloader selection"
+        );
         state.disks_focus_index = 4;
         let before = state.selected_index;
         crate::input::screens::disks::handle_enter_disks(&mut state);
-        assert_eq!(state.selected_index, before, "Disks must not advance");
+        assert_eq!(state.selected_index, before + 1, "Disks must advance");
         assert_eq!(state.popup_kind, Some(crate::core::types::PopupKind::Info));
         let popup = state.popup_items.join("\n");
-        assert!(popup.starts_with("Partition layout issues:"), "{popup}");
+        assert!(popup.starts_with("Note for the current"), "{popup}");
         assert!(popup.contains("systemd-boot without UKI"), "{popup}");
+        // Install still refuses it.
+        assert!(
+            state
+                .validate_install_requirements()
+                .unwrap_or_default()
+                .contains("systemd-boot without UKI")
+        );
 
         for (bootloader, uki) in [(1, false), (0, true)] {
             let mut ok = manual_uefi_state_with_esp_at("/efi", bootloader, uki);
@@ -1247,6 +1253,26 @@ mod tests {
             assert_eq!(ok.popup_kind, None, "bootloader {bootloader} uki={uki}");
             assert_eq!(ok.selected_index, before + 1);
         }
+    }
+
+    #[test]
+    fn disks_screen_still_blocks_on_layout_errors() {
+        let mut state = manual_uefi_state_with_esp_at("/efi", 1, false);
+        state
+            .disks_partitions
+            .retain(|p| p.role.as_deref() != Some("ROOT"));
+        state.disks_focus_index = 4;
+        let before = state.selected_index;
+        crate::input::screens::disks::handle_enter_disks(&mut state);
+        assert_eq!(state.selected_index, before);
+        assert!(
+            state
+                .popup_items
+                .join("\n")
+                .starts_with("Partition layout issues:"),
+            "{:?}",
+            state.popup_items
+        );
     }
 
     #[test]
