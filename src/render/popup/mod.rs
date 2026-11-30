@@ -23,13 +23,16 @@ pub fn draw_popup(frame: &mut Frame, app: &mut AppState) {
     let area = frame.area();
     let (width, height) = if matches!(app.popup_kind, Some(PopupKind::Info)) {
         let body = app.popup_items.first().map(|s| s.as_str()).unwrap_or("");
-        let line_count = body.lines().count().max(1);
         let longest_display = body.lines().map(|l| l.width()).max().unwrap_or(20);
         // +4 for border + padding on each side; +2 horizontal margin inside block
         let w_raw = longest_display.saturating_add(6);
         let w = u16::try_from(w_raw)
             .unwrap_or(u16::MAX)
             .clamp(40, area.width.saturating_sub(4).max(40));
+        // Lines longer than the popup wrap, so count rows at the text width (border + margin).
+        let line_count = info::body_paragraph(body)
+            .line_count(w.saturating_sub(4))
+            .max(1);
         let h_raw = line_count.saturating_add(6);
         let h = u16::try_from(h_raw)
             .unwrap_or(u16::MAX)
@@ -258,21 +261,41 @@ pub fn draw_popup(frame: &mut Frame, app: &mut AppState) {
 mod tests {
     use crate::app::AppState;
 
+    fn screen_text(state: &mut AppState, width: u16, height: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|f| crate::render::draw(f, state))
+            .expect("draw");
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect()
+    }
+
     #[test]
     fn a_list_popup_title_stays_above_its_search_box() {
         let mut state = AppState::new(false);
         state.open_kernels_popup();
-        let backend = ratatui::backend::TestBackend::new(100, 30);
-        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
-        terminal
-            .draw(|f| crate::render::draw(f, &mut state))
-            .expect("draw");
-        let buf = terminal.backend().buffer();
-        let text: String = (0..buf.area.height)
-            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
-            .map(|(x, y)| buf[(x, y)].symbol().to_string())
-            .collect();
+        let text = screen_text(&mut state, 100, 30);
         assert!(text.contains("Select Kernels (space to toggle)"), "{text}");
         assert!(text.contains("Search"), "{text}");
+    }
+
+    #[test]
+    fn an_info_popup_grows_to_show_wrapped_lines_at_80_columns() {
+        let mut state = AppState::new(false);
+        let long = "systemd-boot without UKI requires the ESP mounted at /boot (kernel files \
+                    must reside on the ESP). Either mount the ESP at /boot, enable Unified \
+                    Kernel Images, or choose GRUB.";
+        state.open_info_popup(format!("{long}\n\n{long}\n\nLast line of the notice."));
+        let text = screen_text(&mut state, 80, 24);
+        assert!(text.contains("Last line of the notice."), "{text}");
+        assert!(text.contains("to close"), "{text}");
     }
 }
