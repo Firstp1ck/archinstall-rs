@@ -6,8 +6,8 @@
 # fallback). The boot phase types the passphrase on the VGA keyboard via QEMU's monitor,
 # so it must stay [a-z0-9].
 #
-# Owner: F03 (with F02). Status: UNVALIDATED (written by F00; the LUKS unlock path of the
-# harness has not been exercised yet).
+# Owner: F03 (with F02). Status: install phase validated by F00 (--install-only); the boot
+# phase, including the harness's sendkey LUKS unlock, is UNVALIDATED.
 
 config = '''
 additional_packages = []
@@ -82,9 +82,10 @@ disk_mode = "auto"
 target_disk = "/dev/vda"
 
 [[assert]]
-name = "root is on a dm-crypt mapping"
-cmd = "findmnt -no SOURCE /"
-contains = "/dev/mapper/"
+# -v drops the "[/@]" subvolume suffix; -s lists the device and then its parents.
+name = "root is backed by a dm-crypt device"
+cmd = "lsblk -nso TYPE \"$(findmnt -nvo SOURCE /)\""
+contains = "crypt"
 
 [[assert]]
 name = "root is mounted from the @ subvolume"
@@ -92,8 +93,15 @@ cmd = "findmnt -no OPTIONS /"
 contains = "subvol=/@"
 
 [[assert]]
-name = "booted through a UKI"
-cmd = "bootctl status 2>/dev/null | grep -Ei 'EFI/Linux/.*\\.efi'"
+name = "kernel command line names the @ subvolume"
+cmd = "cat /proc/cmdline"
+contains = "rootflags=subvol=@"
+
+[[assert]]
+# systemd-stub sets StubInfo only when it started this boot, so a UKI that merely exists on
+# the ESP next to a non-UKI default entry does not satisfy it.
+name = "this boot went through systemd-stub (a UKI)"
+cmd = "test -e /sys/firmware/efi/efivars/StubInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
 expect_rc = 0
 
 [[assert]]

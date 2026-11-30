@@ -94,9 +94,9 @@ cmd = "findmnt -no FSTYPE /"
 equals = "ext4"
 
 [[assert]]
-name = "ESP mounted at /efi"
-cmd = "findmnt -no FSTYPE /efi"
-equals = "vfat"
+name = "the vfat ESP is mounted at /efi"
+cmd = "findmnt -no TARGET -t vfat"
+equals = "/efi"
 
 [[assert]]
 name = "GRUB config at /boot/grub/grub.cfg"
@@ -106,4 +106,9 @@ expect_rc = 0
 [[assert]]
 name = "GRUB EFI binary on the ESP"
 cmd = "find /efi/EFI -iname 'grubx64.efi' | grep -q ."
+expect_rc = 0
+
+[[assert]]
+name = "firmware has a GRUB boot entry"
+cmd = "efibootmgr | grep -qi grub"
 expect_rc = 0

@@ -32,6 +32,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import traceback
 from pathlib import Path
 
 import pexpect
@@ -326,7 +327,9 @@ class Shell:
         )
         self.vm.child.sendline(wrapped)
         self.vm.expect(f"VMH_BEGIN_{n}\r*\n", timeout, f"start of command {cmd!r}")
-        self.vm.expect(rf"VMH_END_{n} rc=(\d+)", timeout, f"command {cmd!r}")
+        # Anchored at the line end: pexpect matches as bytes arrive, so an unanchored
+        # pattern could take "rc=1" from a partially received "rc=127".
+        self.vm.expect(rf"VMH_END_{n} rc=(\d+)\r*\n", timeout, f"command {cmd!r}")
         out = self.vm.child.before.decode(errors="replace").replace("\r", "")
         rc = int(self.vm.child.match.group(1))
         self.vm.expect(SHELL_PROMPT, 15, "prompt after command")
@@ -433,7 +436,11 @@ def phase_install(
         vm.kill()
 
 
-def phase_boot(run_dir: Path, scenario: dict, wrong_password: bool, timings: dict) -> list:
+def phase_boot(
+    run_dir: Path, scenario: dict, wrong_password: bool, timings: dict, assertions: list
+) -> None:
+    """Boot the installed disk and run the assertions; results are appended to `assertions`
+    so the caller can record them even when this phase raises."""
     sc = scenario["scenario"]
     creds = scenario["credentials"]
     timeout = float(sc["boot_timeout"])
@@ -447,7 +454,6 @@ def phase_boot(run_dir: Path, scenario: dict, wrong_password: bool, timings: dic
     t0 = time.monotonic()
     log(f"boot: booting installed disk ({sc['firmware']})")
     vm = Vm(run_dir, "boot", args)
-    assertions: list = []
     try:
         if creds.get("luks_passphrase"):
             unlock_luks(vm, creds["luks_passphrase"], timeout)
@@ -461,6 +467,8 @@ def phase_boot(run_dir: Path, scenario: dict, wrong_password: bool, timings: dic
             raise HarnessError(f"installed system failed to boot: {BOOT_FAILURE_PATTERNS[idx - 1][1]}")
         timings["boot_to_login_s"] = round(time.monotonic() - t0, 1)
         log(f"boot: login prompt after {timings['boot_to_login_s']}s")
+        if sc.get("negative_login"):
+            negative_login(vm, user, creds["user_password"])
         vm.child.sendline(user)
         vm.expect(r"[Pp]assword: ", 30, "password prompt")
         vm.child.sendline(user_pw)
@@ -479,10 +487,12 @@ def phase_boot(run_dir: Path, scenario: dict, wrong_password: bool, timings: dic
             raise HarnessError("su - rejected the root password")
         shell = Shell(vm)
         shell.init_prompt()
-        assertions = run_assertions(shell, scenario.get("assert", []))
+        assertions.extend(run_assertions(shell, scenario.get("assert", [])))
         failed = [a for a in assertions if not a["ok"]]
+        t1 = time.monotonic()
         vm.child.sendline("systemctl poweroff")
-        vm.wait_exit(POWEROFF_TIMEOUT)
+        powered_off = vm.wait_exit(POWEROFF_TIMEOUT)
+        timings["boot_poweroff_s"] = round(time.monotonic() - t1, 1)
         timings["boot_phase_s"] = round(time.monotonic() - t0, 1)
         if failed:
             lines = [
@@ -491,12 +501,31 @@ def phase_boot(run_dir: Path, scenario: dict, wrong_password: bool, timings: dic
                 for a in failed
             ]
             raise HarnessError("boot assertions failed:\n" + "\n".join(lines))
-        return assertions
+        if not powered_off:
+            raise HarnessError(f"installed system did not power off within {POWEROFF_TIMEOUT}s")
     except BaseException:
         vm.screendump("screen-boot-failure.ppm")
         raise
     finally:
         vm.kill()
+
+
+def negative_login(vm: Vm, user: str, password: str) -> None:
+    """Log in once with a wrong password and require the rejection (scenario.negative_login).
+
+    Proves the real login below is checked against the stored hash rather than accepting
+    anything, for example after a mangled or empty password reached chpasswd.
+    """
+    vm.child.sendline(user)
+    vm.expect(r"[Pp]assword: ", 30, "password prompt (negative login)")
+    vm.child.sendline(password + "-wrong")
+    idx = vm.expect(
+        [r"Login incorrect", r"\$ $", r"\$ \x1b", r"\]\$ "], 60, "rejection of a wrong password"
+    )
+    if idx != 0:
+        raise HarnessError(f"login as {user!r} with a wrong password was accepted")
+    vm.expect(r"login: ", 30, "login prompt after the rejected password")
+    log("boot: wrong password rejected as expected")
 
 
 def unlock_luks(vm: Vm, passphrase: str, timeout: float) -> None:
@@ -551,12 +580,85 @@ def run_assertions(shell: Shell, specs: list) -> list:
 # --------------------------------------------------------------------------- main
 
 
-def prune_old_runs(scenario_name: str, keep: Path) -> None:
-    """Keep only the newest run directory per scenario (disk images are several GiB)."""
-    runs = SCRATCH_ROOT / "runs"
-    for d in runs.glob(f"*-{scenario_name}"):
-        if d.is_dir() and d != keep and not (d / "KEEP").exists():
-            shutil.rmtree(d, ignore_errors=True)
+RUN_DIR_RE = re.compile(r"\d{8}T\d{6}Z-(?P<scenario>.+)")
+
+
+def backing_run_dirs(run_dir: Path, runs: Path) -> set[Path]:
+    """Run directories whose disk images back `run_dir/disk.qcow2` (a --boot-only overlay).
+
+    Raises HarnessError when the chain cannot be read, so the caller can refuse to prune
+    instead of guessing.
+    """
+    disk = run_dir / "disk.qcow2"
+    if not disk.is_file():
+        return set()
+    # -U: read the header even if another process holds the image lock; nothing is written.
+    p = subprocess.run(
+        ["qemu-img", "info", "-U", "--backing-chain", "--output=json", str(disk)],
+        capture_output=True, text=True, timeout=30,
+    )
+    if p.returncode != 0:
+        raise HarnessError(f"qemu-img info failed for {disk}: {p.stderr.strip()}")
+    found = set()
+    for image in json.loads(p.stdout):
+        backing = image.get("full-backing-filename") or image.get("backing-filename")
+        if not backing:
+            continue
+        parent = Path(backing).resolve().parent
+        if parent.parent == runs.resolve():
+            found.add(parent)
+    return found
+
+
+def is_overlay(run_dir: Path) -> bool:
+    """True when run_dir/disk.qcow2 is a --boot-only overlay (it has a backing file)."""
+    disk = run_dir / "disk.qcow2"
+    if not disk.is_file():
+        return False
+    p = subprocess.run(
+        ["qemu-img", "info", "-U", "--output=json", str(disk)],
+        capture_output=True, text=True, timeout=30,
+    )
+    if p.returncode != 0:
+        raise HarnessError(f"qemu-img info failed for {disk}: {p.stderr.strip()}")
+    return bool(json.loads(p.stdout).get("backing-filename"))
+
+
+def prune_old_runs(
+    scenario_name: str, keep: Path, runs: Path | None = None, overlays_only: bool = False
+) -> list[Path]:
+    """Keep only the newest run directory per scenario (disk images are several GiB).
+
+    Never removes `keep`, a directory with a `KEEP` file, or any directory whose disk backs
+    (directly or through a chain) an overlay in a directory that stays. With
+    `overlays_only` (a --boot-only run) only other overlays are removed: a boot-only run of
+    an older install must not delete the scenario's newest install. Returns what was removed.
+    """
+    runs = runs or SCRATCH_ROOT / "runs"
+    all_dirs = {d.resolve() for d in runs.iterdir() if d.is_dir() and RUN_DIR_RE.fullmatch(d.name)}
+    candidates = {
+        d for d in all_dirs
+        if RUN_DIR_RE.fullmatch(d.name).group("scenario") == scenario_name
+        and d != keep.resolve() and not (d / "KEEP").exists()
+    }
+    try:
+        if overlays_only:
+            candidates = {d for d in candidates if is_overlay(d)}
+        retained = all_dirs - candidates
+        pending = list(retained)
+        while pending:
+            for parent in backing_run_dirs(pending.pop(), runs):
+                if parent in candidates:
+                    candidates.discard(parent)
+                    retained.add(parent)
+                    pending.append(parent)
+    except (HarnessError, subprocess.TimeoutExpired, ValueError) as e:
+        log(f"retention: not pruning, cannot read backing chains: {e}")
+        return []
+    for d in sorted(candidates):
+        shutil.rmtree(d, ignore_errors=True)
+        log(f"retention: removed {d}")
+    return sorted(candidates)
 
 
 def main() -> int:
@@ -579,7 +681,28 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGHUP, _on_signal)
 
-    scenario = load_scenario(opts.scenario)
+    # Validate everything that needs no VM before creating the run directory, so a typo can
+    # neither leave an empty run behind nor trigger pruning.
+    try:
+        scenario = load_scenario(opts.scenario)
+        boot_src = None
+        if opts.boot_only:
+            boot_src = opts.boot_only.resolve()
+            if not (boot_src / "disk.qcow2").is_file():
+                raise HarnessError(f"--boot-only: {boot_src}/disk.qcow2 not found")
+        else:
+            if not opts.binary or not opts.binary.is_file():
+                raise HarnessError("--binary <path> is required for the install phase")
+            if not opts.iso.is_file():
+                raise HarnessError(f"ISO not found: {opts.iso}")
+        missing = [t for t in ("qemu-system-x86_64", "qemu-img", "bsdtar") if not shutil.which(t)]
+        if missing:
+            raise HarnessError(f"missing host tools: {', '.join(missing)}")
+    except HarnessError as e:
+        log(f"FAILED: {e}")
+        print("VMH_RESULT " + json.dumps({"ok": False, "error": str(e), "run_dir": None}),
+              flush=True)
+        return 2
     name = scenario["scenario"]["name"]
     stamp = _dt.datetime.now(_dt.UTC).strftime("%Y%m%dT%H%M%SZ")
     run_dir = SCRATCH_ROOT / "runs" / f"{stamp}-{name}"
@@ -588,15 +711,15 @@ def main() -> int:
 
     result: dict = {
         "scenario": name, "run_dir": str(run_dir), "phases": {}, "timings": {},
-        "ok": False, "error": None,
+        "ok": False, "error": None, "failed_phase": None,
     }
     timings = result["timings"]
+    assertions: list = []
+    phase = "boot" if boot_src else "install"
     t_start = time.monotonic()
     try:
-        if opts.boot_only:
-            src = opts.boot_only.resolve()
-            if not (src / "disk.qcow2").is_file():
-                raise HarnessError(f"--boot-only: {src}/disk.qcow2 not found")
+        if boot_src:
+            src = boot_src
             # Overlay keeps the source install pristine for further boot-only runs.
             subprocess.run(
                 ["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2",
@@ -607,27 +730,40 @@ def main() -> int:
                 shutil.copyfile(src / "OVMF_VARS.4m.fd", run_dir / "OVMF_VARS.4m.fd")
             result["phases"]["install"] = f"skipped (boot-only from {src})"
         else:
-            if not opts.binary or not opts.binary.is_file():
-                raise HarnessError("--binary <path> is required for the install phase")
             phase_install(run_dir, scenario, opts.binary.resolve(), opts.iso, timings)
             result["phases"]["install"] = "pass"
         if not opts.install_only:
-            result["assertions"] = phase_boot(run_dir, scenario, opts.wrong_password, timings)
+            phase = "boot"
+            phase_boot(run_dir, scenario, opts.wrong_password, timings, assertions)
             result["phases"]["boot"] = "pass"
         result["ok"] = True
     except (HarnessError, Terminated, subprocess.CalledProcessError) as e:
         result["error"] = str(e)
-        log(f"FAILED: {e}")
+        log(f"FAILED ({phase}): {e}")
     except KeyboardInterrupt:
         result["error"] = "interrupted"
-        log("FAILED: interrupted")
+        log(f"FAILED ({phase}): interrupted")
+    except Exception as e:  # noqa: BLE001 -- unexpected errors must still reach result.json
+        result["error"] = f"unexpected {type(e).__name__}: {e}"
+        (run_dir / "harness-traceback.txt").write_text(traceback.format_exc())
+        log(f"FAILED ({phase}): {result['error']} (traceback in harness-traceback.txt)")
     finally:
+        if not result["ok"]:
+            result["failed_phase"] = phase
+            result["phases"].setdefault(phase, "fail")
+        if assertions:
+            result["assertions"] = assertions
         timings["total_s"] = round(time.monotonic() - t_start, 1)
         (run_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
-        if not opts.keep_old_runs and not opts.boot_only:
-            prune_old_runs(name, run_dir)
+        # An install run replaces older installs only once its own install passed; a failed
+        # attempt must not destroy the last good disk. Boot-only runs are cheap overlays and
+        # are always pruned (their backing installs are protected by prune_old_runs).
+        install_ok = result["phases"].get("install") == "pass"
+        if not opts.keep_old_runs and (boot_src or install_ok):
+            prune_old_runs(name, run_dir, overlays_only=bool(boot_src))
         print("VMH_RESULT " + json.dumps(
-            {k: result[k] for k in ("scenario", "ok", "error", "timings", "run_dir")}
+            {k: result[k] for k in ("scenario", "ok", "error", "failed_phase", "timings",
+                                    "run_dir")}
         ), flush=True)
     return 0 if result["ok"] else 1
 

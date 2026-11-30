@@ -5,8 +5,8 @@
 # itself. Best-effort mode always formats the root as btrfs, so the ext4 baseline uses manual
 # partitioning instead (baseline-ext4-sdboot).
 #
-# Owner: F00. Status: install phase validated by F00; the boot phase fails on current code
-# because of product finding 1 (README) and should pass once that is fixed.
+# Owner: F00. Status: validated (both phases pass since the systemd-boot microcode fix in
+# 1b122bb, product finding 1 in the README).
 
 config = '''
 additional_packages = []
@@ -64,7 +64,7 @@ mode = "NetworkManager"
 [scenario]
 description = "Best-effort layout, btrfs flat root, systemd-boot, Minimal"
 owner = "F00"
-status = "blocked"
+status = "validated"
 firmware = "uefi"
 install_timeout = 2400
 boot_timeout = 240

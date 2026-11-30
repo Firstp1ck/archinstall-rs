@@ -34,14 +34,26 @@ SELECTED = "▶ "  # "▶ ", ratatui highlight symbol used by the menu and list 
 # Characters the TUI's text popups treat as commands (audit item F22): `q` closes the popup,
 # `/` starts a search and Space toggles. Typed credentials must avoid them.
 TEXT_POPUP_RESERVED = set("q/ ")
+# The Manual Partitioning popups route `/` into the text field (src/input/popup/mod.rs), so
+# mountpoints may contain it; `q` and Space are still commands there.
+MOUNTPOINT_RESERVED = set("q ")
+# finalize_manual_partition ignores the typed mountpoint for these kinds; failing early keeps a
+# scenario from silently testing a different layout than it names.
+FIXED_MOUNTPOINTS = {"BOOT": "/boot", "ROOT": "/"}
+# The installer must report install_running=true this soon after Install is pressed;
+# otherwise it refused (a popup) and waiting out the install timeout would only hide that.
+INSTALL_START_TIMEOUT = 60.0
 
 # The installer reports every empty or dropped config field as a "missing section" (empty
 # lists, the deliberately dropped target disk, passwords). Only these prefixes indicate that
 # the scenario config did not apply; a scenario can extend the list via
-# install.required_loaded_sections.
+# install.required_loaded_sections. Only labels the loader actually emits are listed
+# (src/app/config/io.rs). The check sees empty fields only: the loader maps unknown values
+# to defaults silently, so a typo in a scenario value is caught by the boot assertions, if
+# at all.
 REQUIRED_LOADED = (
     "Locales", "Mirrors: regions", "Disks: mode", "Bootloader", "System: hostname",
-    "System: timezone", "Experience", "Kernels", "Network", "Swap", "Audio",
+    "System: timezone", "Kernels",
 )
 
 
@@ -162,6 +174,19 @@ def selected_row(rows: list[str]) -> str | None:
     return None
 
 
+# Yes rows of the erase confirmation: before F01 (b7889a4) "Yes — wipe <dev> and continue",
+# since then "Yes, erase <dev> and install". Both stay so older binaries (base-commit
+# comparison runs) still drive.
+WIPE_YES_MARKERS = ("Yes —", "Yes, erase ")
+
+
+def wipe_yes_marker(screen: str) -> str | None:
+    """The Yes-row marker while the installer asks to confirm erasing the disk, else None."""
+    if not any(m in screen for m in ("Confirm Disk Wipe", "Erase entire disk?")):
+        return None
+    return next((m for m in WIPE_YES_MARKERS if m in screen), None)
+
+
 # ------------------------------------------------------------------- UI steps
 
 
@@ -239,6 +264,10 @@ class Driver:
 
     def wait_popup_closed(self, what: str) -> str:
         """Wait until the decision menu is visible and focused again."""
+        # There is no "popup closed" marker. Every popup drawn so far (at 160x48) covers the
+        # end of the panel title, turning "Desicion Menu (focused)" into "Desicion Menu (focus",
+        # so the full title reappearing means the popup is gone. A narrower popup or another
+        # terminal size would break this assumption.
         return self.tui.wait_text("Desicion Menu (focused)", what)
 
     # --- sections
@@ -348,18 +377,27 @@ class Driver:
         )
         s = self.tui.snap(f"mountpoint-{kind}")
         mp = spec["mountpoint"]
-        if TEXT_POPUP_RESERVED & set(mp):
-            # `/` cannot be typed into text popups (audit F22); accept only the installer's
-            # prefilled default (/boot for BOOT, / for ROOT, /mnt for OTHER).
-            if not re.search(rf">\s*{re.escape(mp)}\s*│", s):
-                raise DriveError(
-                    f"mountpoint {mp!r} is not the prefilled default and cannot be typed (F22)"
-                )
+        fixed = FIXED_MOUNTPOINTS.get(kind)
+        if fixed and mp != fixed:
+            raise DriveError(
+                f"{kind} mountpoint {mp!r}: the installer always uses {fixed!r} for {kind} "
+                "(src/input/popup/enter.rs, finalize_manual_partition); use a pre-mounted layout"
+            )
+        if re.search(rf">\s*{re.escape(mp)}\s*│", s):
+            # Already the installer's prefilled default (/boot for BOOT, / for ROOT).
             self.tui.keys("Enter")
         else:
-            for _ in range(16):
+            for _ in range(32):
                 self.tui.keys("BSpace")
-            self.enter_text(mp, "mountpoint")
+            self.tui.wait(lambda t: re.search(r">\s*│", t) is not None, "mountpoint cleared")
+            bad = MOUNTPOINT_RESERVED & set(mp)
+            if bad:
+                raise DriveError(f"mountpoint {mp!r} contains TUI-reserved {sorted(bad)} (F22)")
+            self.tui.type_text(mp)
+            self.tui.wait(lambda t: re.search(rf">\s*{re.escape(mp)}\s*│", t) is not None,
+                          f"typed mountpoint {mp}")
+            self.tui.snap(f"mountpoint-typed-{kind}")
+            self.tui.keys("Enter")
         self.wait_partition_table(kind)
         self.tui.snap(f"created-{kind}")
 
@@ -413,17 +451,23 @@ class Driver:
         title = self.popup_title_containing(s, "LUKS")
         self.popup_select("LUKS", title)
         self.wait_popup_closed("encryption type chosen")
-        for prefix, what in (("Password", "LUKS passphrase"), ("Confirm", "LUKS confirm")):
-            self.select_decision(prefix)
-            s = self.tui.screen()
-            self.tui.keys("Enter")
-            self.tui.wait_change(s, f"{what} input")
-            self.enter_text(passphrase, what)
-            s = self.tui.wait(
-                lambda t: "Desicion Menu (focused)" in t or "do not match" in t, f"{what} done"
-            )
-            if "do not match" in s:
-                raise DriveError("LUKS passphrases did not match")
+        self.select_decision("Password")
+        s = self.tui.screen()
+        self.tui.keys("Enter")
+        self.tui.wait_text("Enter encryption password", "LUKS passphrase input")
+        self.enter_text(passphrase, "LUKS passphrase")
+        # Like the root password, the installer opens the confirmation popup by itself.
+        self.tui.wait_text("Confirm encryption password", "LUKS confirm input")
+        self.tui.snap("luks-confirm-popup")
+        self.enter_text(passphrase, "LUKS confirm")
+        s = self.tui.wait(
+            lambda t: "Desicion Menu (focused)" in t or "do not match" in t
+            or "cannot be empty" in t,
+            "LUKS passphrase done",
+        )
+        if "do not match" in s or "cannot be empty" in s:
+            self.tui.snap("luks-rejected")
+            raise DriveError("installer rejected the LUKS passphrase (see screens)")
         self.tui.snap("diskenc-done")
 
     def set_root_password(self) -> None:
@@ -462,11 +506,14 @@ class Driver:
             raise DriveError(f"installer rejected username {user!r}")
         self.tui.snap("user-password-popup")
         self.enter_text(pw, "user password")
-        self.tui.wait_change(s, "user password confirm input")
+        # Wait for the named popup, not any change: long passwords redraw the masked field
+        # while they are typed, and a bare wait_change can return mid-typing.
+        self.tui.wait(lambda t: "Confirm User Password" in t, "user password confirm input")
         self.tui.snap("user-confirm-popup")
-        s = self.tui.screen()
         self.enter_text(pw, "user password confirm")
-        s = self.tui.wait_change(s, "sudo select")
+        s = self.tui.wait(
+            lambda t: "Superuser (sudo)?" in t or "do not match" in t, "sudo select"
+        )
         if "do not match" in s:
             raise DriveError("user passwords did not match")
         s = self.tui.snap("user-sudo-popup")
@@ -481,26 +528,49 @@ class Driver:
             log(f"warning: username {user!r} not visible after adding (see screens)")
 
     def start_install(self) -> None:
-        s = self.goto("Install")
+        """Press [ Install ] and return once the installer reports install_running=true.
+
+        Confirms a disk-wipe popup if one opens (only ever the scenario's virtual disk) and
+        fails fast, with the installer's message, when it refuses to start.
+        """
+        debug_log = WORKDIR / "debug.log"
+        offset = len(debug_log.read_bytes()) if debug_log.exists() else 0
+        self.goto("Install")
         # The [ Install ] button is the last click target; Up from target 0 wraps onto it.
         self.tui.keys("Up")
         time.sleep(0.5)  # focus change has no textual marker; the next wait is text-based
         self.tui.snap("install-button-focused")
         self.tui.keys("Enter")
-        s = self.tui.wait(
-            lambda t: "Desicion Menu (focused)" not in t or "wipe" in t.lower()
-            or "not set" in t or "not selected" in t,
-            "install start",
-        )
-        s = self.tui.snap("install-pressed")
-        low = s.lower()
-        if "wipe" in low and SELECTED in s and "yes" in low:
-            # Destructive confirmation: only ever the scenario's virtual disk.
-            title = self.popup_title_containing(s, "Yes")
-            self.popup_select("Yes", title)
-            s = self.tui.snap("wipe-confirmed")
-        if "not set" in s or "not selected" in s or "requires" in s:
-            raise DriveError("installer refused to start (requirements popup, see screens)")
+        deadline = time.monotonic() + INSTALL_START_TIMEOUT
+        wipe_confirmed = False
+        while True:
+            raw = debug_log.read_bytes()[offset:] if debug_log.exists() else b""
+            new = raw.decode(errors="replace")
+            if "install_running changed false -> true" in new:
+                self.tui.snap("install-started")
+                return
+            s = self.tui.screen()
+            if "start_install: rejected" in new or "Please complete the following" in s:
+                self.tui.snap("install-refused")
+                issues = [m.group(1).strip() for m in re.finditer(r"│\s*(- [^│]+)", s)]
+                raise DriveError(f"installer refused to start: {issues or 'see screens'}")
+            yes = None if wipe_confirmed else wipe_yes_marker(s)
+            if yes:
+                self.tui.snap("wipe-confirm")
+                # No is preselected; move to the Yes row explicitly.
+                self.popup_select(yes, self.popup_title_containing(s, yes))
+                wipe_confirmed = True
+                self.tui.snap("wipe-confirmed")
+            if not self.tui.alive():
+                self.tui.snap("tui-exited")
+                raise DriveError("TUI exited after pressing Install")
+            if time.monotonic() > deadline:
+                self.tui.snap("install-not-started")
+                raise DriveError(
+                    f"installer did not start within {INSTALL_START_TIMEOUT:.0f}s of pressing "
+                    "Install (popup on the last screen?)"
+                )
+            time.sleep(POLL)
 
     def wait_install_done(self, timeout: float) -> None:
         """Wait for the installer's own completion signal in debug.log (or failure)."""
@@ -571,9 +641,14 @@ def resolve_regions(config: str) -> str:
     # The list comes from archlinux.org, which can fail while the ISO's network is still
     # coming up; retry a bounded number of times.
     for attempt in range(1, 10):
-        out = subprocess.run(
-            ["reflector", "--list-countries"], capture_output=True, text=True, timeout=60
-        )
+        try:
+            out = subprocess.run(
+                ["reflector", "--list-countries"], capture_output=True, text=True, timeout=60
+            )
+        except subprocess.TimeoutExpired:
+            log(f"reflector --list-countries attempt {attempt} timed out after 60s")
+            time.sleep(10)
+            continue
         rows = [line.strip() for line in out.stdout.splitlines() if line.strip()]
         if out.returncode == 0 and len(rows) > 10:
             break
@@ -588,11 +663,36 @@ def resolve_regions(config: str) -> str:
     return config
 
 
-def post_install(results: Path) -> None:
+def check_canary(prefix: str) -> None:
+    """Fail if a file named `<prefix>*` exists on the live ISO or the target (install.canary).
+
+    Scenarios put `$(touch${IFS}<prefix>-x)` into passwords; such a file means some shell
+    executed a password instead of passing it through.
+    """
+    p = subprocess.run(
+        ["find", "/", "/mnt", "-xdev", "-name", f"{prefix}*", "-print"],
+        capture_output=True, text=True, timeout=120,
+    )
+    # /mnt's own submounts (ESP, /home) are separate file systems; search them explicitly.
+    subs = subprocess.run(["findmnt", "-Rnlo", "TARGET", "/mnt"], capture_output=True, text=True)
+    hits = p.stdout.split()
+    for target in subs.stdout.split():
+        q = subprocess.run(["find", target, "-xdev", "-name", f"{prefix}*", "-print"],
+                           capture_output=True, text=True, timeout=120)
+        hits += q.stdout.split()
+    hits = sorted(set(hits))
+    if hits:
+        raise DriveError(f"canary files found, a password was executed by a shell: {hits}")
+    log(f"canary {prefix!r}: no files found")
+
+
+def post_install(results: Path, install: dict) -> None:
     """Harness-only change to the target: a serial getty so the boot phase can log in."""
     mounted = subprocess.run(["findmnt", "-n", "/mnt"], capture_output=True, text=True)
     if mounted.returncode != 0:
         raise DriveError("target is not mounted at /mnt after install; cannot enable serial getty")
+    if install.get("canary"):
+        check_canary(install["canary"])
     run_shell(
         "systemctl --root=/mnt enable serial-getty@ttyS0.service", "enable serial getty", 60
     )
@@ -648,7 +748,7 @@ def main() -> int:
         t2 = time.monotonic()
         drv.wait_install_done(install_timeout - (t2 - t0))
         timings["installer_s"] = round(time.monotonic() - t2, 1)
-        post_install(results)
+        post_install(results, drv.install)
         rc = 0
     except (DriveError, subprocess.TimeoutExpired) as e:
         log(f"FAILED: {e}")
@@ -659,7 +759,10 @@ def main() -> int:
         (results / "guest-timings.json").write_text(json.dumps(timings, indent=2) + "\n")
         log(f"timings: {timings}")
     if rc == 0:
-        subprocess.run(["umount", "-R", "/mnt"], check=False)
+        # The host syncs and force-powers off afterwards, which also unmounts; a failure here
+        # is logged for diagnosis rather than failing an otherwise complete install.
+        um = subprocess.run(["umount", "-R", "/mnt"], capture_output=True, text=True)
+        log(f"umount -R /mnt rc={um.returncode} {um.stderr.strip()[:200]}")
     return rc
 
 

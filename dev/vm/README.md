@@ -9,12 +9,11 @@ cargo build --release --locked
 dev/vm/run-scenario baseline-ext4-sdboot --binary target/release/archinstall-rs
 ```
 
-On `fix/misc` @ `433584c` the baseline still fails at boot because of product finding 1
-(below); `ext4-grub-uefi` passes end to end.
-
-Exit status 0 means both phases passed. The last stdout line is
-`VMH_RESULT {...}` (JSON with `ok`, `error`, `timings`, `run_dir`); the same data, plus every
-assertion's output, is in `<run_dir>/result.json`.
+Exit status 0 means every requested phase passed. The last stdout line is
+`VMH_RESULT {...}` (JSON with `ok`, `error`, `failed_phase`, `timings`, `run_dir`); the same
+data, plus every assertion's output (also when one fails), is in `<run_dir>/result.json`.
+Errors found before the VM starts (unknown scenario, missing `--binary`, ISO or host tool)
+exit with status 2 and create no run directory.
 
 ## Prerequisites
 
@@ -41,9 +40,13 @@ assertion's output, is in `<run_dir>/result.json`.
    fixed sleeps alone. It loads the config through Configuration → Load Configuration (row 0
    is the file in the working directory), then sets what configs cannot carry: target disk
    (or manual partitions), disk-encryption passphrase, root password, user. It then presses
-   `[ Install ]` and waits for the installer's own completion marker in `debug.log`
-   (`state: install_completed=true`), declines the reboot prompt, copies `run.log`,
-   `debug.log` and screen captures to the results share and powers off.
+   `[ Install ]` (confirming a disk-wipe popup if one opens), requires
+   `install_running changed false -> true` in `debug.log` within 60 s and fails at once with
+   the installer's message if it refuses ("Please complete the following before
+   installing"). It then waits for the installer's own completion marker
+   (`state: install_completed=true`), declines the reboot prompt, unmounts the target and
+   copies `run.log`, `debug.log` and screen captures to the results share. The host then syncs
+   and powers the ISO guest off.
 3. **Boot phase.** QEMU boots the qcow2 alone with the same OVMF VARS copy. The harness waits
    for `login:` on serial, logs in as the scenario user, then `su -` with the root password
    (both credentials are checked), runs each assertion between printed markers and powers off.
@@ -54,10 +57,13 @@ boot phase can log in over serial. Everything else is the installer's work.
 
 ### Timeouts and failure handling
 
-- Every wait has a timeout: ISO shell 240 s, each TUI step 30 s, install
+- Every wait has a timeout: ISO shell 240 s, each TUI step 30 s, install start 60 s, install
   `scenario.install_timeout` (default 3600 s), boot to login `scenario.boot_timeout`
-  (default 300 s), power-off 120 s. `run-scenario` adds an outer `timeout`
-  (`VMH_OUTER_TIMEOUT`, default 5400 s).
+  (default 300 s), power-off 120 s (both phases; a missing power-off fails the run).
+  `run-scenario` waits at most `VMH_LOCK_WAIT` (default 3600 s) for the lock and then runs
+  Python under `timeout` (`VMH_OUTER_TIMEOUT`, default 5400 s; SIGTERM, SIGKILL 60 s later).
+- Unexpected harness exceptions are recorded in `result.json` (`error`, `failed_phase`)
+  with the traceback in `harness-traceback.txt`.
 - Boot-phase failures that can never reach a login prompt (firmware could not start the
   entry, missing initrd, kernel panic, emergency mode, `grub rescue>`) fail immediately
   instead of waiting out the timeout.
@@ -72,7 +78,7 @@ boot phase can log in over serial. Everything else is the installer's work.
 
 | Path | Content |
 | --- | --- |
-| `result.json` | phases, timings, assertions, error |
+| `result.json` | phases, failed phase, timings, assertions, error |
 | `serial-install.log`, `serial-boot.log` | full serial console of each phase |
 | `guest-driver.log` | guest driver output |
 | `results/run.log`, `results/debug.log` | installer logs from the guest |
@@ -81,9 +87,16 @@ boot phase can log in over serial. Everything else is the installer's work.
 | `disk.qcow2`, `OVMF_VARS.4m.fd` | installed disk (20 GiB sparse) and its firmware vars |
 | `qemu-<phase>.cmd` | exact QEMU command lines |
 
-Only the newest run per scenario is kept (older ones are deleted at the end of a run; create
-a `KEEP` file in a run directory to protect it). `--keep-old-runs` disables pruning. Clean up
-everything with:
+Only the newest run per scenario is kept. An install run removes the older runs of its
+scenario only after its own install phase passed, so a failed attempt never destroys the last
+good disk; a `--boot-only` run always removes older boot-only overlays of its scenario, but
+never an install. Never
+removed: the run that just finished, a run directory containing a `KEEP` file, and any run
+whose `disk.qcow2` backs (directly or through a chain, read with `qemu-img info
+--backing-chain`) an overlay in a run that stays. If a chain cannot be read, nothing is
+pruned and the log says why. Names match exactly (`<UTC stamp>-<scenario>`).
+`--keep-old-runs` disables pruning; `python3 dev/vm/test_retention.py` tests these rules
+against real qcow2 overlays (no VM). Clean up everything with:
 
 ```bash
 rm -rf /mnt/SSD_NVME_4TB/Development/Scratch/archinstall-rs-vm/runs
@@ -121,14 +134,14 @@ task owns it and whether it has been validated.
 
 | Scenario | Covers | Owner | Status |
 | --- | --- | --- | --- |
-| `baseline-ext4-sdboot` | manual ESP at /boot + ext4, systemd-boot, Minimal | F00 | install validated; boot blocked by product finding 1 |
+| `baseline-ext4-sdboot` | manual ESP at /boot + ext4, systemd-boot, Minimal | F00 | validated |
 | `ext4-grub-uefi` | same layout with GRUB | F00 | validated |
-| `auto-btrfs-flat-sdboot` | Best-effort layout, btrfs flat, systemd-boot | F00 | install validated; boot blocked by product finding 1 |
+| `auto-btrfs-flat-sdboot` | Best-effort layout, btrfs flat, systemd-boot | F00 | validated |
 | `harness-selftest-wrong-fstype` | negative test: an assertion that must fail (`--boot-only`) | F00 | validated (fails as expected) |
 | `btrfs-std-sdboot` | F03 plain: `rootflags=subvol=@` | F03 | unvalidated |
-| `btrfs-std-luks-uki` | F03/F02: LUKS + subvolumes + UKI | F03 | unvalidated |
+| `btrfs-std-luks-uki` | F03/F02: LUKS + subvolumes + UKI | F03 | install validated; boot unvalidated |
 | `grub-efi-at-efi-premounted` | F04: pre-mounted, ESP at /efi, GRUB | F04 | unvalidated |
-| `credentials-special-chars` | F05: `$ \` ( ) \ " ' :` in passwords | F05 | unvalidated |
+| `credentials-special-chars` | F05: `$(…)`, `` ` ``, `\`, `"`, `'`, `:` in passwords, execution canary | F05 | validated (F05, 783b704) |
 
 ### Writing a scenario
 
@@ -146,6 +159,7 @@ base = "other-scenario"   # optional: inherit everything, override tables shallo
 description = "..."
 owner = "F0x"
 status = "unvalidated"    # "validated", "unvalidated" or "blocked" (informational)
+negative_login = false    # true: a wrong user password is tried first and must be rejected
 firmware = "uefi"         # or "bios" (SeaBIOS; no OVMF)
 disk_size = "20G"
 install_timeout = 2400
@@ -166,6 +180,9 @@ partitions = [
   { kind = "BOOT", fs = "fat32", mountpoint = "/boot", size_gib = 1 },
   { kind = "ROOT", fs = "ext4", mountpoint = "/", size_gib = 18 },
 ]
+# optional: fail the install if a file named <canary>* exists on the ISO or the target
+# (pair with $(touch${IFS}<canary>-x) inside passwords to detect shell execution)
+canary = "vmh-pwned"
 # optional shell run as root in the ISO before the TUI starts (bash -euo pipefail)
 pre_install = '''
 parted -s /dev/vda mklabel gpt mkpart ESP fat32 1MiB 1025MiB set 1 esp on mkpart root ext4 1025MiB 100%
@@ -182,53 +199,56 @@ equals = "ext4"           # or contains = "...", expect_rc = 0 (default when not
 - **Pre-mounted layouts** (for example the ESP at `/efi`): partition, format and mount under
   `/mnt` in `pre_install`, and set `disk_mode = "premounted"`.
 - **LUKS**: set `encryption_type = "LUKS"` in the config and `credentials.luks_passphrase`.
-  The driver enters it in the Disk Encryption screen; at boot the passphrase prompt is only
-  on the VGA console, so the harness types it through the QEMU monitor (`sendkey`) every 20 s
-  until a serial login prompt appears. This path is not validated yet.
+  The driver enters and confirms it in the Disk Encryption screen (validated by
+  `btrfs-std-luks-uki --install-only`). At boot the passphrase prompt is only on the VGA
+  console, so the harness types it through the QEMU monitor (`sendkey`) every 20 s until a
+  serial login prompt appears; that boot-time path is not validated yet.
 - **Credentials**: the TUI's text popups treat `q`, `/` and Space as commands (audit F22), so
   the driver refuses passwords containing them.
-- **Manual mountpoints**: for the same reason a mountpoint containing `/` cannot be typed.
-  The driver accepts it only when it equals the installer's prefilled default (`/boot` for
-  BOOT, `/` for ROOT); other mountpoints need a pre-mounted layout.
+- **Manual mountpoints**: the Manual Partitioning popups type `/` into the field, so OTHER
+  partitions can use any mountpoint without `q` or Space (the driver clears the prefilled
+  value and types it). BOOT and ROOT are always mounted at `/boot` and `/`, whatever is typed
+  (product finding 5), so the driver rejects other values for them; use a pre-mounted layout
+  for an ESP at `/efi`.
 - **Manual sizes**: give the last partition an explicit `size_gib` (product finding 4).
-- The config loader reports every empty field as "missing". The driver fails only when a
-  field that matters did not load (locales, regions, disk mode, bootloader, hostname,
-  timezone, experience, kernels, network, swap, audio); extend with
-  `install.required_loaded_sections`.
+- The config loader reports every empty field as "missing". The driver fails when one of
+  locales, mirror regions, disk mode, bootloader, hostname, timezone or kernels is empty;
+  extend with `install.required_loaded_sections`. This catches empty fields only: the loader
+  silently maps unknown values (a typo in a bootloader or experience name) to defaults, so
+  only the boot assertions can catch those.
+- Tables override the base scenario per key, but `[[assert]]` replaces the base list as a
+  whole.
 
 ## Timings
 
 Measured on the development host (KVM, 4 vCPU / 4 GiB guest, warm ISO cache), passing
-`ext4-grub-uefi` run `20261130T002433Z` (keys of `result.json` `timings`):
+`baseline-ext4-sdboot` run `20261130T011707Z` (keys of `result.json` `timings`):
 
 | Phase | Key | Time |
 | --- | --- | --- |
-| ISO boot to root shell | `iso_boot_s` | 12.9 s |
-| Guest preparation (9p, reflector country list) | `guest.prepare_s` | 11.4 s (up to ~60 s when reflector needs retries) |
-| TUI configuration by keystrokes | `guest.configure_s` | 4.8 s |
-| Installer (Minimal, one kernel, downloads included) | `guest.installer_s` | 40.1 s |
-| Sync, unmount and guest power-off | `poweroff_s` | 92.8 s |
-| Installed system boot to serial login | `boot_to_login_s` | 11.2 s |
-| Whole boot phase (login, su, assertions, power-off) | `boot_phase_s` | 14.5 s |
-| Full run | `total_s` | 178.4 s |
+| ISO boot to root shell | `iso_boot_s` | 13.2 s |
+| Guest preparation (9p, reflector country list) | `guest.prepare_s` | 1.1 s |
+| TUI configuration by keystrokes | `guest.configure_s` | 5.1 s |
+| Installer (Minimal, one kernel, downloads included) | `guest.installer_s` | 34.1 s |
+| Sync, unmount and guest power-off | `poweroff_s` | 1.4 s |
+| Installed system boot to serial login | `boot_to_login_s` | 10.0 s |
+| Whole boot phase (login, su, assertions, power-off) | `boot_phase_s` | 13.4 s |
+| Full run | `total_s` | 70.3 s |
 
 A `--boot-only` run takes about 15 s. The first run also hashes the ISO and extracts the
 kernel (a few seconds). Package downloads dominate the installer time and depend on the
-mirror; nothing is cached between runs. `poweroff_s` was 2.6 s in most runs; the 92.8 s above
-came from `poweroff` waiting on a stop timeout for leftover processes, which is why the
-harness now lists them in `results/leftover-ps.txt` and uses `systemctl poweroff --force`.
+mirror; nothing is cached between runs. ISO power-off once took 92.8 s because `poweroff`
+waited on stop timeouts for processes the installer left behind; the harness now lists them in
+`results/leftover-ps.txt`, syncs and uses `systemctl poweroff --force`.
 
 ## Known product findings from the harness
 
-Found while bringing the harness up on `fix/misc` @ `433584c` (not fixed here; F00 changes no
-product code):
+Found while bringing the harness up on `fix/misc` (F00 changes no product code):
 
-1. **systemd-boot entries are unbootable on Intel/AMD CPUs without UKI.**
-   `src/core/services/bootloader.rs:460` builds the microcode line as
-   `format!("initrd  /{u}\\n")`; the escaped `\n` reaches the heredoc literally, so
-   `arch.conf` contains `initrd  /amd-ucode.img\ninitrd  /initramfs-linux.img` and
-   systemd-boot fails with `Error preparing initrd: Not found`. This blocks
-   `baseline-ext4-sdboot`, `auto-btrfs-flat-sdboot` and `btrfs-std-sdboot`.
+1. **Fixed in `1b122bb`.** systemd-boot entries were unbootable on Intel/AMD CPUs without
+   UKI: the microcode line was built as `format!("initrd  /{u}\\n")`, so `arch.conf`
+   contained a literal `\n` and systemd-boot failed with `Error preparing initrd: Not
+   found`. `baseline-ext4-sdboot` and `auto-btrfs-flat-sdboot` pass since that commit.
 2. **Network mode `CopyISO` aborts the install.** The step
    `arch-chroot /mnt bash -lc '... rm -f /etc/resolv.conf && ln -s ...'` fails with
    `rm: cannot remove '/etc/resolv.conf': Device or resource busy`, because `arch-chroot`
@@ -239,5 +259,9 @@ product code):
    disk, ROOT after a 1 GiB ESP runs `parted -s /dev/vda mkpart root ext4 1024MiB 20480MiB`,
    which fails with `The location 20480MiB is outside of the device /dev/vda`. Scenarios set
    an explicit ROOT `size_gib`.
+5. **Manual partitioning ignores the typed mountpoint for BOOT and ROOT.**
+   `finalize_manual_partition` (`src/input/popup/enter.rs`) hard-codes `/boot` and `/` for
+   these kinds; the Mountpoint popup still accepts other input. A manual ESP typed as `/efi`
+   was mounted at `/mnt/boot` in an ad-hoc install during F00 review round 1.
 
 Evidence logs are kept in `/mnt/SSD_NVME_4TB/Development/Scratch/archinstall-rs-vm/evidence-*`.
