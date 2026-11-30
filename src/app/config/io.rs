@@ -849,6 +849,9 @@ impl AppState {
                 self.last_load_missing_sections.join(", ")
             ));
         }
+        for warning in self.last_load_warnings.clone() {
+            self.debug_log(&format!("load_config: warning -> {warning}"));
+        }
 
         Ok(())
     }

@@ -282,11 +282,32 @@ class Driver:
         self.tui.keys("Enter")
         self.wait_popup_closed("config load info closed")
         missing = self.load_missing_sections()
-        required = REQUIRED_LOADED + tuple(self.install.get("required_loaded_sections", []))
+        optional = tuple(self.install.get("optional_loaded_sections", []))
+        required = tuple(
+            r for r in REQUIRED_LOADED + tuple(self.install.get("required_loaded_sections", []))
+            if r not in optional
+        )
         unexpected = [m for m in missing if m.startswith(required)]
         log(f"config loaded; missing sections: {missing}")
         if unexpected:
             raise DriveError(f"scenario config did not apply; missing sections: {unexpected}")
+        expected = self.install.get("expected_load_warnings", [])
+        warnings = self.load_warnings()
+        if warnings:
+            log(f"config load warnings: {warnings}")
+        stray = [w for w in warnings if not any(e in w for e in expected)]
+        if stray:
+            raise DriveError(f"scenario config did not apply; load warnings: {stray}")
+        absent = [e for e in expected if not any(e in w for w in warnings)]
+        if absent:
+            raise DriveError(f"expected load warnings not reported: {absent}")
+
+    def load_warnings(self) -> list[str]:
+        """Warnings of the last load (installers since the F25 fix log one per line)."""
+        text = (WORKDIR / "debug.log").read_text(errors="replace")
+        starts = [m.end() for m in re.finditer(r"load_config: path=", text)]
+        last = text[starts[-1]:] if starts else text
+        return re.findall(r"load_config: warning -> (.*)", last)
 
     def load_missing_sections(self) -> list[str]:
         text = (WORKDIR / "debug.log").read_text(errors="replace")

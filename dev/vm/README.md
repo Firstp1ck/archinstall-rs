@@ -157,6 +157,7 @@ task owns it and whether it has been validated.
 | `locale-de-utf8` | F27: de_DE.UTF-8 reaches /etc/locale.conf and `locale -a` on the installed system (its login prompt is German) | fix/misc | validated |
 | `locale-encoding-mismatch-refused` | F27: de_DE.UTF-8 with ISO-8859-1 is refused before the disk is touched | fix/misc | validated; pre-fix binaries ask to erase the disk |
 | `mirrors-regions-by-name` | F25: regions saved as a country name or as an old row with a stale count both reach reflector; an unknown audio kind uses the session default (pipewire) | fix/misc | validated; pre-fix binaries ignore both regions |
+| `mirrors-custom-server-only` | F33: a custom server without a region installs, and the target's mirrorlist is that server | fix/misc | validated; pre-fix binaries refuse without a region |
 | `credentials-special-chars` | F05, F22: `$(…)`, `` ` ``, `\`, `"`, `'`, `:`, `q`, `/` and spaces in passwords, execution canary | F05, F22 | validated |
 
 ### Writing a scenario
@@ -167,7 +168,7 @@ task owns it and whether it has been validated.
 config = '''
 # An archinstall-rs config, as written by Configuration -> Save. Mirror regions use the
 # placeholder @REGION:<Country>@, resolved in the guest from `reflector --list-countries`
-# (the installer matches the whole row, including the changing mirror count).
+# (installers before F25 matched the whole row, including the changing mirror count).
 '''
 
 [scenario]
@@ -237,9 +238,11 @@ equals = "ext4"           # or contains = "...", expect_rc = 0 (default when not
 - **Manual sizes**: give the last partition an explicit `size_gib` (product finding 4).
 - The config loader reports every empty field as "missing". The driver fails when one of
   locales, mirror regions, disk mode, bootloader, hostname, timezone or kernels is empty;
-  extend with `install.required_loaded_sections`. This catches empty fields only: the loader
-  silently maps unknown values (a typo in a bootloader or experience name) to defaults, so
-  only the boot assertions can catch those.
+  extend with `install.required_loaded_sections` and waive one with
+  `install.optional_loaded_sections` (a custom-server-only scenario has no regions). Since
+  F25 the loader also reports unknown values (a typo in a bootloader or experience name) as
+  load warnings, and the driver fails on any warning that `install.expected_load_warnings`
+  (substrings) does not list, and on a listed one that was not reported.
 - Tables override the base scenario per key, but `[[assert]]` replaces the base list as a
   whole.
 

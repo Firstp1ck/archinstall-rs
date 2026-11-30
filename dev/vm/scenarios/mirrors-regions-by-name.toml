@@ -70,6 +70,9 @@ description = "Regions saved by name or with a stale count; unknown audio uses t
 owner = "fix/misc"
 status = "validated"
 
+[install]
+expected_load_warnings = ["Audio: kind 'jack' is not known"]
+
 [[assert]]
 name = "reflector built the mirrorlist for Germany and France"
 cmd = "grep -E '^# With:' /etc/pacman.d/mirrorlist | grep -E -- \"-c '?DE'?( |$)\" | grep -cE -- \"-c '?FR'?( |$)\""

@@ -662,9 +662,9 @@ impl AppState {
             ));
         }
 
-        // Region (mirrors) must be selected
-        if self.mirrors_regions_selected.is_empty() {
-            issues.push("Region is not selected (Mirrors & Repositories).".into());
+        // Packages come from the selected regions, the custom servers, or both.
+        if self.mirrors_regions_selected.is_empty() && self.mirrors_custom_servers.is_empty() {
+            issues.push("Mirrors & Repositories: select a region or add a custom server.".into());
         }
 
         // Disk partitioning target device must be selected (pre-mounted mode skips partitioning
@@ -853,14 +853,6 @@ impl AppState {
         if !locales.is_empty() {
             sections.push(("Locales".into(), locales));
         }
-        let mirrors = self
-            .build_mirrors_plan()
-            .into_iter()
-            .map(InstallCmd::shell)
-            .collect::<Vec<_>>();
-        if !mirrors.is_empty() {
-            sections.push(("Mirrors & Repos".into(), mirrors));
-        }
         // Pre-cleanup to avoid device busy if re-running installer or previous mounts exist.
         // Skip for pre-mounted mode — the user's mounts must stay intact.
         if storage_plan.mode != crate::core::storage::StorageMode::PreMounted {
@@ -900,6 +892,15 @@ impl AppState {
             sections.push(("Mounting".into(), mount_cmds));
         }
 
+        // After mounting: the target's /mnt/etc must be the mounted root, not the live
+        // system's directory that the mounts would hide.
+        sections.push((
+            "Mirrors & Repos".into(),
+            self.build_mirrors_plan()
+                .into_iter()
+                .map(InstallCmd::shell)
+                .collect(),
+        ));
         sections.push((
             "System pre-install".into(),
             SystemService::build_pre_install_plan(self)
@@ -1048,9 +1049,7 @@ impl AppState {
     fn build_mirrors_plan(&self) -> Vec<String> {
         let mut cmds: Vec<String> = Vec::new();
 
-        // Ensure host and target mirrorlist directories exist
         cmds.push("install -d /etc/pacman.d".into());
-        cmds.push("install -d /mnt/etc/pacman.d".into());
 
         // Collect selected regions (as shown to user) and try to extract country codes (2-letter)
         let mut country_args: Vec<String> = Vec::new();
@@ -1079,61 +1078,35 @@ impl AppState {
         let has_regions = !country_args.is_empty();
         let has_custom_servers = !self.mirrors_custom_servers.is_empty();
 
-        // If the user added custom servers, place them at the top of mirrorlist (host and target)
+        // The live system's mirrorlist is built first, because pacstrap downloads with it;
+        // the target gets a copy. Custom servers come first, then the region mirrors.
         if has_custom_servers {
-            // Write custom servers header
-            let mut printf_cmd_host = String::from("printf '%s\\n' ");
-            let mut printf_cmd_target = String::from("printf '%s\\n' ");
-            let mut first = true;
-            for url in &self.mirrors_custom_servers {
-                let mut line = String::from("Server = ");
-                line.push_str(url);
-                // Simple quote escape for rare cases
-                let safe = line.replace('\'', "'\\\''");
-                if !first {
-                    printf_cmd_host.push(' ');
-                    printf_cmd_target.push(' ');
-                }
-                first = false;
-                printf_cmd_host.push_str(&format!("'{safe}'"));
-                printf_cmd_target.push_str(&format!("'{safe}'"));
-            }
-            printf_cmd_host.push_str(" > /etc/pacman.d/mirrorlist");
-            printf_cmd_target.push_str(" > /mnt/etc/pacman.d/mirrorlist");
-            cmds.push(printf_cmd_host);
-            cmds.push(printf_cmd_target);
+            let lines = self
+                .mirrors_custom_servers
+                .iter()
+                .map(|url| format!("'{}'", format!("Server = {url}").replace('\'', "'\\''")))
+                .collect::<Vec<_>>()
+                .join(" ");
+            cmds.push(format!("printf '%s\\n' {lines} > /etc/pacman.d/mirrorlist"));
         }
-
         if has_regions {
-            // Use reflector to fetch and sort HTTPS mirrors for selected regions
-            // Prefer the latest mirrors and sort by rate
-            // Add --verbose so users can see detailed output during installation
-            let mut reflector_cmd =
-                String::from("reflector --verbose --protocol https --latest 20 --sort rate ");
-            reflector_cmd.push_str(&country_args.join(" "));
+            // Prefer the latest HTTPS mirrors, sorted by rate; --verbose shows progress.
+            let reflector_cmd = format!(
+                "reflector --verbose --protocol https --latest 20 --sort rate {}",
+                country_args.join(" ")
+            );
             if has_custom_servers {
-                // Save to tmp then append after custom servers
-                // Generate for host, append to both host and target
-                let mut refl_host = reflector_cmd.clone();
-                refl_host.push_str(" --save /etc/pacman.d/mirrorlist.ai.tmp");
-                cmds.push(refl_host);
+                cmds.push(format!(
+                    "{reflector_cmd} --save /etc/pacman.d/mirrorlist.ai.tmp"
+                ));
                 cmds.push("cat /etc/pacman.d/mirrorlist.ai.tmp >> /etc/pacman.d/mirrorlist".into());
-                cmds.push(
-                    "cat /etc/pacman.d/mirrorlist.ai.tmp >> /mnt/etc/pacman.d/mirrorlist".into(),
-                );
                 cmds.push("rm -f /etc/pacman.d/mirrorlist.ai.tmp".into());
             } else {
-                // Save directly on host, then copy to target
-                reflector_cmd.push_str(" --save /etc/pacman.d/mirrorlist");
-                cmds.push(reflector_cmd);
-                cmds.push(
-                    "install -Dm644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist".into(),
-                );
+                cmds.push(format!("{reflector_cmd} --save /etc/pacman.d/mirrorlist"));
             }
-        } else if !has_custom_servers {
-            // Neither regions nor custom servers selected: best effort copy from ISO host
-            cmds.push("test -f /mnt/etc/pacman.d/mirrorlist || install -Dm644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist".into());
         }
+        // With neither, the ISO's own mirrorlist is used as it is.
+        cmds.push("install -Dm644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist".into());
 
         cmds
     }
@@ -1640,6 +1613,65 @@ mod tests {
             ),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn custom_servers_alone_satisfy_the_mirror_requirement() {
+        let mut state = ready_auto_state();
+        assert!(
+            !state.mirrors_regions_selected.is_empty(),
+            "the dry-run default region"
+        );
+        assert!(state.validate_install_requirements().is_none());
+        state.mirrors_regions_selected.clear();
+        let msg = state.validate_install_requirements().expect("blocked");
+        assert!(
+            msg.contains("select a region or add a custom server"),
+            "{msg}"
+        );
+        state
+            .mirrors_custom_servers
+            .push("https://mirror.example/archlinux/$repo/os/$arch".into());
+        assert!(state.validate_install_requirements().is_none());
+    }
+
+    #[test]
+    fn the_target_mirrorlist_is_written_after_mounting() {
+        let mut state = ready_auto_state();
+        state
+            .mirrors_custom_servers
+            .push("https://mirror.example/it's/$repo/os/$arch".into());
+        let sections = state.build_install_sections("/dev/sda");
+        let position = |title: &str| {
+            sections
+                .iter()
+                .position(|(t, _)| t == title)
+                .unwrap_or_else(|| panic!("no {title} section"))
+        };
+        assert!(position("Mounting") < position("Mirrors & Repos"));
+        assert!(position("Mirrors & Repos") < position("System package installations"));
+        let mirrors: Vec<String> = sections[position("Mirrors & Repos")]
+            .1
+            .iter()
+            .map(|c| {
+                c.as_shell()
+                    .expect("mirror steps are shell steps")
+                    .to_string()
+            })
+            .collect();
+        let target_writes: Vec<&String> = mirrors.iter().filter(|c| c.contains("/mnt/")).collect();
+        assert_eq!(
+            target_writes,
+            ["install -Dm644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist"],
+            "{mirrors:#?}"
+        );
+        assert!(
+            mirrors[1].starts_with(
+                "printf '%s\\n' 'Server = https://mirror.example/it'\\''s/$repo/os/$arch' > "
+            ),
+            "{mirrors:#?}"
+        );
+        assert!(mirrors[2].starts_with("reflector "), "{mirrors:#?}");
     }
 
     #[test]

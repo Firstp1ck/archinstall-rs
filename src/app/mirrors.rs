@@ -21,6 +21,23 @@ impl std::fmt::Display for MirrorsLoadError {
 
 impl std::error::Error for MirrorsLoadError {}
 
+/// The country rows of `reflector --list-countries` (`Germany   DE   120`), sorted. The
+/// output starts with a `Country Code Count` header and a dashed rule, which are not rows.
+pub(crate) fn parse_country_rows(text: &str) -> Vec<String> {
+    let mut rows: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            line.split_whitespace()
+                .last()
+                .is_some_and(|count| count.parse::<u32>().is_ok())
+        })
+        .map(str::to_string)
+        .collect();
+    rows.sort();
+    rows
+}
+
 impl AppState {
     pub fn load_mirrors_options(&mut self) -> Result<(), MirrorsLoadError> {
         if self.mirrors_loaded {
@@ -29,14 +46,8 @@ impl AppState {
         if let Ok(output) = Command::new("reflector").arg("--list-countries").output()
             && output.status.success()
         {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let mut items: Vec<String> = text
-                .lines()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            items.sort();
-            self.mirrors_regions_options = items;
+            self.mirrors_regions_options =
+                parse_country_rows(&String::from_utf8_lossy(&output.stdout));
         }
 
         // Fallback small list when reflector is unavailable (Windows/dry-run)
@@ -49,6 +60,10 @@ impl AppState {
             ];
         }
 
+        // A failed discovery is not cached: the next attempt (opening Regions) retries it.
+        if self.mirrors_regions_options.is_empty() {
+            return Err(MirrorsLoadError::ListCountries);
+        }
         self.mirrors_loaded = true;
         Ok(())
     }
@@ -57,7 +72,14 @@ impl AppState {
         if self.current_screen() != Screen::MirrorsRepos || self.focus != super::Focus::Content {
             return;
         }
-        let _ = self.load_mirrors_options();
+        if self.load_mirrors_options().is_err() {
+            self.open_info_popup(
+                "Could not list mirror countries: `reflector --list-countries` failed. \
+                 Check the network and open Regions again, or add a custom server instead."
+                    .into(),
+            );
+            return;
+        }
         self.popup_kind = Some(PopupKind::MirrorsRegions);
         self.popup_items = self.mirrors_regions_options.clone();
         self.popup_search_query.clear();
@@ -234,4 +256,22 @@ pub fn draw_mirrors_repos(frame: &mut ratatui::Frame, app: &mut AppState, area: 
         )
         .wrap(Wrap { trim: false });
     frame.render_widget(content, area);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn country_rows_leave_out_the_header_and_rule() {
+        let text = "Country              Code Count\n\
+                    -------------------- ---- -----\n\
+                    Germany                DE   120\n\
+                    Bosnia and Herzegovina BA     2\n\n";
+        assert_eq!(
+            super::parse_country_rows(text),
+            [
+                "Bosnia and Herzegovina BA     2",
+                "Germany                DE   120"
+            ]
+        );
+    }
 }
