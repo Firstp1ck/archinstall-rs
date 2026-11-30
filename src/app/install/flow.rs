@@ -19,6 +19,9 @@ impl AppState {
             return;
         }
 
+        // Taken up front so a confirmation never carries over to a later attempt that
+        // stopped at another prompt or a validation error.
+        let erase_confirmed = self.pending_wipe_confirm.take() == Some(true);
         let original_bootloader_index = self.bootloader_index;
         let mut bootloader_autocorrected = false;
 
@@ -68,6 +71,14 @@ impl AppState {
                 ));
                 self.bootloader_index = original_bootloader_index;
             }
+            return;
+        }
+        if self.disks_mode_index != 2 && !erase_confirmed {
+            if bootloader_autocorrected {
+                self.bootloader_index = original_bootloader_index;
+            }
+            self.debug_log("start_install: waiting for whole-disk erase confirmation");
+            self.open_wipe_confirm();
             return;
         }
         self.debug_log("start_install: starting install flow");
@@ -459,21 +470,32 @@ impl AppState {
             return None;
         }
 
-        if !self.disks_wipe && self.disk_freespace_low(&target) {
-            self.debug_log(
-                "select_target_and_run_prechecks: low free space and wipe disabled -> opening WipeConfirm",
-            );
-            self.popup_kind = Some(PopupKind::WipeConfirm);
-            self.popup_open = true;
-            self.popup_items = vec!["Yes, wipe the device".into(), "No, cancel".into()];
-            self.popup_visible_indices = (0..self.popup_items.len()).collect();
-            self.popup_selected_visible = 1; // default to No
-            self.popup_in_search = false;
-            self.popup_search_query.clear();
-            return None;
-        }
-
         Some(target)
+    }
+
+    /// Ask before any auto/manual install, because both recreate the partition table of the
+    /// selected disk. Answering Yes re-enters `start_install` with the confirmation set.
+    fn open_wipe_confirm(&mut self) {
+        let dev = self
+            .disks_selected_device
+            .clone()
+            .unwrap_or_else(|| "the selected disk".into());
+        let existing = match self.existing_partition_count(&dev) {
+            0 => String::new(),
+            1 => " (1 existing partition)".to_string(),
+            n => format!(" ({n} existing partitions)"),
+        };
+        self.popup_kind = Some(PopupKind::WipeConfirm);
+        self.popup_open = true;
+        self.popup_items = vec![
+            format!("Yes — erase ALL partitions and data on {dev}{existing} and install"),
+            "No — cancel".into(),
+        ];
+        self.popup_visible_indices = vec![0, 1];
+        // Destructive and irreversible, so the safe answer is preselected.
+        self.popup_selected_visible = 1;
+        self.popup_in_search = false;
+        self.popup_search_query.clear();
     }
 
     fn validate_install_requirements(&self) -> Option<String> {
@@ -795,18 +817,6 @@ impl AppState {
         false
     }
 
-    fn disk_freespace_low(&self, dev: &str) -> bool {
-        if let Some(found) = self.disks_devices.iter().find(|d| d.path == dev)
-            && !found.freespace.is_empty()
-            && found.freespace != "-"
-        {
-            let s = found.freespace.to_lowercase();
-            let is_low = s.ends_with(" mib") || s.ends_with(" kib") || s.ends_with(" b");
-            return is_low;
-        }
-        false
-    }
-
     pub(crate) fn is_uefi(&self) -> bool {
         if let Some(v) = self.firmware_uefi_override {
             return v;
@@ -1050,6 +1060,91 @@ mod tests {
             1,
             "{msg}"
         );
+    }
+
+    fn ready_auto_state() -> AppState {
+        let mut state = AppState::new(true);
+        // A path lsblk never reports keeps the mounted-partition precheck host-independent.
+        state.disks_selected_device = Some("/dev/archinstall-rs-test-disk".into());
+        state.experience_mode_index = 1;
+        state.hostname_value = "host".into();
+        state.root_password = "pw".into();
+        state.root_password_confirm = "pw".into();
+        state.timezone_value = "UTC".into();
+        state.users.push(crate::core::types::UserAccount {
+            username: "user".into(),
+            password: "pw".into(),
+            password_hash: None,
+            is_sudo: false,
+        });
+        state
+    }
+
+    #[test]
+    fn start_install_asks_to_erase_the_disk_first() {
+        let mut state = ready_auto_state();
+        state.start_install();
+        assert_eq!(
+            state.popup_kind,
+            Some(crate::core::types::PopupKind::WipeConfirm),
+            "{:?}",
+            state.popup_items
+        );
+        assert!(!state.install_running);
+        let text = state.popup_items.join("\n");
+        assert!(
+            text.contains("erase ALL partitions and data on /dev/archinstall-rs-test-disk"),
+            "{text}"
+        );
+        assert_eq!(
+            state.popup_items[state.popup_visible_indices[state.popup_selected_visible]],
+            "No — cancel",
+            "the destructive answer must not be preselected"
+        );
+    }
+
+    #[test]
+    fn review_screen_states_full_disk_erasure() {
+        let mut state = ready_auto_state();
+        state.disks_mode_index = 1;
+        let backend = ratatui::backend::TestBackend::new(220, 80);
+        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|f| crate::app::install::draw_install(f, &mut state, f.area()))
+            .expect("draw");
+        let buf = terminal.backend().buffer();
+        let text: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect();
+        assert!(
+            text.contains("Entire disk /dev/archinstall-rs-test-disk is erased"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn declining_the_erase_confirmation_starts_nothing() {
+        let mut state = ready_auto_state();
+        state.start_install();
+        assert_eq!(
+            state.popup_kind,
+            Some(crate::core::types::PopupKind::WipeConfirm)
+        );
+        let no = state
+            .popup_visible_indices
+            .iter()
+            .position(|&i| state.popup_items[i].starts_with("No"))
+            .expect("No option");
+        state.popup_selected_visible = no;
+        crate::input::popup::handle_popup_keys(&mut state, crossterm::event::KeyCode::Enter);
+        assert!(!state.popup_open);
+        assert!(!state.install_running);
+        assert!(state.install_section_titles.is_empty());
     }
 
     #[test]

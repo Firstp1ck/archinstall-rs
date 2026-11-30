@@ -117,7 +117,9 @@ pub fn draw_popup(frame: &mut Frame, app: &mut AppState) {
         Some(PopupKind::ServerTypeSelect) => " Select Server Type (space to toggle) ",
         Some(PopupKind::XorgTypeSelect) => " Select Xorg (space to toggle)",
         Some(PopupKind::DisksDeviceList) => " Available Drives ",
-        Some(PopupKind::ManualPartitionTable) => " Partitions and Free Space ",
+        Some(PopupKind::ManualPartitionTable) => {
+            " Partitions and Free Space (the whole disk is erased on install) "
+        }
         Some(PopupKind::ManualPartitionCreate) => " Create Partition ",
         Some(PopupKind::ManualPartitionKindSelect) => " Create Partition: Type ",
         Some(PopupKind::ManualPartitionFilesystem) => " Create Partition: Filesystem ",
@@ -128,7 +130,7 @@ pub fn draw_popup(frame: &mut Frame, app: &mut AppState) {
         Some(PopupKind::DiskEncryptionPasswordConfirm) => " Confirm encryption password ",
         Some(PopupKind::DiskEncryptionPartitionList) => " Select Partition to encrypt ",
         Some(PopupKind::AbortConfirm) => " Confirm Abort (Exit) ",
-        Some(PopupKind::WipeConfirm) => " Confirm Disk Wipe ",
+        Some(PopupKind::WipeConfirm) => " Erase entire disk? ",
         Some(PopupKind::NetworkManagerSwitchConfirm) => " NetworkManager required ",
         Some(PopupKind::DesktopEnvSelect) => {
             " Select Desktop/WM (space to toggle, Enter to close) "

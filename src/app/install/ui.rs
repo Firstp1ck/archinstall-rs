@@ -145,6 +145,7 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
         if let Some(dev) = &app.disks_selected_device {
             items.push(format!("Device: {dev}"));
         }
+        items.push(app.disk_erase_notice());
         let disks_items = items;
         push_section_lines(&mut sections, "Disks", &disks_items);
     }

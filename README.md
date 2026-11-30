@@ -82,7 +82,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Disclaimer
 
-This tool can repartition disks and change system configuration. Back up important data. Authors are not responsible for data loss or broken systems.
+This tool can repartition disks and change system configuration. Automatic and manual partitioning erase the whole selected disk; existing partitions are not kept. Back up important data. Authors are not responsible for data loss or broken systems.
 
 ## License
 

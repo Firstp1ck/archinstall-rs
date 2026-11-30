@@ -53,10 +53,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
         if let Some(label) = &app.disks_label {
             left_info.push(Line::from(format!("Label: {label}")));
         }
-        left_info.push(Line::from(format!(
-            "Wipe: {}",
-            if app.disks_wipe { "Yes" } else { "No" }
-        )));
+        left_info.push(Line::from(app.disk_erase_notice()));
         if let Some(align) = &app.disks_align {
             left_info.push(Line::from(format!("Align: {align}")));
         }
@@ -177,7 +174,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
         let right_inner = right_block.inner(cols[1]);
         let mut combined: Vec<String> = Vec::new();
         if !left_lines.is_empty() {
-            combined.push("Existing:".into());
+            combined.push("Existing (will be deleted):".into());
             combined.extend(left_lines.into_iter().map(|s| format!("- {s}")));
         }
         if !right_lines.is_empty() {
@@ -212,6 +209,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
         if let Some(dev) = &app.disks_selected_device {
             info_lines.push(Line::from(format!("Selected drive: {dev}")));
         }
+        info_lines.push(Line::from(app.disk_erase_notice()));
         info_lines.push(Line::from("Planned layout:"));
         let swap_gib = app.swap_size_mib as f64 / 1024.0;
         if app.is_uefi() {
@@ -295,6 +293,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
         info_lines.push(Line::from(
             "Filesystems should be mounted at /mnt before proceeding.",
         ));
+        info_lines.push(Line::from(app.disk_erase_notice()));
         info_lines.push(Line::from(""));
 
         // Pre-mounted mount/swap data (refreshed in AppState, not here — see refresh_pre_mounted_probe_cache)

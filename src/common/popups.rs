@@ -148,6 +148,7 @@ impl AppState {
         self.popup_in_search = false;
         self.popup_search_query.clear();
         self.config_popup_rows.clear();
+        self.manualtable_reopen_after_info = false;
     }
 
     pub fn filter_popup(&mut self) {

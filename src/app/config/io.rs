@@ -88,7 +88,8 @@ impl AppState {
             selected_device_sector_size: self.disks_selected_device_sector_size.clone(),
             selected_device_read_only: self.disks_selected_device_read_only,
             label: self.disks_label.clone(),
-            wipe: Some(self.disks_wipe),
+            // Older releases read this key; partitioning always replaces the whole disk.
+            wipe: Some(true),
             align: self.disks_align.clone(),
             partitions: self
                 .disks_partitions
@@ -377,6 +378,7 @@ impl AppState {
         })?;
         self.debug_log("load_config: parse ok");
         self.last_load_missing_sections.clear();
+        self.last_load_warnings.clear();
 
         // Locales
         // When updating a section successfully, remove its missing marker if present
@@ -544,9 +546,14 @@ impl AppState {
         if let Some(l) = cfg.disks.label.clone() {
             self.disks_label = Some(l);
         }
-        if let Some(w) = cfg.disks.wipe {
-            self.disks_wipe = w;
+        if cfg.disks.wipe == Some(false) {
+            self.last_load_warnings.push(
+                "Disks: wipe = false ignored. Partition preservation is not supported; the \
+                 selected disk will be fully erased (all partitions and data deleted)."
+                    .into(),
+            );
         }
+        self.disks_wipe = true;
         if let Some(a) = cfg.disks.align.clone() {
             self.disks_align = Some(a);
         }
@@ -757,5 +764,46 @@ impl AppState {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::AppState;
+
+    fn load_toml(text: &str) -> (AppState, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("archinstall-rs.config.toml");
+        std::fs::write(&path, text).expect("write config");
+        let mut state = AppState::new(true);
+        let msg = state.load_config_and_message(&path);
+        (state, msg)
+    }
+
+    #[test]
+    fn wipe_false_is_normalised_with_a_warning() {
+        let (state, msg) = load_toml("[disks]\nmode = \"manual\"\nwipe = false\n");
+        assert!(msg.starts_with("Configuration loaded"), "{msg}");
+        assert!(state.disks_wipe, "wipe=false must be normalised to true");
+        assert!(
+            msg.contains("preservation is not supported") && msg.contains("fully erased"),
+            "load message must warn that the disk is erased: {msg}"
+        );
+    }
+
+    #[test]
+    fn wipe_true_or_absent_loads_without_wipe_warning() {
+        for text in ["[disks]\nwipe = true\n", "[disks]\nmode = \"manual\"\n"] {
+            let (state, msg) = load_toml(text);
+            assert!(state.disks_wipe);
+            assert!(!msg.contains("preservation is not supported"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn saved_config_keeps_writing_wipe_true() {
+        let (state, _) = load_toml("[disks]\nwipe = false\n");
+        let text = toml::to_string(&state.build_config()).expect("serialize");
+        assert!(text.contains("wipe = true"), "{text}");
     }
 }

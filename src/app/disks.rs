@@ -271,226 +271,8 @@ impl AppState {
             return;
         };
         self.popup_kind = Some(super::PopupKind::ManualPartitionTable);
-        // Build rows: Status | Path | Type | Start | End | Size | FS | Mountpoint | Mount options
-        let mut rows: Vec<String> = Vec::new();
-        // Build an auxiliary meta list to keep selection behavior without hidden markers
-        let mut meta: Vec<crate::core::types::ManualPartitionRowMeta> = Vec::new();
-        // Use lsblk JSON for partitions and filesystems
-        if let Ok(output) = Command::new("lsblk")
-            .args([
-                "-J",
-                "-b",
-                "-o",
-                "NAME,PATH,TYPE,SIZE,FSTYPE,MOUNTPOINT,LABEL,PARTFLAGS,START,PHY-SEC,LOG-SEC",
-            ])
-            .output()
-            && output.status.success()
-            && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
-            && let Some(blockdevices) = json.get("blockdevices").and_then(|v| v.as_array())
-        {
-            for dev in blockdevices {
-                let path = dev.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                if !device.is_empty() && !path.starts_with(&device) {
-                    continue;
-                }
-                // Include created specs and free space as rows
-                let parent_size = dev.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-                // Track used ranges (start,end) across existing and created partitions
-                let mut used_ranges: Vec<(u64, u64)> = Vec::new();
-                if let Some(children) = dev.get("children").and_then(|v| v.as_array()) {
-                    let sector_size = dev
-                        .get("phy-sec")
-                        .and_then(|v| v.as_u64())
-                        .or_else(|| dev.get("log-sec").and_then(|v| v.as_u64()))
-                        .unwrap_or(512);
-                    for ch in children {
-                        let ch_name = ch.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                        let ch_type = ch.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        if ch_type != "part" {
-                            continue;
-                        }
-                        let ch_size = ch.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let ch_fstype = ch.get("fstype").and_then(|v| v.as_str()).unwrap_or("");
-                        let ch_mount = ch.get("mountpoint").and_then(|v| v.as_str()).unwrap_or("");
-                        // START is in sectors; convert to bytes using detected sector size
-                        let start_sectors = ch.get("start").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let start_bytes = start_sectors.saturating_mul(sector_size);
-                        let end_bytes = start_bytes.saturating_add(ch_size);
-                        used_ranges.push((start_bytes, end_bytes));
-                        // Flags from PARTFLAGS or LABEL heuristics
-                        let _flags = ch.get("partflags").and_then(|v| v.as_str()).unwrap_or("");
-                        let status = "existing"; // existing partition
-                        let dev_display = if ch_name.is_empty() { path } else { ch_name };
-                        let size_h = Self::human_bytes(ch_size);
-                        let start_h = if start_bytes == 0 {
-                            String::new()
-                        } else {
-                            format!("{start_bytes}")
-                        };
-                        let end_h = if end_bytes == 0 {
-                            String::new()
-                        } else {
-                            format!("{end_bytes}")
-                        };
-                        rows.push(format!(
-                                        "{:<8} | {:<20} | {:<18} | {:<12} | {:<12} | {:<10} | {:<14} | {:<12} | {:<14}",
-                                        status,
-                                        dev_display,
-                                        "Primary",
-                                        start_h,
-                                        end_h,
-                                        size_h,
-                                        ch_fstype,
-                                        ch_mount,
-                                        ""
-                                    ));
-                        meta.push(crate::core::types::ManualPartitionRowMeta {
-                            kind: "existing".into(),
-                            spec_index: None,
-                            free_start: None,
-                            free_end: None,
-                        });
-                    }
-                }
-                // Always show created specs for this selected device
-                let mut next_other_index: u32 = 4;
-                let part_path_for = |base: &str, n: u32| -> String {
-                    if base
-                        .chars()
-                        .last()
-                        .map(|c| c.is_ascii_digit())
-                        .unwrap_or(false)
-                    {
-                        format!("{base}p{n}")
-                    } else {
-                        format!("{base}{n}")
-                    }
-                };
-                for (spec_idx, spec) in self.disks_partitions.iter().enumerate() {
-                    // If spec.name is set, only show for that device
-                    if let Some(dev_name) = &spec.name
-                        && dev_name != path
-                    {
-                        continue;
-                    }
-                    let role = spec.role.clone().unwrap_or_default();
-                    let fs = spec.fs.clone().unwrap_or_default();
-                    let mp = spec.mountpoint.clone().unwrap_or_default();
-                    let start = spec.start.clone().unwrap_or_default();
-                    let size = spec.size.clone().unwrap_or_default();
-                    let (end, size_h) =
-                        if let (Ok(st), Ok(sz)) = (start.parse::<u64>(), size.parse::<u64>()) {
-                            // Track as used range
-                            let end_b = st.saturating_add(sz);
-                            used_ranges.push((st, end_b));
-                            (format!("{end_b}"), Self::human_bytes(sz))
-                        } else {
-                            (String::new(), size)
-                        };
-                    // Derive display partition path numbering: 1 BOOT, 2 SWAP, 3 ROOT, >=4 OTHER
-                    let display_path = match role.as_str() {
-                        "BOOT" => part_path_for(path, 1),
-                        "SWAP" => part_path_for(path, 2),
-                        "ROOT" => part_path_for(path, 3),
-                        _ => {
-                            let p = part_path_for(path, next_other_index);
-                            next_other_index += 1;
-                            p
-                        }
-                    };
-                    rows.push(format!(
-                                    "{:<8} | {:<20} | {:<18} | {:<12} | {:<12} | {:<10} | {:<14} | {:<12} | {:<14}",
-                                    "created",
-                                    display_path,
-                                    role,
-                                    start,
-                                    end,
-                                    size_h,
-                                    fs,
-                                    mp,
-                                    ""
-                                ));
-                    meta.push(crate::core::types::ManualPartitionRowMeta {
-                        kind: "created".into(),
-                        spec_index: Some(spec_idx),
-                        free_start: None,
-                        free_end: None,
-                    });
-                }
-
-                // Merge used ranges and compute free gaps across the device
-                if parent_size > 0 {
-                    used_ranges.sort_by_key(|(s, _)| *s);
-                    let mut merged: Vec<(u64, u64)> = Vec::new();
-                    for (s, e) in used_ranges {
-                        if merged.is_empty() {
-                            merged.push((s, e));
-                        } else {
-                            let last = merged.last_mut().unwrap();
-                            if s <= last.1 {
-                                if e > last.1 {
-                                    last.1 = e;
-                                }
-                            } else {
-                                merged.push((s, e));
-                            }
-                        }
-                    }
-                    let mut cursor: u64 = 0;
-                    for (s, e) in &merged {
-                        if *s > cursor {
-                            let free_start = cursor;
-                            let free_end = *s;
-                            let free = free_end.saturating_sub(free_start);
-                            let size_h = Self::human_bytes(free);
-                            rows.push(format!(
-                                            "{:<8} | {:<20} | {:<18} | {:<12} | {:<12} | {:<10} | {:<14} | {:<12} | {:<14}",
-                                            "free",
-                                            path,
-                                            "Free space",
-                                            format!("{}", free_start),
-                                            format!("{}", free_end),
-                                            size_h,
-                                            "",
-                                            "",
-                                            ""
-                                        ));
-                            meta.push(crate::core::types::ManualPartitionRowMeta {
-                                kind: "free".into(),
-                                spec_index: None,
-                                free_start: Some(free_start),
-                                free_end: Some(free_end),
-                            });
-                        }
-                        cursor = (*e).max(cursor);
-                    }
-                    if cursor < parent_size {
-                        let free_start = cursor;
-                        let free_end = parent_size;
-                        let free = free_end.saturating_sub(free_start);
-                        let size_h = Self::human_bytes(free);
-                        rows.push(format!(
-                                        "{:<8} | {:<20} | {:<18} | {:<12} | {:<12} | {:<10} | {:<14} | {:<12} | {:<14}",
-                                        "free",
-                                        path,
-                                        "Free space",
-                                        format!("{}", free_start),
-                                        format!("{}", free_end),
-                                        size_h,
-                                        "",
-                                        "",
-                                        ""
-                                    ));
-                        meta.push(crate::core::types::ManualPartitionRowMeta {
-                            kind: "free".into(),
-                            spec_index: None,
-                            free_start: Some(free_start),
-                            free_end: Some(free_end),
-                        });
-                    }
-                }
-            }
-        }
+        let lsblk = Self::lsblk_partition_json();
+        let (rows, meta) = Self::manual_partition_rows(&device, &lsblk, &self.disks_partitions);
         self.popup_items = rows;
         self.popup_visible_indices = (0..self.popup_items.len()).collect();
         self.popup_selected_visible = 0;
@@ -499,6 +281,227 @@ impl AppState {
         self.popup_open = true;
         // Store meta directly in state for robust indexing
         self.manual_partition_row_meta = meta;
+    }
+
+    /// Read-only `lsblk -J -b` snapshot in the shape `manual_partition_rows` expects;
+    /// `Null` when lsblk is unavailable or fails.
+    fn lsblk_partition_json() -> serde_json::Value {
+        Command::new("lsblk")
+            .args([
+                "-J",
+                "-b",
+                "-o",
+                "NAME,PATH,TYPE,SIZE,FSTYPE,MOUNTPOINT,LABEL,PARTFLAGS,START,PHY-SEC,LOG-SEC",
+            ])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+            .unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Number of partitions lsblk currently reports on `device` (0 when unknown).
+    pub(crate) fn existing_partition_count(&self, device: &str) -> usize {
+        Self::manual_partition_rows(device, &Self::lsblk_partition_json(), &[])
+            .1
+            .iter()
+            .filter(|m| m.kind == "existing")
+            .count()
+    }
+
+    /// One-line statement of what the selected disk mode does to the target disk, shared by
+    /// the Disks info panel and the install review so both say the same thing.
+    pub(crate) fn disk_erase_notice(&self) -> String {
+        if self.disks_mode_index == 2 {
+            return "No partitioning: the filesystems already mounted at /mnt are used as they are."
+                .into();
+        }
+        let dev = self
+            .disks_selected_device
+            .as_deref()
+            .unwrap_or("the selected disk");
+        format!(
+            "Entire disk {dev} is erased: all existing partitions and data are deleted \
+             (keeping partitions is not supported)."
+        )
+    }
+
+    /// Build the manual partition table rows for `device` from `lsblk -J -b` output.
+    ///
+    /// Rows are: existing partitions (shown as "will be deleted"), created specs, then free
+    /// space. Free space covers the whole disk minus created specs only, because partitioning
+    /// recreates the label and existing partitions do not survive. Returns the display rows
+    /// and a parallel metadata list used for Enter handling.
+    pub(crate) fn manual_partition_rows(
+        device: &str,
+        lsblk: &serde_json::Value,
+        specs: &[crate::core::types::DiskPartitionSpec],
+    ) -> (Vec<String>, Vec<crate::core::types::ManualPartitionRowMeta>) {
+        use crate::core::types::ManualPartitionRowMeta;
+        let row = |status: &str,
+                   path: &str,
+                   kind: &str,
+                   start: &str,
+                   end: &str,
+                   size: &str,
+                   fs: &str,
+                   mp: &str| {
+            format!(
+                "{status:<8} | {path:<20} | {kind:<18} | {start:<12} | {end:<12} | {size:<10} | {fs:<14} | {mp:<12} | {:<14}",
+                ""
+            )
+        };
+        let mut rows: Vec<String> = Vec::new();
+        let mut meta: Vec<ManualPartitionRowMeta> = Vec::new();
+        let Some(dev) = lsblk
+            .get("blockdevices")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|d| d.get("path").and_then(|v| v.as_str()) == Some(device))
+            })
+        else {
+            return (rows, meta);
+        };
+        let parent_size = dev.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let sector_size = dev
+            .get("phy-sec")
+            .and_then(|v| v.as_u64())
+            .or_else(|| dev.get("log-sec").and_then(|v| v.as_u64()))
+            .unwrap_or(512);
+        for ch in dev
+            .get("children")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            if ch.get("type").and_then(|v| v.as_str()) != Some("part") {
+                continue;
+            }
+            let str_of = |k: &str| ch.get(k).and_then(|v| v.as_str()).unwrap_or("");
+            let ch_size = ch.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            let start_bytes = ch
+                .get("start")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                .saturating_mul(sector_size);
+            let end_bytes = start_bytes.saturating_add(ch_size);
+            let name = if str_of("name").is_empty() {
+                device
+            } else {
+                str_of("name")
+            };
+            let start_h = if start_bytes == 0 {
+                String::new()
+            } else {
+                start_bytes.to_string()
+            };
+            let end_h = if end_bytes == 0 {
+                String::new()
+            } else {
+                end_bytes.to_string()
+            };
+            rows.push(row(
+                "existing",
+                name,
+                "will be deleted",
+                &start_h,
+                &end_h,
+                &Self::human_bytes(ch_size),
+                str_of("fstype"),
+                str_of("mountpoint"),
+            ));
+            meta.push(ManualPartitionRowMeta {
+                kind: "existing".into(),
+                spec_index: None,
+                free_start: None,
+                free_end: None,
+            });
+        }
+
+        let mut used_ranges: Vec<(u64, u64)> = Vec::new();
+        let mut next_other_index: u32 = 4;
+        for (spec_idx, spec) in specs.iter().enumerate() {
+            if let Some(dev_name) = &spec.name
+                && dev_name != device
+            {
+                continue;
+            }
+            let role = spec.role.clone().unwrap_or_default();
+            let start = spec.start.clone().unwrap_or_default();
+            let size = spec.size.clone().unwrap_or_default();
+            let (end, size_h) =
+                if let (Ok(st), Ok(sz)) = (start.parse::<u64>(), size.parse::<u64>()) {
+                    let end_b = st.saturating_add(sz);
+                    used_ranges.push((st, end_b));
+                    (end_b.to_string(), Self::human_bytes(sz))
+                } else {
+                    (String::new(), size)
+                };
+            // Display numbering: 1 BOOT, 2 SWAP, 3 ROOT, >=4 OTHER
+            let display_path = match role.as_str() {
+                "BOOT" => crate::core::storage::StoragePlan::partition_path(device, 1),
+                "SWAP" => crate::core::storage::StoragePlan::partition_path(device, 2),
+                "ROOT" => crate::core::storage::StoragePlan::partition_path(device, 3),
+                _ => {
+                    let p =
+                        crate::core::storage::StoragePlan::partition_path(device, next_other_index);
+                    next_other_index += 1;
+                    p
+                }
+            };
+            rows.push(row(
+                "created",
+                &display_path,
+                &role,
+                &start,
+                &end,
+                &size_h,
+                spec.fs.as_deref().unwrap_or(""),
+                spec.mountpoint.as_deref().unwrap_or(""),
+            ));
+            meta.push(ManualPartitionRowMeta {
+                kind: "created".into(),
+                spec_index: Some(spec_idx),
+                free_start: None,
+                free_end: None,
+            });
+        }
+
+        if parent_size == 0 {
+            return (rows, meta);
+        }
+        used_ranges.sort_by_key(|(s, _)| *s);
+        let mut gaps: Vec<(u64, u64)> = Vec::new();
+        let mut cursor: u64 = 0;
+        for (s, e) in used_ranges {
+            if s > cursor {
+                gaps.push((cursor, s.min(parent_size)));
+            }
+            cursor = cursor.max(e);
+        }
+        if cursor < parent_size {
+            gaps.push((cursor, parent_size));
+        }
+        for (free_start, free_end) in gaps.into_iter().filter(|(s, e)| e > s) {
+            rows.push(row(
+                "free",
+                device,
+                "Free space",
+                &free_start.to_string(),
+                &free_end.to_string(),
+                &Self::human_bytes(free_end - free_start),
+                "",
+                "",
+            ));
+            meta.push(ManualPartitionRowMeta {
+                kind: "free".into(),
+                spec_index: None,
+                free_start: Some(free_start),
+                free_end: Some(free_end),
+            });
+        }
+        (rows, meta)
     }
 
     pub fn open_manual_partition_create(&mut self, free_used_bytes: u64, free_total_bytes: u64) {
@@ -692,5 +695,98 @@ impl AppState {
         if stale {
             self.refresh_pre_mounted_probe_cache();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppState;
+    use crate::core::types::DiskPartitionSpec;
+
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+
+    fn lsblk_with_full_disk() -> serde_json::Value {
+        // Existing partitions cover the whole disk; on the old code no free row survived.
+        serde_json::json!({ "blockdevices": [
+            { "name": "vda", "path": "/dev/vda", "type": "disk", "size": 10 * GIB, "phy-sec": 512,
+              "children": [
+                { "name": "vda1", "path": "/dev/vda1", "type": "part", "size": 512 * MIB,
+                  "start": 2048, "fstype": "vfat", "mountpoint": null },
+                { "name": "vda2", "path": "/dev/vda2", "type": "part",
+                  "size": 10 * GIB - 513 * MIB, "start": 2048 + 1024 * 1024, "fstype": "ext4",
+                  "mountpoint": null }
+              ] },
+            { "name": "vdb", "path": "/dev/vdb", "type": "disk", "size": 4 * GIB, "phy-sec": 512,
+              "children": [] }
+        ] })
+    }
+
+    fn free_ranges(meta: &[crate::core::types::ManualPartitionRowMeta]) -> Vec<(u64, u64)> {
+        meta.iter()
+            .filter(|m| m.kind == "free")
+            .map(|m| (m.free_start.unwrap(), m.free_end.unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn free_space_ignores_existing_partitions() {
+        let (rows, meta) =
+            AppState::manual_partition_rows("/dev/vda", &lsblk_with_full_disk(), &[]);
+        assert_eq!(free_ranges(&meta), vec![(0, 10 * GIB)], "{rows:#?}");
+        let existing: Vec<&String> = rows.iter().filter(|r| r.starts_with("existing")).collect();
+        assert_eq!(existing.len(), 2, "{rows:#?}");
+        assert!(
+            existing.iter().all(|r| r.contains("will be deleted")),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn free_space_is_whole_disk_minus_created_specs() {
+        let specs = vec![DiskPartitionSpec {
+            name: Some("/dev/vda".into()),
+            role: Some("BOOT".into()),
+            fs: Some("fat32".into()),
+            start: Some(MIB.to_string()),
+            size: Some(GIB.to_string()),
+            mountpoint: Some("/boot".into()),
+            ..Default::default()
+        }];
+        let (rows, meta) =
+            AppState::manual_partition_rows("/dev/vda", &lsblk_with_full_disk(), &specs);
+        assert_eq!(
+            free_ranges(&meta),
+            vec![(0, MIB), (MIB + GIB, 10 * GIB)],
+            "{rows:#?}"
+        );
+        assert_eq!(meta.iter().filter(|m| m.kind == "created").count(), 1);
+    }
+
+    #[test]
+    fn erase_notice_names_device_for_auto_and_manual_only() {
+        let mut app = AppState::new(true);
+        app.disks_selected_device = Some("/dev/vda".into());
+        for mode in [0, 1] {
+            app.disks_mode_index = mode;
+            let text = app.disk_erase_notice();
+            assert!(
+                text.contains("Entire disk /dev/vda is erased")
+                    && text.contains("all existing partitions and data are deleted"),
+                "{text}"
+            );
+        }
+        app.disks_mode_index = 2;
+        let text = app.disk_erase_notice();
+        assert!(
+            text.starts_with("No partitioning") && !text.contains("erased"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn unknown_device_yields_no_rows() {
+        let (rows, meta) = AppState::manual_partition_rows("/dev/vd", &lsblk_with_full_disk(), &[]);
+        assert!(rows.is_empty() && meta.is_empty());
     }
 }

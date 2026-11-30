@@ -83,7 +83,7 @@ Logs go to the path printed at startup.
 
 1. **Locales** — Keyboard layout, language, encoding.
 2. **Mirrors & repositories** — Regions, optional repos (e.g. multilib), custom mirrors/repos.
-3. **Disks** — Automatic best-effort layout with btrfs subvolume presets (flat / standard / extended) when btrfs is root; pre-mounted mode if targets are already under `/mnt` (`findmnt`); manual selection and filesystem options.
+3. **Disks** — Automatic best-effort layout with btrfs subvolume presets (flat / standard / extended) when btrfs is root; pre-mounted mode if targets are already under `/mnt` (`findmnt`); manual selection and filesystem options. Automatic and manual modes both erase the **entire** selected disk: the manual editor lists existing partitions only as "will be deleted" rows, and free space covers the whole disk minus the partitions you create. Keeping or reusing partitions is not supported; mount existing filesystems under `/mnt` and use pre-mounted mode instead. Starting the install in automatic or manual mode asks for confirmation (preselected: No) before anything is written.
 4. **Disk encryption** — Experimental LUKS on supported automatic layouts; passwords; per-layout options.
 5. **Swap** — Enable/disable, sizing, custom swap.
 6. **Bootloader** — systemd-boot (UEFI only; blocked on legacy BIOS); GRUB (UEFI/BIOS); EFISTUB (UEFI only — direct firmware boot of kernel or UKI); Limine (UEFI/BIOS, `limine.conf` + EFI or BIOS install).

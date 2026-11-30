@@ -73,6 +73,7 @@ pub struct AppState {
     pub disks_selected_device_read_only: Option<bool>,
     // Extended disk configuration
     pub disks_label: Option<String>,
+    /// Only read by the legacy partitioning service; the storage planner always wipes.
     pub disks_wipe: bool,
     pub disks_align: Option<String>,
     pub disks_partitions: Vec<DiskPartitionSpec>,
@@ -122,6 +123,8 @@ pub struct AppState {
     pub disk_encryption_password: String,
     pub disk_encryption_password_confirm: String,
     pub diskenc_reopen_after_info: bool,
+    /// Cleared by close_popup so Esc on the info popup does not leave it armed.
+    pub manualtable_reopen_after_info: bool,
     pub disk_encryption_selected_partition: Option<String>,
 
     // Swap Partition state
@@ -236,6 +239,8 @@ pub struct AppState {
 
     // Load feedback
     pub last_load_missing_sections: Vec<String>,
+    /// Notes about config values that were accepted but changed on load.
+    pub last_load_warnings: Vec<String>,
 
     // Additional Packages state
     pub addpkgs_focus_index: usize, // 0: Add package, 1: Select groups, 2: Continue
@@ -257,6 +262,7 @@ pub struct AppState {
     pub processed_sections: BTreeSet<Screen>,
 
     // Install flow temp state
+    /// Set by answering Yes in WipeConfirm; consumed by the next `start_install`.
     pub pending_wipe_confirm: Option<bool>,
 
     // Live install logging state
@@ -500,6 +506,7 @@ impl AppState {
             disk_encryption_password: String::new(),
             disk_encryption_password_confirm: String::new(),
             diskenc_reopen_after_info: false,
+            manualtable_reopen_after_info: false,
             disk_encryption_selected_partition: None,
 
             swap_focus_index: 0,
@@ -608,6 +615,7 @@ impl AppState {
             config_popup_rows: Vec::new(),
 
             last_load_missing_sections: Vec::new(),
+            last_load_warnings: Vec::new(),
 
             addpkgs_focus_index: 0,
             additional_packages: Vec::new(),

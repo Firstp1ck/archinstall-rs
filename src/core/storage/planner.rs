@@ -234,7 +234,9 @@ impl StoragePlanner {
         let device = PlannedDevice {
             path: device_path,
             label,
-            wipe: state.disks_wipe,
+            // partition_commands always recreates the label, so existing partitions are
+            // destroyed either way; the plan must not claim otherwise.
+            wipe: true,
             partitions,
         };
 
@@ -593,7 +595,9 @@ impl StoragePlanner {
         let device = PlannedDevice {
             path: device_path,
             label,
-            wipe: state.disks_wipe,
+            // partition_commands always recreates the label, so existing partitions are
+            // destroyed either way; the plan must not claim otherwise.
+            wipe: true,
             partitions,
         };
 
@@ -1548,6 +1552,54 @@ mod tests {
             joined.contains("mkfs.btrfs -f /dev/mapper/cryptroot"),
             "{joined}"
         );
+    }
+
+    fn esp_root_specs(state: &mut crate::core::state::AppState) {
+        for (role, fs, start, size, mp) in [
+            ("BOOT", "fat32", "1048576", "1073741824", "/boot"),
+            ("ROOT", "btrfs", "1074790400", "100%", "/"),
+        ] {
+            state
+                .disks_partitions
+                .push(crate::core::types::DiskPartitionSpec {
+                    name: Some("/dev/sda".into()),
+                    role: Some(role.into()),
+                    fs: Some(fs.into()),
+                    start: Some(start.into()),
+                    size: Some(size.into()),
+                    mountpoint: Some(mp.into()),
+                    ..Default::default()
+                });
+        }
+    }
+
+    fn assert_whole_disk_erased(plan: &StoragePlan) {
+        assert!(
+            plan.devices.iter().all(|d| d.wipe),
+            "auto/manual plans recreate the label, so they must report wipe"
+        );
+        let joined = partition_cmds_joined(&plan.partition_commands());
+        assert!(joined.contains("wipefs -a /dev/sda"), "{joined}");
+        assert!(joined.contains("parted -s /dev/sda mklabel"), "{joined}");
+    }
+
+    #[test]
+    fn manual_plan_erases_whole_disk_even_when_wipe_disabled() {
+        let mut state = make_manual_state();
+        state.disks_wipe = false;
+        esp_root_specs(&mut state);
+        let plan = StoragePlanner::compile(&state).expect("should compile");
+        assert_whole_disk_erased(&plan);
+    }
+
+    #[test]
+    fn auto_plan_erases_whole_disk_even_when_wipe_disabled() {
+        let mut state = crate::core::state::AppState::new(true);
+        state.disks_mode_index = 0;
+        state.disks_selected_device = Some("/dev/sda".into());
+        state.disks_wipe = false;
+        let plan = StoragePlanner::compile(&state).expect("should compile");
+        assert_whole_disk_erased(&plan);
     }
 
     #[test]

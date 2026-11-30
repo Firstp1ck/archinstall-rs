@@ -89,8 +89,11 @@ fn finalize_manual_partition(app: &mut AppState) {
 pub(crate) fn handle_enter(app: &mut AppState) -> bool {
     match app.popup_kind {
         Some(PopupKind::Info) => {
+            let reopen_manual_table = app.manualtable_reopen_after_info;
             app.close_popup();
-            if app.addpkgs_reopen_after_info {
+            if reopen_manual_table {
+                app.open_manual_partition_table_for_selected();
+            } else if app.addpkgs_reopen_after_info {
                 app.addpkgs_reopen_after_info = false;
                 app.open_additional_package_input();
             } else if app.hostname_reopen_after_info {
@@ -619,10 +622,27 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
             if let Some(&global_idx) = app.popup_visible_indices.get(app.popup_selected_visible)
                 && let Some(line) = app.popup_items.get(global_idx)
             {
-                let _cols: Vec<&str> = line.split('|').map(|s| s.trim()).collect();
+                let part_name = line
+                    .split('|')
+                    .nth(1)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
                 if global_idx < app.manual_partition_row_meta.len() {
                     let m = &app.manual_partition_row_meta[global_idx];
-                    if m.kind.eq_ignore_ascii_case("free") {
+                    if m.kind.eq_ignore_ascii_case("existing") {
+                        let dev = app.disks_selected_device.clone().unwrap_or_default();
+                        app.close_popup();
+                        app.manualtable_reopen_after_info = true;
+                        app.open_info_popup(format!(
+                            "Manual partitioning replaces the whole disk.\n\n\
+                             Existing partition {part_name} and every other partition on {dev} \
+                             will be deleted when the installation starts; keeping or reusing \
+                             partitions is not supported.\n\n\
+                             Select a free-space row to add partitions to the new layout."
+                        ));
+                        return false;
+                    } else if m.kind.eq_ignore_ascii_case("free") {
                         let used_b = m.free_start.unwrap_or(0);
                         let total_b = m.free_end.unwrap_or(0);
                         app.close_popup();
@@ -865,7 +885,10 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
             if let Some(&global_idx) = app.popup_visible_indices.get(app.popup_selected_visible) {
                 let yes = global_idx == 0;
                 app.close_popup();
-                app.pending_wipe_confirm = Some(yes);
+                if yes {
+                    app.pending_wipe_confirm = Some(true);
+                    app.start_install();
+                }
             }
         }
         Some(PopupKind::DesktopEnvSelect)
@@ -889,28 +912,7 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                 app.open_info_popup(msg);
             }
         }
-        None => {
-            // Special handling: pressing Enter on Install screen should ask wipe confirm
-            if app.current_screen() == crate::core::types::Screen::Install {
-                let dev = app
-                    .disks_selected_device
-                    .clone()
-                    .unwrap_or_else(|| "the selected drive".into());
-                app.popup_kind = Some(PopupKind::WipeConfirm);
-                app.popup_items = vec![
-                    format!("Yes — wipe {} and continue", dev),
-                    "No — cancel".into(),
-                ];
-                app.popup_visible_indices = vec![0, 1];
-                app.popup_selected_visible = 0; // Yes by default
-                app.popup_in_search = false;
-                app.popup_search_query.clear();
-                app.popup_open = true;
-                return false;
-            } else {
-                app.apply_popup_selection();
-            }
-        }
+        None => app.apply_popup_selection(),
     }
     false
 }
@@ -925,6 +927,30 @@ mod tests {
         app.popup_open = true;
         app.custom_input_buffer = input.into();
         handle_enter(app);
+    }
+
+    #[test]
+    fn enter_on_existing_partition_row_explains_whole_disk_erase() {
+        let mut app = AppState::new(true);
+        app.disks_selected_device = Some("/dev/sda".into());
+        app.popup_kind = Some(PopupKind::ManualPartitionTable);
+        app.popup_open = true;
+        app.popup_items = vec!["existing | sda1".into()];
+        app.popup_visible_indices = vec![0];
+        app.popup_selected_visible = 0;
+        app.manual_partition_row_meta = vec![crate::core::types::ManualPartitionRowMeta {
+            kind: "existing".into(),
+            spec_index: None,
+            free_start: None,
+            free_end: None,
+        }];
+        handle_enter(&mut app);
+        assert_eq!(app.popup_kind, Some(PopupKind::Info));
+        let msg = app.popup_items.join("\n");
+        assert!(
+            msg.contains("/dev/sda") && msg.contains("whole disk") && msg.contains("deleted"),
+            "{msg}"
+        );
     }
 
     #[test]

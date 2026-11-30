@@ -25,6 +25,8 @@ pub enum StorageMode {
 pub struct PlannedDevice {
     pub path: String,
     pub label: DiskLabel,
+    /// Always true for planner-built devices: partitioning replaces the whole disk
+    /// (preservation of existing partitions is not supported).
     pub wipe: bool,
     pub partitions: Vec<PlannedPartition>,
 }
