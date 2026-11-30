@@ -402,9 +402,14 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
         }
         Some(PopupKind::HostnameInput) => {
             let value = app.custom_input_buffer.trim().to_string();
-            if !value.is_empty() && !crate::app::AppState::is_ascii_only(&value) {
+            let invalid = if value.is_empty() {
+                None
+            } else {
+                crate::core::identifiers::hostname_error(&value)
+            };
+            if let Some(e) = invalid {
                 app.hostname_reopen_after_info = true;
-                app.open_info_popup("Hostname must contain only ASCII characters".into());
+                app.open_info_popup(e);
             } else {
                 app.hostname_value = value;
                 app.custom_input_buffer.clear();

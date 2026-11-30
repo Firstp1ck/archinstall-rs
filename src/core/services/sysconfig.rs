@@ -39,8 +39,10 @@ impl SysConfigService {
         } else {
             state.timezone_value.clone()
         };
+        // A missing zone would leave a dangling /etc/localtime and the clock in UTC.
         cmds.push(chroot_cmd(&format!(
-            "ln -sf /usr/share/zoneinfo/{timezone} /etc/localtime"
+            "[ -f /usr/share/zoneinfo/{timezone} ] || {{ echo \"ERROR: unknown timezone {timezone}\" >&2; exit 1; }}; \
+             ln -sf /usr/share/zoneinfo/{timezone} /etc/localtime"
         )));
         cmds.push(chroot_cmd("hwclock --systohc"));
 

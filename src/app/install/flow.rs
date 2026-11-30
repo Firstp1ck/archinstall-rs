@@ -704,9 +704,22 @@ impl AppState {
             );
         }
 
-        // Hostname must be non-empty
+        // The hostname, timezone and package names are written into target files and
+        // command lines; a loaded configuration bypasses the input popups.
         if self.hostname_value.trim().is_empty() {
             issues.push("Hostname is not set.".into());
+        } else if let Some(e) = crate::core::identifiers::hostname_error(&self.hostname_value) {
+            issues.push(format!("{e}."));
+        }
+        if !self.timezone_value.trim().is_empty()
+            && let Some(e) = crate::core::identifiers::timezone_error(&self.timezone_value)
+        {
+            issues.push(format!("{e}."));
+        }
+        for name in crate::core::services::system::SystemService::pacstrap_packages(self) {
+            if let Some(e) = crate::core::identifiers::package_name_error(&name) {
+                issues.push(format!("{e}."));
+            }
         }
 
         // Root password must be provided and confirmed
@@ -1590,6 +1603,32 @@ mod tests {
             is_sudo: false,
         });
         state
+    }
+
+    #[test]
+    fn install_gate_rejects_unsafe_names_from_a_loaded_configuration() {
+        let mut state = ready_auto_state();
+        assert!(state.validate_install_requirements().is_none());
+        state.hostname_value = "host;reboot".into();
+        state.timezone_value = "../../etc/passwd".into();
+        state
+            .additional_packages
+            .push(crate::core::types::AdditionalPackage {
+                name: "$(id)".into(),
+                repo: String::new(),
+                version: String::new(),
+                description: String::new(),
+            });
+        let msg = state.validate_install_requirements().expect("blocked");
+        assert!(msg.contains("Hostname must be"), "{msg}");
+        assert!(
+            msg.contains("Timezone '../../etc/passwd' is not a timezone name"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("Package '$(id)' is not a package name"),
+            "{msg}"
+        );
     }
 
     #[test]

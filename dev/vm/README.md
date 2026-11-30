@@ -153,6 +153,7 @@ task owns it and whether it has been validated.
 | `efistub-uki-kernel-hook` | F17: EFISTUB + UKI boots through systemd-stub; after deleting `EFI/BOOT/BOOTX64.EFI`, reinstalling `linux` restores it from the UKI (the pacman hook keeps its `$f`) | fix/misc | validated |
 | `efistub-no-uki` | F20: EFISTUB without UKI; the firmware entry starts the kernel directly (no stub, no loader) with a non-empty root UUID | fix/misc | validated |
 | `user-loaded-edit-password` | F23: the config lists the user without a password; Edit user keeps the name, sets the password and turns sudo on; login works, the account is in wheel and exists once | fix/misc | validated; pre-fix binaries close Edit user after the rename |
+| `hostname-shell-syntax-refused` | F26: a loaded hostname `vmh;reboot` is refused before the disk is touched | fix/misc | validated; pre-fix binaries ask to erase the disk |
 | `credentials-special-chars` | F05, F22: `$(…)`, `` ` ``, `\`, `"`, `'`, `:`, `q`, `/` and spaces in passwords, execution canary | F05, F22 | validated |
 
 ### Writing a scenario

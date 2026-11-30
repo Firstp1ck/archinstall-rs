@@ -1,4 +1,5 @@
 use crate::core::state::AppState;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug)]
 pub struct SystemPlan {
@@ -106,15 +107,12 @@ impl SystemService {
         SystemPlan::new(cmds)
     }
 
-    pub fn build_pacstrap_plan(state: &AppState) -> SystemPlan {
-        let mut cmds: Vec<String> = Vec::new();
-        // TODO(v0.3.0+): Add AUR helper support.
-        // Update DB to use new mirrors (force refresh)
-        cmds.push("pacman -Syy --noconfirm --noprogressbar --color never".into());
-
-        use std::collections::BTreeSet;
+    /// Every package pacstrap installs, from the selections in `state`.
+    ///
+    /// The install gate checks these names before anything runs, because they are joined
+    /// into the pacstrap command line.
+    pub fn pacstrap_packages(state: &AppState) -> BTreeSet<String> {
         let mut package_set: BTreeSet<String> = BTreeSet::new();
-        let mut missing: Vec<String> = Vec::new();
 
         // Essentials
         for p in [
@@ -193,6 +191,19 @@ impl SystemService {
         for ap in state.additional_packages.iter() {
             package_set.insert(ap.name.clone());
         }
+
+        package_set
+    }
+
+    pub fn build_pacstrap_plan(state: &AppState) -> SystemPlan {
+        let mut cmds: Vec<String> = Vec::new();
+        // TODO(v0.3.0+): Add AUR helper support.
+        // Update DB to use new mirrors (force refresh)
+        cmds.push("pacman -Syy --noconfirm --noprogressbar --color never".into());
+
+        let package_set = Self::pacstrap_packages(state);
+        let profile = state.active_profile();
+        let mut missing: Vec<String> = Vec::new();
 
         // Convert to vec for validation
         let packages: Vec<String> = package_set.into_iter().collect();
