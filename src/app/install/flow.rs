@@ -645,6 +645,21 @@ impl AppState {
         let enc = self.current_locale_encoding();
         if kb == "<none>" || lang == "<none>" || enc == "<none>" {
             issues.push("Locales are not fully set (keyboard, language, encoding).".into());
+        } else if let Some(charset) = self.locale_language_to_encoding.get(&lang)
+            && *charset != enc
+        {
+            // locale.gen pairs each locale with one charset, which is what gets generated.
+            let base = lang.split(['.', '@']).next().unwrap_or(&lang);
+            let alternative = self
+                .locale_language_to_encoding
+                .iter()
+                .find(|(l, c)| **c == enc && l.split(['.', '@']).next() == Some(base))
+                .map(|(l, _)| format!(", or choose the locale {l}"))
+                .unwrap_or_default();
+            issues.push(format!(
+                "Locales: {lang} is generated with the {charset} encoding, not {enc}. \
+                 Select the {charset} encoding{alternative}."
+            ));
         }
 
         // Region (mirrors) must be selected
@@ -1603,6 +1618,28 @@ mod tests {
             is_sudo: false,
         });
         state
+    }
+
+    #[test]
+    fn install_gate_rejects_an_encoding_the_locale_is_not_generated_with() {
+        let mut state = ready_auto_state();
+        let (languages, charsets) =
+            crate::app::locales::parse_locale_gen("#en_US.UTF-8 UTF-8  \n#en_US ISO-8859-1  \n");
+        state.locale_language_options = languages;
+        state.locale_language_to_encoding = charsets;
+        state.locale_encoding_options = vec!["ISO-8859-1".into(), "UTF-8".into()];
+        state.locale_language_index = 1; // en_US.UTF-8
+        state.locale_encoding_index = 1; // UTF-8
+        assert!(state.validate_install_requirements().is_none());
+        state.locale_encoding_index = 0;
+        let msg = state.validate_install_requirements().expect("blocked");
+        assert!(
+            msg.contains(
+                "en_US.UTF-8 is generated with the UTF-8 encoding, not ISO-8859-1. Select the \
+                 UTF-8 encoding, or choose the locale en_US."
+            ),
+            "{msg}"
+        );
     }
 
     #[test]

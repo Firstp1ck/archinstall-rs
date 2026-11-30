@@ -154,6 +154,8 @@ task owns it and whether it has been validated.
 | `efistub-no-uki` | F20: EFISTUB without UKI; the firmware entry starts the kernel directly (no stub, no loader) with a non-empty root UUID | fix/misc | validated |
 | `user-loaded-edit-password` | F23: the config lists the user without a password; Edit user keeps the name, sets the password and turns sudo on; login works, the account is in wheel and exists once | fix/misc | validated; pre-fix binaries close Edit user after the rename |
 | `hostname-shell-syntax-refused` | F26: a loaded hostname `vmh;reboot` is refused before the disk is touched | fix/misc | validated; pre-fix binaries ask to erase the disk |
+| `locale-de-utf8` | F27: de_DE.UTF-8 reaches /etc/locale.conf and `locale -a` on the installed system (its login prompt is German) | fix/misc | validated |
+| `locale-encoding-mismatch-refused` | F27: de_DE.UTF-8 with ISO-8859-1 is refused before the disk is touched | fix/misc | validated; pre-fix binaries ask to erase the disk |
 | `credentials-special-chars` | F05, F22: `$(…)`, `` ` ``, `\`, `"`, `'`, `:`, `q`, `/` and spaces in passwords, execution canary | F05, F22 | validated |
 
 ### Writing a scenario

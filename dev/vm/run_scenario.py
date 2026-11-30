@@ -470,7 +470,7 @@ def phase_boot(
         if sc.get("negative_login"):
             negative_login(vm, user, creds["user_password"])
         vm.child.sendline(user)
-        vm.expect(r"[Pp]assword: ", 30, "password prompt")
+        vm.expect(r"[Pp]asswor[dt]: ", 30, "password prompt")
         vm.child.sendline(user_pw)
         idx = vm.expect(
             [r"Login incorrect", r"\$ $", r"\$ \x1b", r"\]\$ "], 60, "user shell after login"
@@ -478,7 +478,7 @@ def phase_boot(
         if idx == 0:
             raise HarnessError(f"login as {user!r} rejected (Login incorrect)")
         vm.child.sendline("su -")
-        vm.expect(r"[Pp]assword: ", 30, "su password prompt")
+        vm.expect(r"[Pp]asswor[dt]: ", 30, "su password prompt")
         vm.child.sendline(creds["root_password"])
         idx = vm.expect(
             [r"Authentication failure", r"# $", r"# \x1b", r"\]# "], 60, "root shell after su"
@@ -517,7 +517,7 @@ def negative_login(vm: Vm, user: str, password: str) -> None:
     anything, for example after a mangled or empty password reached chpasswd.
     """
     vm.child.sendline(user)
-    vm.expect(r"[Pp]assword: ", 30, "password prompt (negative login)")
+    vm.expect(r"[Pp]asswor[dt]: ", 30, "password prompt (negative login)")
     vm.child.sendline(password + "-wrong")
     idx = vm.expect(
         [r"Login incorrect", r"\$ $", r"\$ \x1b", r"\]\$ "], 60, "rejection of a wrong password"

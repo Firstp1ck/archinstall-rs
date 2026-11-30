@@ -1,0 +1,77 @@
+# A non-default locale: de_DE.UTF-8 must be generated and become LANG on the target.
+#
+# Audit F27: the locale list was parsed from every word that starts a line of locale.gen,
+# including its description ("Configuration", "Each", ...). The parser now takes only
+# `<locale> <charset>` entries. This scenario checks a real entry still installs and works.
+#
+# Owner: fix/misc follow-ups (F27). Status: see the README table.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "de_DE.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Manual Partitioning"
+label = "gpt"
+wipe = true
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "systemd-boot"
+
+[system]
+hostname = "vmhlocale"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+base = "baseline-ext4-sdboot"
+description = "de_DE.UTF-8 is generated and set as LANG"
+owner = "fix/misc"
+status = "validated"
+
+[[assert]]
+name = "LANG in /etc/locale.conf"
+cmd = "cat /etc/locale.conf"
+equals = "LANG=de_DE.UTF-8"
+
+[[assert]]
+name = "de_DE.UTF-8 was generated"
+cmd = "locale -a | grep -cx de_DE.utf8"
+equals = "1"
