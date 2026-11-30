@@ -1781,3 +1781,48 @@ fn btrfs_unsafe_root_subvolume_is_rejected_loudly() {
     assert!(joined.contains("OPTS=$("), "{joined}");
     assert!(joined.contains(") || exit 1;"), "{joined}");
 }
+
+fn grub_cmds_with_esp_at(esp_target: &str, uefi: bool) -> String {
+    let mut plan = pre_mounted_plan(None);
+    plan.mounts[1].target = esp_target.into();
+    let mut state = make_state();
+    state.firmware_uefi_override = Some(uefi);
+    state.bootloader_index = 1;
+    ai::core::services::bootloader::BootloaderService::build_plan(&state, "/dev/sda", &plan)
+        .commands
+        .join("\n")
+}
+
+#[test]
+fn grub_uefi_reads_its_config_from_boot_for_any_esp_mountpoint() {
+    for (target, esp) in [("/mnt/boot", "/boot"), ("/mnt/efi", "/efi")] {
+        let joined = grub_cmds_with_esp_at(target, true);
+        assert!(
+            joined.contains(&format!(
+                "grub-install --target=x86_64-efi --efi-directory={esp} --boot-directory=/boot"
+            )),
+            "{target}: {joined}"
+        );
+        assert!(
+            joined.contains("grub-mkconfig -o /boot/grub/grub.cfg"),
+            "{target}: {joined}"
+        );
+        assert!(!joined.contains("/efi/grub/grub.cfg"), "{target}: {joined}");
+    }
+}
+
+#[test]
+fn grub_bios_reads_its_config_from_boot_even_with_an_efi_mount() {
+    for target in ["/mnt/boot", "/mnt/efi"] {
+        let joined = grub_cmds_with_esp_at(target, false);
+        assert!(
+            joined.contains("grub-install --target=i386-pc --boot-directory=/boot /dev/sda"),
+            "{target}: {joined}"
+        );
+        assert!(
+            joined.contains("grub-mkconfig -o /boot/grub/grub.cfg"),
+            "{target}: {joined}"
+        );
+        assert!(!joined.contains("/efi/grub"), "{target}: {joined}");
+    }
+}

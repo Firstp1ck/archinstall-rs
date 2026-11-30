@@ -86,7 +86,7 @@ Logs go to the path printed at startup.
 3. **Disks** — Automatic best-effort layout with btrfs subvolume presets (flat / standard / extended) when btrfs is root (with a standard or extended preset, or a pre-mounted root on a subvolume, systemd-boot, Limine, EFISTUB and the UKI `/etc/kernel/cmdline` get `rootflags=subvol=<root subvolume>`; GRUB's `grub-mkconfig` adds it itself; the default subvolume is not changed); pre-mounted mode if targets are already under `/mnt` (`findmnt`); manual selection and filesystem options. Automatic and manual modes both erase the **entire** selected disk: the manual editor lists existing partitions only as "will be deleted" rows, and free space covers the whole disk minus the partitions you create. Keeping or reusing partitions is not supported; mount existing filesystems under `/mnt` and use pre-mounted mode instead. Starting the install in automatic or manual mode asks for confirmation (preselected: No) before anything is written.
 4. **Disk encryption** — Experimental LUKS on supported automatic layouts; passwords; per-layout options.
 5. **Swap** — Enable/disable, sizing, custom swap.
-6. **Bootloader** — systemd-boot (UEFI only; blocked on legacy BIOS); GRUB (UEFI/BIOS); EFISTUB (UEFI only — direct firmware boot of kernel or UKI); Limine (UEFI/BIOS, `limine.conf` + EFI or BIOS install).
+6. **Bootloader** — systemd-boot (UEFI only; blocked on legacy BIOS); GRUB (UEFI/BIOS); EFISTUB (UEFI only — direct firmware boot of kernel or UKI); Limine (UEFI/BIOS, `limine.conf` + EFI or BIOS install). See [Supported boot layouts](#supported-boot-layouts) for where the ESP may be mounted.
 7. **Unified kernel images** — Toggle UKI when not using GRUB: adds `systemd-ukify`, adjusts mkinitcpio `linux.preset`, writes `/etc/kernel/cmdline`, and switches bootloader entries to `/EFI/Linux/arch-linux.efi` (see [STATUS.md](STATUS.md)).
 8. **System** — Hostname, root password, users, sudo.
 9. **Experience mode** — Desktop, Minimal, Server or Xorg. Only the active mode's selections are installed and enabled:
@@ -101,3 +101,21 @@ Logs go to the path printed at startup.
 12. **Network** — NetworkManager; copy ISO network; manual options. KDE/GNOME paths may prompt for NetworkManager.
 13. **Additional packages** — Extra packages and AUR helper options where applicable.
 14. **Timezone & time sync** — Timezone and NTP-style sync options.
+
+## Supported boot layouts
+
+Automatic mode always mounts the ESP at `/boot`. Manual and pre-mounted modes can also mount it at `/efi`. Kernels and initramfs images always stay in `/boot` on the root filesystem; the installer sets up no XBOOTLDR partition and no hook that copies kernels to the ESP. The install is refused before anything is written when the layout is not supported.
+
+| Bootloader | Firmware | UKI | ESP at `/boot` | ESP at `/efi` |
+| --- | --- | --- | --- | --- |
+| systemd-boot | UEFI | off | supported | refused: entries would name kernels that are not on the ESP |
+| systemd-boot | UEFI | on | supported | supported |
+| GRUB | UEFI | (not used) | supported | supported: `grub-install --efi-directory=/efi --boot-directory=/boot`, config in `/boot/grub/grub.cfg` |
+| GRUB | BIOS | (not used) | supported | supported: config in `/boot/grub/grub.cfg` |
+| EFISTUB | UEFI | off | supported | refused: the firmware loads the kernel from the ESP |
+| EFISTUB | UEFI | on | supported | supported |
+| Limine | UEFI | off | supported | refused: `boot():` paths point at the ESP |
+| Limine | UEFI | on | supported | supported |
+| Limine | BIOS | off | supported | refused: `boot():` paths point at the `/efi` partition |
+
+systemd-boot and EFISTUB are refused on BIOS firmware in every layout. Secure Boot with EFISTUB additionally requires UKI.

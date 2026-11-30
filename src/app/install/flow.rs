@@ -625,6 +625,23 @@ impl AppState {
                     .into(),
             );
         }
+        // systemd-boot and Limine read non-UKI kernels from the ESP, but kernels stay in /boot
+        // on the root filesystem; with the ESP at /efi the entries would name missing files.
+        // No XBOOTLDR partition or kernel-copy hook is set up, so only UKI works there.
+        if matches!(self.bootloader_index, 0 | 3)
+            && !self.uki_enabled
+            && StoragePlanner::layout_esp_chroot_mountpoint(self).as_deref() == Some("/efi")
+        {
+            let name = if self.bootloader_index == 0 {
+                "systemd-boot"
+            } else {
+                "Limine"
+            };
+            issues.push(format!(
+                "{name} without UKI requires the ESP mounted at /boot (kernel files must reside on \
+                 the ESP). Either mount the ESP at /boot, enable Unified Kernel Images, or choose GRUB."
+            ));
+        }
         if self.bootloader_index == 2 && self.is_secure_boot_enabled() && !self.uki_enabled {
             issues.push(
                 "Secure Boot with Efistub (experimental) requires Unified Kernel Images (UKI). \
@@ -1125,6 +1142,92 @@ mod tests {
             1,
             "{msg}"
         );
+    }
+
+    fn manual_uefi_state_with_esp_at(esp: &str, bootloader: usize, uki: bool) -> AppState {
+        let mut state = AppState::new(true);
+        state.disks_mode_index = 1;
+        state.disks_selected_device = Some("/dev/sda".into());
+        state.firmware_uefi_override = Some(true);
+        state.bootloader_index = bootloader;
+        state.uki_enabled = uki;
+        let part = |role: &str, fs: &str, start: &str, size: &str, mp: &str| {
+            crate::core::types::DiskPartitionSpec {
+                name: Some("/dev/sda".into()),
+                role: Some(role.into()),
+                fs: Some(fs.into()),
+                start: Some(start.into()),
+                size: Some(size.into()),
+                mountpoint: Some(mp.into()),
+                encrypt: Some(false),
+                ..Default::default()
+            }
+        };
+        state.disks_partitions = vec![
+            part("EFI", "fat32", "1048576", "1073741824", esp),
+            part("ROOT", "ext4", "1074790400", "100%", "/"),
+        ];
+        state
+    }
+
+    fn esp_layout_issue(state: &AppState) -> Option<String> {
+        state
+            .validate_install_requirements()
+            .unwrap_or_default()
+            .lines()
+            .find(|l| l.contains("requires the ESP mounted at /boot"))
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn non_uki_sdboot_and_limine_are_rejected_with_esp_at_efi() {
+        for (bootloader, name) in [(0, "systemd-boot"), (3, "Limine")] {
+            let issue = esp_layout_issue(&manual_uefi_state_with_esp_at("/efi", bootloader, false))
+                .unwrap_or_else(|| panic!("{name} without UKI at /efi must be rejected"));
+            assert!(issue.contains(&format!("{name} without UKI")), "{issue}");
+            assert!(issue.contains("enable Unified Kernel Images"), "{issue}");
+        }
+    }
+
+    #[test]
+    fn esp_at_efi_stays_allowed_for_uki_and_grub_and_esp_at_boot_for_all() {
+        for bootloader in [0, 3] {
+            let state = manual_uefi_state_with_esp_at("/efi", bootloader, true);
+            assert_eq!(
+                esp_layout_issue(&state),
+                None,
+                "bootloader {bootloader} with UKI"
+            );
+        }
+        let grub = manual_uefi_state_with_esp_at("/efi", 1, false);
+        assert_eq!(esp_layout_issue(&grub), None);
+        for bootloader in [0, 1, 2, 3] {
+            let state = manual_uefi_state_with_esp_at("/boot", bootloader, false);
+            assert_eq!(
+                esp_layout_issue(&state),
+                None,
+                "bootloader {bootloader} at /boot"
+            );
+        }
+        // The EFISTUB guard is unchanged.
+        let efistub = esp_layout_issue(&manual_uefi_state_with_esp_at("/efi", 2, false))
+            .expect("EFISTUB without UKI at /efi");
+        assert!(
+            efistub.contains("Efistub (experimental) without UKI"),
+            "{efistub}"
+        );
+    }
+
+    #[test]
+    fn esp_layout_rejection_blocks_install_before_any_section() {
+        let mut state = manual_uefi_state_with_esp_at("/efi", 0, false);
+        state.hostname_value = "host".into();
+        state.root_password = "rootpw".into();
+        state.root_password_confirm = "rootpw".into();
+        assert!(matches!(
+            state.install_gate(false),
+            super::InstallGate::Blocked(ref msg) if msg.contains("systemd-boot without UKI")
+        ));
     }
 
     fn ready_auto_state() -> AppState {

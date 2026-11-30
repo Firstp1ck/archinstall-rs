@@ -4,6 +4,9 @@ use std::process::Command;
 
 /// Target-side script that copies EFISTUB kernels to the ESP and rewrites `startup.nsh`;
 /// run once at install time and by the `99-efistub-direct` pacman hook.
+/// `--boot-directory` for every `grub-install`; grub.cfg is written to `<dir>/grub/grub.cfg`.
+const GRUB_BOOT_DIR: &str = "/boot";
+
 pub const EFISTUB_REFRESH_HELPER: &str = "/usr/local/sbin/archinstall-efistub-refresh";
 
 #[derive(Clone, Debug)]
@@ -512,13 +515,16 @@ HOOK_EOF"
             }
             // 1: grub
             1 => {
+                // GRUB's modules and grub.cfg live in /boot/grub on the root filesystem next to the
+                // kernels, whatever the ESP mountpoint: grub-install's prefix and grub-mkconfig's
+                // output must name the same directory, or GRUB stops at its prompt.
                 if state.is_uefi() {
                     cmds.push(chroot_cmd(&format!(
-                        "grub-install --target=x86_64-efi --efi-directory={esp} --bootloader-id=GRUB"
+                        "grub-install --target=x86_64-efi --efi-directory={esp} --boot-directory={GRUB_BOOT_DIR} --bootloader-id=GRUB"
                     )));
                 } else {
                     cmds.push(chroot_cmd(&format!(
-                        "grub-install --target=i386-pc {device}"
+                        "grub-install --target=i386-pc --boot-directory={GRUB_BOOT_DIR} {device}"
                     )));
                 }
 
@@ -529,7 +535,9 @@ HOOK_EOF"
                          sed -i \"s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\\\"$OPTS\\\"|\" /etc/default/grub")
                     ));
                 }
-                cmds.push(chroot_cmd(&format!("grub-mkconfig -o {esp}/grub/grub.cfg")));
+                cmds.push(chroot_cmd(&format!(
+                    "grub-mkconfig -o {GRUB_BOOT_DIR}/grub/grub.cfg"
+                )));
             }
             // 2: EFISTUB — direct kernel boot via firmware
             2 => {
