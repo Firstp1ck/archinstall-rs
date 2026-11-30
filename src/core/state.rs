@@ -5,8 +5,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use crate::common::{InstallLogMsg, InstallOutcome};
 use crate::core::types::{
-    AdditionalPackage, CustomRepo, DiskPartitionSpec, Focus, InstallClickTarget, MenuEntry,
-    NetworkInterfaceConfig, PopupKind, Screen, UserAccount,
+    AdditionalPackage, CustomRepo, DiskPartitionSpec, Focus, InfoReopen, InstallClickTarget,
+    MenuEntry, NetworkInterfaceConfig, PopupKind, Screen, UserAccount,
 };
 
 pub struct AppState {
@@ -122,9 +122,8 @@ pub struct AppState {
     pub disk_encryption_type_index: usize, // 0: None, 1: LUKS
     pub disk_encryption_password: String,
     pub disk_encryption_password_confirm: String,
-    pub diskenc_reopen_after_info: bool,
-    /// Cleared by close_popup so Esc on the info popup does not leave it armed.
-    pub manualtable_reopen_after_info: bool,
+    /// Input popup that Enter on the open Info popup returns to; any other close clears it.
+    pub info_reopen: Option<InfoReopen>,
     pub disk_encryption_selected_partition: Option<String>,
 
     // Swap Partition state
@@ -174,9 +173,6 @@ pub struct AppState {
     pub network_draft_ip_cidr: String,
     pub network_draft_gateway: String,
     pub network_draft_dns: String,
-    pub network_reopen_after_info_ip: bool,
-    pub network_reopen_after_info_gateway: bool,
-    pub network_reopen_after_info_dns: bool,
 
     // Experience Mode state
     pub experience_focus_index: usize, // 0..=3 items + 4 Continue
@@ -209,7 +205,6 @@ pub struct AppState {
     // Hostname state
     pub hostname_focus_index: usize, // 0 input, 1 Continue
     pub hostname_value: String,
-    pub hostname_reopen_after_info: bool,
 
     // Timezone state
     pub timezone_focus_index: usize, // 0: select, 1: Continue
@@ -224,7 +219,6 @@ pub struct AppState {
     pub root_password: String,
     pub root_password_confirm: String,
     pub root_password_hash: Option<String>,
-    pub rootpass_reopen_after_info: bool,
 
     // User Account state
     pub user_focus_index: usize, // 0: Add user, 1: Continue
@@ -237,10 +231,6 @@ pub struct AppState {
     /// Set while Edit user walks through the password and sudo popups: the final step then
     /// updates this account instead of adding a new one.
     pub user_edit_index: Option<usize>,
-    pub username_reopen_after_info: bool,
-    pub userpw_empty_reopen_after_info: bool,
-    pub userpass_reopen_after_info: bool,
-    pub useredit_reopen_after_info: bool,
 
     // Configuration screen state
     pub config_focus_index: usize, // 0: Save, 1: Load, 2: Continue
@@ -256,7 +246,6 @@ pub struct AppState {
     pub addpkgs_focus_index: usize, // 0: Add package, 1: Select groups, 2: Continue
     pub additional_packages: Vec<AdditionalPackage>,
     pub addpkgs_selected_index: usize, // highlighted row in the package list (↑/↓, j/k)
-    pub addpkgs_reopen_after_info: bool,
     // Additional Packages: groups
     pub addpkgs_group_focus: bool, // focus within groups vs main
     pub addpkgs_group_names: Vec<String>,
@@ -516,8 +505,7 @@ impl AppState {
             disk_encryption_type_index: 0,
             disk_encryption_password: String::new(),
             disk_encryption_password_confirm: String::new(),
-            diskenc_reopen_after_info: false,
-            manualtable_reopen_after_info: false,
+            info_reopen: None,
             disk_encryption_selected_partition: None,
 
             swap_focus_index: 0,
@@ -556,9 +544,6 @@ impl AppState {
             network_draft_ip_cidr: String::new(),
             network_draft_gateway: String::new(),
             network_draft_dns: String::new(),
-            network_reopen_after_info_ip: false,
-            network_reopen_after_info_gateway: false,
-            network_reopen_after_info_dns: false,
 
             experience_focus_index: 0,
             experience_mode_index: 0,
@@ -598,7 +583,6 @@ impl AppState {
 
             hostname_focus_index: 0,
             hostname_value: "Archlinux".into(),
-            hostname_reopen_after_info: false,
 
             timezone_focus_index: 0,
             timezone_value: "Europe/London".into(),
@@ -610,7 +594,6 @@ impl AppState {
             root_password: String::new(),
             root_password_confirm: String::new(),
             root_password_hash: None,
-            rootpass_reopen_after_info: false,
 
             user_focus_index: 0,
             users: Vec::new(),
@@ -620,10 +603,6 @@ impl AppState {
             draft_user_password_confirm: String::new(),
             draft_user_is_sudo: false,
             user_edit_index: None,
-            userpw_empty_reopen_after_info: false,
-            username_reopen_after_info: false,
-            userpass_reopen_after_info: false,
-            useredit_reopen_after_info: false,
 
             config_focus_index: 0,
             config_preset_rows: Vec::new(),
@@ -635,7 +614,6 @@ impl AppState {
             addpkgs_focus_index: 0,
             additional_packages: Vec::new(),
             addpkgs_selected_index: 0,
-            addpkgs_reopen_after_info: false,
             addpkgs_group_focus: false,
             addpkgs_group_names: vec![
                 "Terminals".into(),

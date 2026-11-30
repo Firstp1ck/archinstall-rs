@@ -37,6 +37,24 @@ pub enum InstallClickTarget {
     InstallButton,
 }
 
+/// The input popup an Info popup returns to when it is confirmed with Enter, after the
+/// Info popup reported a problem with what was entered there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InfoReopen {
+    ManualPartitionTable,
+    AdditionalPackage,
+    Hostname,
+    Username,
+    UserEditUsername,
+    NetworkIp,
+    NetworkGateway,
+    NetworkDns,
+    UserPassword,
+    UserPasswordConfirm,
+    RootPasswordConfirm,
+    DiskEncryptionPassword,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PopupKind {
     KeyboardLayout,

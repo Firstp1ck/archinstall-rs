@@ -1,4 +1,5 @@
 use crate::app::{AppState, PopupKind};
+use crate::core::types::InfoReopen;
 
 fn finalize_manual_partition(app: &mut AppState) {
     // Compute size in bytes from stored selection (preferred) or current input
@@ -91,49 +92,34 @@ fn finalize_manual_partition(app: &mut AppState) {
 pub(crate) fn handle_enter(app: &mut AppState) -> bool {
     match app.popup_kind {
         Some(PopupKind::Info) => {
-            let reopen_manual_table = app.manualtable_reopen_after_info;
+            let reopen = app.info_reopen.take();
             app.close_popup();
-            if reopen_manual_table {
-                app.open_manual_partition_table_for_selected();
-            } else if app.addpkgs_reopen_after_info {
-                app.addpkgs_reopen_after_info = false;
-                app.open_additional_package_input();
-            } else if app.hostname_reopen_after_info {
-                app.hostname_reopen_after_info = false;
-                app.open_hostname_input();
-            } else if app.username_reopen_after_info {
-                app.username_reopen_after_info = false;
-                app.open_user_username_input();
-            } else if app.useredit_reopen_after_info {
-                app.useredit_reopen_after_info = false;
-                app.popup_kind = Some(PopupKind::UserEditUsername);
-                app.popup_open = true;
-                app.popup_items.clear();
-                app.popup_visible_indices.clear();
-                app.popup_selected_visible = 0;
-                app.popup_in_search = false;
-                app.popup_search_query.clear();
-            } else if app.network_reopen_after_info_ip {
-                app.network_reopen_after_info_ip = false;
-                app.open_network_ip_input();
-            } else if app.network_reopen_after_info_gateway {
-                app.network_reopen_after_info_gateway = false;
-                app.open_network_gateway_input();
-            } else if app.network_reopen_after_info_dns {
-                app.network_reopen_after_info_dns = false;
-                app.open_network_dns_input();
-            } else if app.userpw_empty_reopen_after_info {
-                app.userpw_empty_reopen_after_info = false;
-                app.open_user_password_input();
-            } else if app.userpass_reopen_after_info {
-                app.userpass_reopen_after_info = false;
-                app.open_user_password_confirm_input();
-            } else if app.rootpass_reopen_after_info {
-                app.rootpass_reopen_after_info = false;
-                app.open_root_password_confirm_input();
-            } else if app.diskenc_reopen_after_info {
-                app.diskenc_reopen_after_info = false;
-                app.open_disk_encryption_password_input();
+            match reopen {
+                None => {}
+                Some(InfoReopen::ManualPartitionTable) => {
+                    app.open_manual_partition_table_for_selected()
+                }
+                Some(InfoReopen::AdditionalPackage) => app.open_additional_package_input(),
+                Some(InfoReopen::Hostname) => app.open_hostname_input(),
+                Some(InfoReopen::Username) => app.open_user_username_input(),
+                Some(InfoReopen::UserEditUsername) => {
+                    app.popup_kind = Some(PopupKind::UserEditUsername);
+                    app.popup_open = true;
+                    app.popup_items.clear();
+                    app.popup_visible_indices.clear();
+                    app.popup_selected_visible = 0;
+                    app.popup_in_search = false;
+                    app.popup_search_query.clear();
+                }
+                Some(InfoReopen::NetworkIp) => app.open_network_ip_input(),
+                Some(InfoReopen::NetworkGateway) => app.open_network_gateway_input(),
+                Some(InfoReopen::NetworkDns) => app.open_network_dns_input(),
+                Some(InfoReopen::UserPassword) => app.open_user_password_input(),
+                Some(InfoReopen::UserPasswordConfirm) => app.open_user_password_confirm_input(),
+                Some(InfoReopen::RootPasswordConfirm) => app.open_root_password_confirm_input(),
+                Some(InfoReopen::DiskEncryptionPassword) => {
+                    app.open_disk_encryption_password_input()
+                }
             }
             return false;
         }
@@ -212,7 +198,7 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
             app.custom_input_buffer.clear();
             match crate::core::network_input::parse_ipv4_cidr(&val) {
                 Err(e) => {
-                    app.network_reopen_after_info_ip = true;
+                    app.info_reopen = Some(InfoReopen::NetworkIp);
                     app.open_info_popup(e);
                 }
                 Ok((addr, prefix)) => {
@@ -230,7 +216,7 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                     crate::core::network_input::gateway_error(&val, addr, prefix)
                 });
             if let Some(e) = error {
-                app.network_reopen_after_info_gateway = true;
+                app.info_reopen = Some(InfoReopen::NetworkGateway);
                 app.open_info_popup(e);
             } else {
                 app.network_draft_gateway = val;
@@ -243,7 +229,7 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
             app.custom_input_buffer.clear();
             match crate::core::network_input::parse_dns_list(&val) {
                 Err(e) => {
-                    app.network_reopen_after_info_dns = true;
+                    app.info_reopen = Some(InfoReopen::NetworkDns);
                     app.open_info_popup(e);
                 }
                 Ok(servers) => {
@@ -320,7 +306,7 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                     .or_else(|| duplicate_username_error(app, &value, Some(index)))
             };
             if let Some(e) = invalid {
-                app.useredit_reopen_after_info = true;
+                app.info_reopen = Some(InfoReopen::UserEditUsername);
                 app.open_info_popup(e);
             } else if index < app.users.len() {
                 app.users[index].username = value.clone();
@@ -357,7 +343,7 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                 crate::core::identifiers::hostname_error(&value)
             };
             if let Some(e) = invalid {
-                app.hostname_reopen_after_info = true;
+                app.info_reopen = Some(InfoReopen::Hostname);
                 app.open_info_popup(e);
             } else {
                 app.hostname_value = value;
@@ -370,7 +356,7 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
             if !name.is_empty() {
                 if let Some((repo, pkg_name, version, description)) = app.validate_package(&name) {
                     if let Some(reason) = app.check_additional_pkg_conflicts(&pkg_name) {
-                        app.addpkgs_reopen_after_info = true;
+                        app.info_reopen = Some(InfoReopen::AdditionalPackage);
                         app.open_info_popup(format!("Package '{pkg_name}' not added: {reason}."));
                         app.custom_input_buffer.clear();
                         return false;
@@ -384,7 +370,7 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                     app.addpkgs_selected_index = app.additional_packages.len().saturating_sub(1);
                     app.info_message.clear();
                 } else {
-                    app.addpkgs_reopen_after_info = true;
+                    app.info_reopen = Some(InfoReopen::AdditionalPackage);
                     app.open_info_popup("Package does not exist".into());
                 }
             }
@@ -452,7 +438,7 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
             app.root_password_confirm = app.custom_input_buffer.clone();
             app.custom_input_buffer.clear();
             if app.root_password != app.root_password_confirm {
-                app.rootpass_reopen_after_info = true;
+                app.info_reopen = Some(InfoReopen::RootPasswordConfirm);
                 app.open_info_popup("Root passwords do not match".into());
             } else if let Some(e) = crate::core::credentials::password_error(&app.root_password) {
                 app.root_password.clear();
@@ -472,7 +458,7 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                     .or_else(|| duplicate_username_error(app, &value, None))
             };
             if let Some(e) = invalid {
-                app.username_reopen_after_info = true;
+                app.info_reopen = Some(InfoReopen::Username);
                 app.open_info_popup(e);
             } else {
                 app.draft_user_username = value;
@@ -489,7 +475,7 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
             app.close_popup();
             if app.draft_user_password.is_empty() {
                 // useradd leaves such an account locked: it could not log in or use sudo.
-                app.userpw_empty_reopen_after_info = true;
+                app.info_reopen = Some(InfoReopen::UserPassword);
                 app.open_info_popup("User password must not be empty".into());
             } else {
                 app.open_user_password_confirm_input();
@@ -499,7 +485,7 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
             app.draft_user_password_confirm = app.custom_input_buffer.clone();
             app.custom_input_buffer.clear();
             if app.draft_user_password != app.draft_user_password_confirm {
-                app.userpass_reopen_after_info = true;
+                app.info_reopen = Some(InfoReopen::UserPasswordConfirm);
                 app.open_info_popup("User passwords do not match".into());
             } else if let Some(e) =
                 crate::core::credentials::password_error(&app.draft_user_password)
@@ -609,7 +595,7 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                     if m.kind.eq_ignore_ascii_case("existing") {
                         let dev = app.disks_selected_device.clone().unwrap_or_default();
                         app.close_popup();
-                        app.manualtable_reopen_after_info = true;
+                        app.info_reopen = Some(InfoReopen::ManualPartitionTable);
                         app.open_info_popup(format!(
                             "Manual partitioning replaces the whole disk.\n\n\
                              Existing partition {part_name} and every other partition on {dev} \
@@ -770,7 +756,7 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
         }
         Some(PopupKind::DiskEncryptionPassword) => {
             if app.custom_input_buffer.is_empty() {
-                app.diskenc_reopen_after_info = true;
+                app.info_reopen = Some(InfoReopen::DiskEncryptionPassword);
                 app.open_info_popup("Disk encryption passphrase cannot be empty".into());
             } else {
                 app.disk_encryption_password = app.custom_input_buffer.clone();
@@ -784,7 +770,7 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
         {
             // Confirming nothing would close the popup as a silent "match".
             app.custom_input_buffer.clear();
-            app.diskenc_reopen_after_info = true;
+            app.info_reopen = Some(InfoReopen::DiskEncryptionPassword);
             app.open_info_popup("Disk encryption passphrase cannot be empty".into());
         }
         Some(PopupKind::DiskEncryptionPasswordConfirm) => {
@@ -794,7 +780,7 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                 // Keeping the first entry would leave an unconfirmed passphrase in state.
                 app.disk_encryption_password.clear();
                 app.disk_encryption_password_confirm.clear();
-                app.diskenc_reopen_after_info = true;
+                app.info_reopen = Some(InfoReopen::DiskEncryptionPassword);
                 app.open_info_popup(
                     "Disk encryption passwords do not match. Enter the passphrase again.".into(),
                 );
@@ -1042,6 +1028,29 @@ mod tests {
     }
 
     #[test]
+    fn esc_on_an_error_popup_does_not_reopen_its_input_later() {
+        let mut app = AppState::new(true);
+        submit(&mut app, PopupKind::HostnameInput, "bad host");
+        assert_eq!(app.popup_kind, Some(PopupKind::Info));
+        crate::input::popup::handle_popup_keys(&mut app, crossterm::event::KeyCode::Esc);
+        assert!(!app.popup_open);
+
+        // An unrelated notice confirmed later must not bring the hostname input back.
+        app.open_info_popup("Saved.".into());
+        handle_enter(&mut app);
+        assert!(!app.popup_open, "reopened {:?}", app.popup_kind);
+    }
+
+    #[test]
+    fn enter_on_an_error_popup_returns_to_its_input() {
+        let mut app = AppState::new(true);
+        submit(&mut app, PopupKind::HostnameInput, "bad host");
+        handle_enter(&mut app);
+        assert_eq!(app.popup_kind, Some(PopupKind::HostnameInput));
+        assert_eq!(app.info_reopen, None);
+    }
+
+    #[test]
     fn matching_disk_encryption_confirmation_is_kept() {
         let mut app = AppState::new(true);
         app.disk_encryption_type_index = 1;
@@ -1049,7 +1058,7 @@ mod tests {
         submit(&mut app, PopupKind::DiskEncryptionPasswordConfirm, "same");
         assert_eq!(app.disk_encryption_password, "same");
         assert_eq!(app.disk_encryption_password_confirm, "same");
-        assert!(!app.diskenc_reopen_after_info);
+        assert_eq!(app.info_reopen, None);
     }
 
     #[test]
