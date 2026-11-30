@@ -1,5 +1,5 @@
 use crate::app::{AppState, Focus, Screen};
-use crate::core::storage::planner::StoragePlanner;
+use crate::core::storage::planner::{StoragePlanner, luks_credentials_error};
 
 pub(crate) fn move_disks_up(app: &mut AppState) {
     if app.current_screen() == Screen::Disks && app.focus == Focus::Content {
@@ -81,17 +81,23 @@ pub(crate) fn handle_enter_disks(app: &mut AppState) {
             app.open_btrfs_subvolume_preset_popup();
         }
     } else if app.disks_focus_index == 4 {
-        // Validate storage plan before advancing from the Disks screen
-        if (app.disks_mode_index == 1 || app.disks_mode_index == 2)
-            && let Err(errors) = StoragePlanner::compile(app)
-        {
-            let msg = errors
-                .iter()
-                .map(|e| e.message.as_str())
-                .collect::<Vec<_>>()
-                .join("\n- ");
-            app.open_info_popup(format!("Partition layout issues:\n- {msg}"));
-            return;
+        // Validate storage plan before advancing from the Disks screen. The LUKS passphrase
+        // is entered on the later Disk Encryption screen, so it must not block this step.
+        if app.disks_mode_index == 1 || app.disks_mode_index == 2 {
+            let luks_issue = luks_credentials_error(app);
+            let layout_errors: Vec<String> = match StoragePlanner::compile(app) {
+                Ok(_) => Vec::new(),
+                Err(errors) => errors
+                    .into_iter()
+                    .filter(|e| Some(e) != luks_issue.as_ref())
+                    .map(|e| e.message)
+                    .collect(),
+            };
+            if !layout_errors.is_empty() {
+                let msg = layout_errors.join("\n- ");
+                app.open_info_popup(format!("Partition layout issues:\n- {msg}"));
+                return;
+            }
         }
         super::common::advance(app);
     }

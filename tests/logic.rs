@@ -4,6 +4,11 @@ fn make_state() -> ai::app::AppState {
     ai::app::AppState::new(true)
 }
 
+fn set_luks_passphrase(state: &mut ai::app::AppState) {
+    state.disk_encryption_password = "test-pass".into();
+    state.disk_encryption_password_confirm = "test-pass".into();
+}
+
 #[test]
 fn utils_redact_chpasswd_and_cryptsetup() {
     // chpasswd preserves username, redacts password
@@ -162,6 +167,7 @@ fn sysconfig_luks_uses_mkinitcpio_warning_guard() {
     let mut state = make_state();
     state.disks_selected_device = Some("/dev/sda".into());
     state.disk_encryption_type_index = 1; // LUKS
+    set_luks_passphrase(&mut state);
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
         .expect("luks auto plan should compile");
     let plan = ai::core::services::sysconfig::SysConfigService::build_plan(&state, &storage_plan);
@@ -393,6 +399,7 @@ fn bootloader_systemd_boot_luks_adds_rd_luks_name() {
     let mut state = make_state();
     state.disks_selected_device = Some("/dev/sda".into());
     state.disk_encryption_type_index = 1; // LUKS
+    set_luks_passphrase(&mut state);
     let device = "/dev/sda";
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
         .expect("luks plan should compile");
@@ -419,6 +426,7 @@ fn bootloader_grub_luks_injects_cmdline() {
     let mut state = make_state();
     state.disks_selected_device = Some("/dev/sda".into());
     state.disk_encryption_type_index = 1; // LUKS
+    set_luks_passphrase(&mut state);
     state.bootloader_index = 1; // GRUB
     let device = "/dev/sda";
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
@@ -488,6 +496,7 @@ fn bootloader_efistub_luks_uses_shared_cmdline() {
     let mut state = make_state();
     state.disks_selected_device = Some("/dev/sda".into());
     state.disk_encryption_type_index = 1; // LUKS
+    set_luks_passphrase(&mut state);
     state.bootloader_index = 2; // EFISTUB
     let device = "/dev/sda";
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
@@ -631,6 +640,7 @@ fn bootloader_limine_luks_cmdline() {
     state.firmware_uefi_override = Some(true);
     state.disks_selected_device = Some("/dev/sda".into());
     state.disk_encryption_type_index = 1; // LUKS
+    set_luks_passphrase(&mut state);
     state.bootloader_index = 3;
     let device = "/dev/sda";
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)

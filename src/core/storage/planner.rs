@@ -5,18 +5,29 @@ pub struct StoragePlanner;
 
 impl StoragePlanner {
     pub fn compile(state: &AppState) -> Result<StoragePlan, Vec<ValidationError>> {
-        let plan = match state.disks_mode_index {
-            0 => Self::compile_automatic(state)?,
-            1 => Self::compile_manual(state)?,
-            _ => Self::compile_pre_mounted(state)?,
+        // Checked up front but reported together with layout errors, so a missing
+        // passphrase does not hide other problems on screens that show this result.
+        let credentials_error = luks_credentials_error(state);
+        let compiled = match state.disks_mode_index {
+            0 => Self::compile_automatic(state),
+            1 => Self::compile_manual(state),
+            _ => Self::compile_pre_mounted(state),
         };
 
-        let errors = plan.validate();
-        if !errors.is_empty() {
-            return Err(errors);
+        let (plan, mut errors) = match compiled {
+            Ok(plan) => {
+                let errors = plan.validate();
+                (Some(plan), errors)
+            }
+            Err(errors) => (None, errors),
+        };
+        if let Some(e) = credentials_error {
+            errors.insert(0, e);
         }
-
-        Ok(plan)
+        match plan {
+            Some(plan) if errors.is_empty() => Ok(plan),
+            _ => Err(errors),
+        }
     }
 
     fn compile_automatic(state: &AppState) -> Result<StoragePlan, Vec<ValidationError>> {
@@ -118,15 +129,10 @@ impl StoragePlanner {
         };
 
         let encryption = if luks {
-            let pw = if state.disk_encryption_password.is_empty() {
-                None
-            } else {
-                Some(state.disk_encryption_password.clone())
-            };
             Some(EncryptionSpec {
                 method: EncryptionMethod::Luks2,
                 mapper_name: "cryptroot".into(),
-                passphrase: pw,
+                passphrase: state.disk_encryption_password.clone(),
             })
         } else {
             None
@@ -425,15 +431,10 @@ impl StoragePlanner {
                     PartitionRole::Home => "crypthome",
                     _ => "cryptdev",
                 };
-                let pw = if state.disk_encryption_password.is_empty() {
-                    None
-                } else {
-                    Some(state.disk_encryption_password.clone())
-                };
                 Some(EncryptionSpec {
                     method: EncryptionMethod::Luks2,
                     mapper_name: mapper.into(),
-                    passphrase: pw,
+                    passphrase: state.disk_encryption_password.clone(),
                 })
             } else {
                 None
@@ -728,11 +729,81 @@ fn collect_findmnt_mounts(fs_array: &[serde_json::Value], mounts: &mut Vec<Plann
     }
 }
 
+/// Whether the current selection would encrypt any partition with LUKS.
+///
+/// Mirrors the planner: automatic mode uses the Disk Encryption type, manual mode the
+/// per-partition `encrypt` flag of specs on the selected disk; pre-mounted never encrypts.
+pub fn luks_requested(state: &AppState) -> bool {
+    match state.disks_mode_index {
+        0 => state.disk_encryption_type_index == 1,
+        1 => state.disks_partitions.iter().any(|spec| {
+            spec.encrypt.unwrap_or(false)
+                && match (&spec.name, &state.disks_selected_device) {
+                    (Some(spec_device), Some(selected)) => spec_device == selected,
+                    _ => true,
+                }
+        }),
+        _ => false,
+    }
+}
+
+/// Credential problem that blocks a LUKS install, if any.
+///
+/// Configs never store the passphrase, so after a config load this reports it as missing
+/// until the user re-enters it.
+pub fn luks_credentials_error(state: &AppState) -> Option<ValidationError> {
+    if !luks_requested(state) {
+        return None;
+    }
+    // The Disk Encryption screen only accepts input in automatic mode, so pointing a
+    // manual-mode user there would send them to a screen they cannot use.
+    let message = if state.disks_mode_index == 1 && state.disk_encryption_password.is_empty() {
+        "Manual partitions marked for encryption need a LUKS passphrase, but manual mode \
+         cannot set one yet. Remove the encrypt flag or use automatic partitioning."
+    } else if state.disk_encryption_password.is_empty() {
+        "LUKS passphrase is not set. Enter and confirm it on the Disk Encryption screen \
+         (configs never store it, so re-enter it after loading a config)."
+    } else if state.disk_encryption_password != state.disk_encryption_password_confirm {
+        "LUKS passphrase is not confirmed (confirmation is empty or does not match). \
+         Re-enter it on the Disk Encryption screen."
+    } else {
+        return None;
+    };
+    Some(ValidationError {
+        message: message.into(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use crate::common::install_cmd::InstallCmd;
+
+    fn assert_structured_luks_format(cmd: &InstallCmd, expected_device: &str) {
+        match cmd {
+            InstallCmd::CryptsetupLuksFormat { device, passphrase } => {
+                assert_eq!(device, expected_device);
+                assert!(!passphrase.is_empty());
+            }
+            other => panic!("expected stdin luksFormat, got {}", other.for_log()),
+        }
+    }
+
+    fn assert_structured_luks_open(cmd: &InstallCmd, expected_device: &str, expected_mapper: &str) {
+        match cmd {
+            InstallCmd::CryptsetupOpen {
+                device,
+                mapper,
+                passphrase,
+            } => {
+                assert_eq!(device, expected_device);
+                assert_eq!(mapper, expected_mapper);
+                assert!(!passphrase.is_empty());
+            }
+            other => panic!("expected stdin cryptsetup open, got {}", other.for_log()),
+        }
+    }
 
     fn partition_cmds_joined(cmds: &[InstallCmd]) -> String {
         cmds.iter()
@@ -802,7 +873,7 @@ mod tests {
             Some(EncryptionSpec {
                 method: EncryptionMethod::Luks2,
                 mapper_name: "cryptroot".into(),
-                passphrase: None,
+                passphrase: "test-pass".into(),
             })
         } else {
             None
@@ -907,7 +978,7 @@ mod tests {
             Some(EncryptionSpec {
                 method: EncryptionMethod::Luks2,
                 mapper_name: "cryptroot".into(),
-                passphrase: None,
+                passphrase: "test-pass".into(),
             })
         } else {
             None
@@ -1007,15 +1078,9 @@ mod tests {
             cmds[10].for_log(),
             "modprobe -q dm_crypt 2>/dev/null || modprobe -q dm-crypt 2>/dev/null || true"
         );
-        assert_eq!(
-            cmds[11].for_log(),
-            format!("cryptsetup luksFormat --type luks2 -q {device}3")
-        );
+        assert_structured_luks_format(&cmds[11], "/dev/sda3");
         assert_eq!(cmds[12].for_log(), "udevadm settle");
-        assert_eq!(
-            cmds[13].for_log(),
-            format!("cryptsetup open --type luks {device}3 cryptroot")
-        );
+        assert_structured_luks_open(&cmds[13], "/dev/sda3", "cryptroot");
         assert_eq!(cmds[14].for_log(), "mkfs.btrfs -f /dev/mapper/cryptroot");
     }
 
@@ -1086,15 +1151,9 @@ mod tests {
             cmds[9].for_log(),
             "modprobe -q dm_crypt 2>/dev/null || modprobe -q dm-crypt 2>/dev/null || true"
         );
-        assert_eq!(
-            cmds[10].for_log(),
-            format!("cryptsetup luksFormat --type luks2 -q {device}3")
-        );
+        assert_structured_luks_format(&cmds[10], "/dev/sda3");
         assert_eq!(cmds[11].for_log(), "udevadm settle");
-        assert_eq!(
-            cmds[12].for_log(),
-            format!("cryptsetup open --type luks {device}3 cryptroot")
-        );
+        assert_structured_luks_open(&cmds[12], "/dev/sda3", "cryptroot");
         assert_eq!(cmds[13].for_log(), "mkfs.btrfs -f /dev/mapper/cryptroot");
     }
 
@@ -1428,6 +1487,8 @@ mod tests {
     #[test]
     fn test_manual_root_with_encryption() {
         let mut state = make_manual_state();
+        state.disk_encryption_password = "test-pass".into();
+        state.disk_encryption_password_confirm = "test-pass".into();
         state
             .disks_partitions
             .push(crate::core::types::DiskPartitionSpec {
@@ -1793,6 +1854,8 @@ mod tests {
         state.btrfs_subvolume_preset = 1; // Standard
         state.swap_enabled = true;
         state.disk_encryption_type_index = 1; // LUKS
+        state.disk_encryption_password = "test-pass".into();
+        state.disk_encryption_password_confirm = "test-pass".into();
 
         let plan = StoragePlanner::compile(&state).expect("standard+luks should compile");
         assert!(plan.has_encryption());
@@ -2085,7 +2148,7 @@ mod tests {
             layers: vec![VolumeLayer::Luks(EncryptionSpec {
                 method: EncryptionMethod::Luks2,
                 mapper_name: "cryptroot".into(),
-                passphrase: None,
+                passphrase: "test-pass".into(),
             })],
             filesystem: Some(FilesystemSpec {
                 fstype: "btrfs".into(),
@@ -2143,7 +2206,7 @@ mod tests {
                 VolumeLayer::Luks(EncryptionSpec {
                     method: EncryptionMethod::Luks2,
                     mapper_name: "cryptroot".into(),
-                    passphrase: None,
+                    passphrase: "test-pass".into(),
                 }),
             ],
             filesystem: Some(FilesystemSpec {
@@ -2163,7 +2226,7 @@ mod tests {
                 VolumeLayer::Luks(EncryptionSpec {
                     method: EncryptionMethod::Luks2,
                     mapper_name: "cryptlvm".into(),
-                    passphrase: None,
+                    passphrase: "test-pass".into(),
                 }),
                 VolumeLayer::Lvm(LvmSpec {
                     vg_name: "vg_system".into(),
@@ -2192,7 +2255,7 @@ mod tests {
                 VolumeLayer::Luks(EncryptionSpec {
                     method: EncryptionMethod::Luks2,
                     mapper_name: "cryptlvm".into(),
-                    passphrase: None,
+                    passphrase: "test-pass".into(),
                 }),
                 VolumeLayer::Lvm(LvmSpec {
                     vg_name: "vg0".into(),
@@ -2211,7 +2274,7 @@ mod tests {
                 VolumeLayer::Luks(EncryptionSpec {
                     method: EncryptionMethod::Luks2,
                     mapper_name: "cryptlvm".into(),
-                    passphrase: None,
+                    passphrase: "test-pass".into(),
                 }),
                 VolumeLayer::Lvm(LvmSpec {
                     vg_name: "vg0".into(),
@@ -2230,7 +2293,7 @@ mod tests {
                 VolumeLayer::Luks(EncryptionSpec {
                     method: EncryptionMethod::Luks2,
                     mapper_name: "cryptlvm".into(),
-                    passphrase: None,
+                    passphrase: "test-pass".into(),
                 }),
                 VolumeLayer::Lvm(LvmSpec {
                     vg_name: "vg0".into(),
@@ -2281,7 +2344,7 @@ mod tests {
                         encryption: Some(EncryptionSpec {
                             method: EncryptionMethod::Luks2,
                             mapper_name: "cryptlvm".into(),
-                            passphrase: None,
+                            passphrase: "test-pass".into(),
                         }),
                         subvolumes: vec![],
                     },
@@ -2487,7 +2550,7 @@ mod tests {
             layers: vec![VolumeLayer::Luks(EncryptionSpec {
                 method: EncryptionMethod::Luks2,
                 mapper_name: "cryptroot".into(),
-                passphrase: None,
+                passphrase: "test-pass".into(),
             })],
             filesystem: Some(FilesystemSpec {
                 fstype: "btrfs".into(),
@@ -2499,15 +2562,9 @@ mod tests {
             cmds[0].for_log(),
             "modprobe -q dm_crypt 2>/dev/null || modprobe -q dm-crypt 2>/dev/null || true"
         );
-        assert_eq!(
-            cmds[1].for_log(),
-            "cryptsetup luksFormat --type luks2 -q /dev/sda3"
-        );
+        assert_structured_luks_format(&cmds[1], "/dev/sda3");
         assert_eq!(cmds[2].for_log(), "udevadm settle");
-        assert_eq!(
-            cmds[3].for_log(),
-            "cryptsetup open --type luks /dev/sda3 cryptroot"
-        );
+        assert_structured_luks_open(&cmds[3], "/dev/sda3", "cryptroot");
         assert_eq!(cmds[4].for_log(), "mkfs.btrfs -f /dev/mapper/cryptroot");
         assert_eq!(cmds.len(), 5);
     }
@@ -2584,7 +2641,7 @@ mod tests {
                 VolumeLayer::Luks(EncryptionSpec {
                     method: EncryptionMethod::Luks2,
                     mapper_name: "cryptlvm".into(),
-                    passphrase: None,
+                    passphrase: "test-pass".into(),
                 }),
                 VolumeLayer::Lvm(LvmSpec {
                     vg_name: "vg_system".into(),
@@ -2602,15 +2659,9 @@ mod tests {
             cmds[0].for_log(),
             "modprobe -q dm_crypt 2>/dev/null || modprobe -q dm-crypt 2>/dev/null || true"
         );
-        assert_eq!(
-            cmds[1].for_log(),
-            "cryptsetup luksFormat --type luks2 -q /dev/nvme0n1p3"
-        );
+        assert_structured_luks_format(&cmds[1], "/dev/nvme0n1p3");
         assert_eq!(cmds[2].for_log(), "udevadm settle");
-        assert_eq!(
-            cmds[3].for_log(),
-            "cryptsetup open --type luks /dev/nvme0n1p3 cryptlvm"
-        );
+        assert_structured_luks_open(&cmds[3], "/dev/nvme0n1p3", "cryptlvm");
         assert_eq!(cmds[4].for_log(), "pvcreate /dev/mapper/cryptlvm");
         assert_eq!(cmds[5].for_log(), "vgcreate vg_system /dev/mapper/cryptlvm");
         assert_eq!(cmds[6].for_log(), "lvcreate -L 50GiB vg_system -n lv_root");
@@ -2625,7 +2676,7 @@ mod tests {
             layers: vec![VolumeLayer::Luks(EncryptionSpec {
                 method: EncryptionMethod::Luks2,
                 mapper_name: "crypt".into(),
-                passphrase: None,
+                passphrase: "test-pass".into(),
             })],
             filesystem: None,
         };
@@ -2668,7 +2719,7 @@ mod tests {
                     layers: vec![VolumeLayer::Luks(EncryptionSpec {
                         method: EncryptionMethod::Luks2,
                         mapper_name: "crypt".into(),
-                        passphrase: None,
+                        passphrase: "test-pass".into(),
                     })],
                     filesystem: None,
                 },
@@ -2714,7 +2765,7 @@ mod tests {
                 layers: vec![VolumeLayer::Luks(EncryptionSpec {
                     method: EncryptionMethod::Luks2,
                     mapper_name: "crypt".into(),
-                    passphrase: None,
+                    passphrase: "test-pass".into(),
                 })],
                 filesystem: Some(FilesystemSpec {
                     fstype: "ext4".into(),
@@ -2741,5 +2792,160 @@ mod tests {
         };
         let cmds = stack.setup_commands();
         assert!(cmds.last().unwrap().for_log().contains("mkswap"));
+    }
+
+    // ── F02: LUKS credentials must be present and confirmed ──
+
+    fn luks_auto_state() -> crate::core::state::AppState {
+        let mut state = crate::core::state::AppState::new(true);
+        state.disks_selected_device = Some("/dev/sda".into());
+        state.disk_encryption_type_index = 1;
+        state
+    }
+
+    fn manual_luks_state() -> crate::core::state::AppState {
+        let mut state = make_manual_state();
+        state
+            .disks_partitions
+            .push(crate::core::types::DiskPartitionSpec {
+                name: Some("/dev/sda".into()),
+                role: Some("BOOT".into()),
+                fs: Some("fat32".into()),
+                start: Some("1048576".into()),
+                size: Some("1073741824".into()),
+                mountpoint: Some("/boot".into()),
+                ..Default::default()
+            });
+        state
+            .disks_partitions
+            .push(crate::core::types::DiskPartitionSpec {
+                name: Some("/dev/sda".into()),
+                role: Some("ROOT".into()),
+                fs: Some("btrfs".into()),
+                start: Some("1074790400".into()),
+                size: Some("100%".into()),
+                mountpoint: Some("/".into()),
+                encrypt: Some(true),
+                ..Default::default()
+            });
+        state
+    }
+
+    fn assert_rejected_for_passphrase(state: &crate::core::state::AppState) {
+        let errors = match StoragePlanner::compile(state) {
+            Ok(_) => panic!("LUKS plan without a confirmed passphrase must not compile"),
+            Err(e) => e,
+        };
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.to_lowercase().contains("passphrase")),
+            "{errors:?}"
+        );
+    }
+
+    /// Every cryptsetup step of every compiled plan must be a structured stdin variant;
+    /// a `Shell` cryptsetup would run with null stdin after the disk was already wiped.
+    fn assert_luks_steps_structured(plan: &StoragePlan, expected_pw: &str) {
+        let mut cmds = plan.partition_commands();
+        cmds.extend(plan.stack_setup_commands());
+        let mut formats = 0;
+        let mut opens = 0;
+        for c in &cmds {
+            match c {
+                InstallCmd::Shell(s) => assert!(
+                    !s.contains("cryptsetup luksFormat") && !s.contains("cryptsetup open"),
+                    "interactive cryptsetup shell step: {s}"
+                ),
+                InstallCmd::CryptsetupLuksFormat { passphrase, .. } => {
+                    assert_eq!(passphrase, expected_pw);
+                    formats += 1;
+                }
+                InstallCmd::CryptsetupOpen { passphrase, .. } => {
+                    assert_eq!(passphrase, expected_pw);
+                    opens += 1;
+                }
+            }
+        }
+        assert!(
+            formats >= 1 && formats == opens,
+            "{formats} formats, {opens} opens"
+        );
+    }
+
+    #[test]
+    fn luks_auto_without_passphrase_is_rejected() {
+        let state = luks_auto_state();
+        assert_rejected_for_passphrase(&state);
+    }
+
+    #[test]
+    fn luks_auto_with_unconfirmed_passphrase_is_rejected() {
+        let mut state = luks_auto_state();
+        state.disk_encryption_password = "a".into();
+        state.disk_encryption_password_confirm = "b".into();
+        assert_rejected_for_passphrase(&state);
+
+        state.disk_encryption_password_confirm.clear();
+        assert_rejected_for_passphrase(&state);
+    }
+
+    #[test]
+    fn luks_manual_without_passphrase_is_rejected() {
+        let state = manual_luks_state();
+        assert_rejected_for_passphrase(&state);
+    }
+
+    #[test]
+    fn luks_rejection_still_reports_layout_errors() {
+        let mut state = manual_luks_state();
+        state
+            .disks_partitions
+            .retain(|p| p.role.as_deref() != Some("BOOT"));
+        state.firmware_uefi_override = Some(true);
+        let errors = StoragePlanner::compile(&state).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.message.contains("passphrase")),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| !e.message.contains("passphrase")),
+            "layout errors must not be hidden by the credential error: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn non_encrypted_plan_ignores_empty_passphrase() {
+        let mut state = crate::core::state::AppState::new(true);
+        state.disks_selected_device = Some("/dev/sda".into());
+        state.disk_encryption_password = "stale".into();
+        StoragePlanner::compile(&state).expect("no LUKS selected, credentials irrelevant");
+    }
+
+    #[test]
+    fn compiled_luks_plans_use_structured_stdin_commands() {
+        for uefi in [true, false] {
+            for swap in [true, false] {
+                for preset in [0, 1, 2] {
+                    let mut state = luks_auto_state();
+                    state.firmware_uefi_override = Some(uefi);
+                    state.swap_enabled = swap;
+                    state.btrfs_subvolume_preset = preset;
+                    state.disk_encryption_password = "pw with 'quote'".into();
+                    state.disk_encryption_password_confirm = "pw with 'quote'".into();
+                    let plan = StoragePlanner::compile(&state).unwrap_or_else(|e| {
+                        panic!("uefi={uefi} swap={swap} preset={preset}: {e:?}")
+                    });
+                    assert_luks_steps_structured(&plan, "pw with 'quote'");
+                }
+            }
+        }
+
+        let mut state = manual_luks_state();
+        state.firmware_uefi_override = Some(true);
+        state.disk_encryption_password = "manual-pw".into();
+        state.disk_encryption_password_confirm = "manual-pw".into();
+        let plan = StoragePlanner::compile(&state).expect("manual luks should compile");
+        assert_luks_steps_structured(&plan, "manual-pw");
     }
 }

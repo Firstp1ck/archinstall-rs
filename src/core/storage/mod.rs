@@ -107,7 +107,9 @@ pub struct EncryptionSpec {
     pub method: EncryptionMethod,
     pub mapper_name: String,
     /// Passphrase for LUKS encryption (piped to cryptsetup via stdin at install time).
-    pub passphrase: Option<String>,
+    /// Not optional: without it cryptsetup would prompt on a null stdin and fail after the
+    /// disk was already wiped, so the planner rejects LUKS without a confirmed passphrase.
+    pub passphrase: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,12 +196,12 @@ impl DeviceStack {
                     cmds.push(InstallCmd::shell(
                         "modprobe -q dm_crypt 2>/dev/null || modprobe -q dm-crypt 2>/dev/null || true",
                     ));
-                    cmds.push(Self::luks_format_cmd(&current, enc.passphrase.as_deref()));
+                    cmds.push(Self::luks_format_cmd(&current, &enc.passphrase));
                     cmds.push(InstallCmd::shell("udevadm settle"));
                     cmds.push(Self::luks_open_cmd(
                         &current,
                         &enc.mapper_name,
-                        enc.passphrase.as_deref(),
+                        &enc.passphrase,
                     ));
                     current = format!("/dev/mapper/{}", enc.mapper_name);
                 }
@@ -241,31 +243,21 @@ impl DeviceStack {
         cmds
     }
 
-    /// LUKS format step: when a passphrase is set, it is passed via stdin by the runner
-    /// (never embedded in a logged shell string).
-    pub(crate) fn luks_format_cmd(device: &str, passphrase: Option<&str>) -> InstallCmd {
-        match passphrase {
-            Some(pw) => InstallCmd::CryptsetupLuksFormat {
-                device: device.to_string(),
-                passphrase: pw.to_string(),
-            },
-            None => InstallCmd::shell(format!("cryptsetup luksFormat --type luks2 -q {device}")),
+    /// LUKS format step; the runner passes the passphrase via stdin, so it never appears
+    /// in a logged shell string.
+    pub(crate) fn luks_format_cmd(device: &str, passphrase: &str) -> InstallCmd {
+        InstallCmd::CryptsetupLuksFormat {
+            device: device.to_string(),
+            passphrase: passphrase.to_string(),
         }
     }
 
     /// LUKS open step; passphrase handling matches [`Self::luks_format_cmd`].
-    pub(crate) fn luks_open_cmd(
-        device: &str,
-        mapper: &str,
-        passphrase: Option<&str>,
-    ) -> InstallCmd {
-        match passphrase {
-            Some(pw) => InstallCmd::CryptsetupOpen {
-                device: device.to_string(),
-                mapper: mapper.to_string(),
-                passphrase: pw.to_string(),
-            },
-            None => InstallCmd::shell(format!("cryptsetup open --type luks {device} {mapper}")),
+    pub(crate) fn luks_open_cmd(device: &str, mapper: &str, passphrase: &str) -> InstallCmd {
+        InstallCmd::CryptsetupOpen {
+            device: device.to_string(),
+            mapper: mapper.to_string(),
+            passphrase: passphrase.to_string(),
         }
     }
 
@@ -366,7 +358,7 @@ pub struct PlannedMount {
     pub subvolume: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidationError {
     pub message: String,
 }
@@ -471,15 +463,12 @@ impl StoragePlan {
                             cmds.push(InstallCmd::shell(
                                 "modprobe -q dm_crypt 2>/dev/null || modprobe -q dm-crypt 2>/dev/null || true",
                             ));
-                            cmds.push(DeviceStack::luks_format_cmd(
-                                &part_path,
-                                enc.passphrase.as_deref(),
-                            ));
+                            cmds.push(DeviceStack::luks_format_cmd(&part_path, &enc.passphrase));
                             cmds.push(InstallCmd::shell("udevadm settle"));
                             cmds.push(DeviceStack::luks_open_cmd(
                                 &part_path,
                                 &enc.mapper_name,
-                                enc.passphrase.as_deref(),
+                                &enc.passphrase,
                             ));
                         }
                     }

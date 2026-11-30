@@ -125,7 +125,7 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                 app.open_root_password_confirm_input();
             } else if app.diskenc_reopen_after_info {
                 app.diskenc_reopen_after_info = false;
-                app.open_disk_encryption_password_confirm_input();
+                app.open_disk_encryption_password_input();
             }
             return false;
         }
@@ -753,17 +753,27 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
             app.close_popup();
         }
         Some(PopupKind::DiskEncryptionPassword) => {
-            app.disk_encryption_password = app.custom_input_buffer.clone();
-            app.custom_input_buffer.clear();
-            app.close_popup();
-            app.open_disk_encryption_password_confirm_input();
+            if app.custom_input_buffer.is_empty() {
+                app.diskenc_reopen_after_info = true;
+                app.open_info_popup("Disk encryption passphrase cannot be empty".into());
+            } else {
+                app.disk_encryption_password = app.custom_input_buffer.clone();
+                app.custom_input_buffer.clear();
+                app.close_popup();
+                app.open_disk_encryption_password_confirm_input();
+            }
         }
         Some(PopupKind::DiskEncryptionPasswordConfirm) => {
             app.disk_encryption_password_confirm = app.custom_input_buffer.clone();
             app.custom_input_buffer.clear();
             if app.disk_encryption_password != app.disk_encryption_password_confirm {
+                // Keeping the first entry would leave an unconfirmed passphrase in state.
+                app.disk_encryption_password.clear();
+                app.disk_encryption_password_confirm.clear();
                 app.diskenc_reopen_after_info = true;
-                app.open_info_popup("Disk encryption passwords do not match".into());
+                app.open_info_popup(
+                    "Disk encryption passwords do not match. Enter the passphrase again.".into(),
+                );
             } else {
                 app.info_message.clear();
                 app.close_popup();
@@ -875,4 +885,62 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::handle_enter;
+    use crate::app::{AppState, PopupKind};
+
+    fn submit(app: &mut AppState, kind: PopupKind, input: &str) {
+        app.popup_kind = Some(kind);
+        app.popup_open = true;
+        app.custom_input_buffer = input.into();
+        handle_enter(app);
+    }
+
+    #[test]
+    fn empty_disk_encryption_passphrase_is_rejected() {
+        let mut app = AppState::new(true);
+        app.disk_encryption_type_index = 1;
+        submit(&mut app, PopupKind::DiskEncryptionPassword, "");
+        assert_eq!(app.popup_kind, Some(PopupKind::Info));
+        assert!(app.disk_encryption_password.is_empty());
+
+        handle_enter(&mut app);
+        assert_eq!(
+            app.popup_kind,
+            Some(PopupKind::DiskEncryptionPassword),
+            "dismissing the info popup must re-prompt for the passphrase"
+        );
+    }
+
+    #[test]
+    fn mismatched_disk_encryption_confirmation_clears_both_entries() {
+        let mut app = AppState::new(true);
+        app.disk_encryption_type_index = 1;
+        submit(&mut app, PopupKind::DiskEncryptionPassword, "first");
+        assert_eq!(
+            app.popup_kind,
+            Some(PopupKind::DiskEncryptionPasswordConfirm)
+        );
+        submit(&mut app, PopupKind::DiskEncryptionPasswordConfirm, "second");
+        assert_eq!(app.popup_kind, Some(PopupKind::Info));
+        assert!(app.disk_encryption_password.is_empty());
+        assert!(app.disk_encryption_password_confirm.is_empty());
+
+        handle_enter(&mut app);
+        assert_eq!(app.popup_kind, Some(PopupKind::DiskEncryptionPassword));
+    }
+
+    #[test]
+    fn matching_disk_encryption_confirmation_is_kept() {
+        let mut app = AppState::new(true);
+        app.disk_encryption_type_index = 1;
+        submit(&mut app, PopupKind::DiskEncryptionPassword, "same");
+        submit(&mut app, PopupKind::DiskEncryptionPasswordConfirm, "same");
+        assert_eq!(app.disk_encryption_password, "same");
+        assert_eq!(app.disk_encryption_password_confirm, "same");
+        assert!(!app.diskenc_reopen_after_info);
+    }
 }

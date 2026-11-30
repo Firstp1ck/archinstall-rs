@@ -5,7 +5,7 @@ use crate::common::install_stdout::pump_install_stdout;
 use crate::core::services::network::NetworkService;
 use crate::core::services::sysconfig::SysConfigService;
 use crate::core::services::system::SystemService;
-use crate::core::storage::planner::StoragePlanner;
+use crate::core::storage::planner::{StoragePlanner, luks_credentials_error};
 use std::process::Stdio;
 use std::thread;
 
@@ -584,9 +584,15 @@ impl AppState {
             );
         }
 
+        // LUKS credentials must be confirmed before any destructive section runs.
+        let luks_issue = luks_credentials_error(self);
+        if let Some(e) = &luks_issue {
+            issues.push(format!("Disk encryption: {}", e.message));
+        }
+
         // Pre-flight storage plan validation
         if let Err(errors) = StoragePlanner::compile(self) {
-            for e in &errors {
+            for e in errors.iter().filter(|e| Some(*e) != luks_issue.as_ref()) {
                 issues.push(format!("Storage: {}", e.message));
             }
         }
@@ -906,5 +912,73 @@ impl AppState {
         }
 
         cmds
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::AppState;
+
+    fn luks_state() -> AppState {
+        let mut state = AppState::new(true);
+        state.disks_selected_device = Some("/dev/sda".into());
+        state.disk_encryption_type_index = 1;
+        state
+    }
+
+    fn luks_issue(state: &AppState) -> Option<String> {
+        let msg = state.validate_install_requirements().unwrap_or_default();
+        msg.lines()
+            .find(|l| l.to_lowercase().contains("passphrase"))
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn validation_rejects_luks_without_passphrase() {
+        let state = luks_state();
+        let issue = luks_issue(&state).expect("missing LUKS passphrase must be reported");
+        assert!(issue.contains("Disk Encryption"), "{issue}");
+        let msg = state.validate_install_requirements().unwrap();
+        assert_eq!(
+            msg.lines().filter(|l| l.contains("passphrase")).count(),
+            1,
+            "credential issue must be reported once, not again as a Storage issue: {msg}"
+        );
+    }
+
+    #[test]
+    fn validation_rejects_luks_with_mismatched_confirmation() {
+        let mut state = luks_state();
+        state.disk_encryption_password = "a".into();
+        state.disk_encryption_password_confirm = "b".into();
+        assert!(luks_issue(&state).is_some());
+    }
+
+    #[test]
+    fn validation_rejects_manual_encrypt_without_passphrase() {
+        let mut state = AppState::new(true);
+        state.disks_mode_index = 1;
+        state.disks_selected_device = Some("/dev/sda".into());
+        state
+            .disks_partitions
+            .push(crate::core::types::DiskPartitionSpec {
+                name: Some("/dev/sda".into()),
+                role: Some("ROOT".into()),
+                fs: Some("ext4".into()),
+                start: Some("1048576".into()),
+                size: Some("100%".into()),
+                mountpoint: Some("/".into()),
+                encrypt: Some(true),
+                ..Default::default()
+            });
+        assert!(luks_issue(&state).is_some());
+    }
+
+    #[test]
+    fn validation_accepts_confirmed_luks_passphrase() {
+        let mut state = luks_state();
+        state.disk_encryption_password = "secret".into();
+        state.disk_encryption_password_confirm = "secret".into();
+        assert_eq!(luks_issue(&state), None);
     }
 }
