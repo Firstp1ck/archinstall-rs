@@ -197,58 +197,37 @@ impl SystemService {
 
     pub fn build_pacstrap_plan(state: &AppState) -> SystemPlan {
         let mut cmds: Vec<String> = Vec::new();
-        // TODO(v0.3.0+): Add AUR helper support.
         // Update DB to use new mirrors (force refresh)
         cmds.push("pacman -Syy --noconfirm --noprogressbar --color never".into());
 
         let package_set = Self::pacstrap_packages(state);
         let profile = state.active_profile();
-        let mut missing: Vec<String> = Vec::new();
-
-        // Convert to vec for validation
         let packages: Vec<String> = package_set.into_iter().collect();
         let packages_len = packages.len();
-
-        if state.dry_run {
-            // Validate packages in dry-run to show accurate preview and missing ones
-            let mut final_pkgs: Vec<String> = Vec::new();
-            for p in packages {
-                if let Some((_repo, name, _ver, _desc)) = state.validate_package(&p) {
-                    final_pkgs.push(name);
-                } else {
-                    missing.push(p);
-                }
-            }
-
-            if !missing.is_empty() {
-                let mut echo = String::from("echo 'Missing packages (skipped):");
-                for m in &missing {
-                    echo.push(' ');
-                    echo.push('"');
-                    echo.push_str(m);
-                    echo.push('"');
-                }
-                echo.push('\'');
-                cmds.push(echo);
-            }
-
-            if !final_pkgs.is_empty() {
-                let joined = final_pkgs.join(" ");
-                // Retry pacstrap up to 2 times on transient fetch errors using different mirrors
-                // Apply PACMAN flags inline (safe under `script`) to suppress progress bar output
-                cmds.push(format!(
-                    "PACMAN=\"pacman --noconfirm --noprogressbar --color never\" pacstrap -K /mnt {joined} || (pacman -Syy --noconfirm --noprogressbar --color never && PACMAN=\"pacman --noconfirm --noprogressbar --color never\" pacstrap -K /mnt {joined} )"
-                ));
-            }
+        // A dry run previews exactly what a live install runs. Packages this host's
+        // repositories lack are reported, not dropped: the target's repositories may differ.
+        let missing: Vec<String> = if state.dry_run {
+            packages
+                .iter()
+                .filter(|p| state.validate_package(p).is_none())
+                .cloned()
+                .collect()
         } else {
-            // In non-dry-run mode, skip pre-validation to reduce TUI lag; let pacstrap handle errors
-            if !packages.is_empty() {
-                let joined = packages.join(" ");
-                // Apply PACMAN flags inline (safe under `script`) to suppress progress bar output
-                cmds.push(format!(
-                    "PACMAN=\"pacman --noconfirm --noprogressbar --color never\" pacstrap -K /mnt {joined} || (pacman -Syy --noconfirm --noprogressbar --color never && PACMAN=\"pacman --noconfirm --noprogressbar --color never\" pacstrap -K /mnt {joined} )"
-                ));
-            }
+            Vec::new()
+        };
+        if !missing.is_empty() {
+            cmds.push(format!(
+                "echo 'Not found in this host'\\''s repositories (pacstrap may fail): {}'",
+                missing.join(" ")
+            ));
+        }
+        if !packages.is_empty() {
+            let joined = packages.join(" ");
+            // One retry after a forced database refresh, for transient mirror errors. The
+            // PACMAN flags suppress progress bars, which `script` would otherwise record.
+            cmds.push(format!(
+                "PACMAN=\"pacman --noconfirm --noprogressbar --color never\" pacstrap -K /mnt {joined} || (pacman -Syy --noconfirm --noprogressbar --color never && PACMAN=\"pacman --noconfirm --noprogressbar --color never\" pacstrap -K /mnt {joined} )"
+            ));
         }
 
         // Debug summary

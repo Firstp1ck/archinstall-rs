@@ -182,6 +182,37 @@ fn sysconfig_enables_networkmanager_when_selected() {
 }
 
 #[test]
+fn dry_run_previews_the_same_pacstrap_command_as_a_live_install() {
+    let mut state = make_state();
+    state.additional_packages.push(ai::app::AdditionalPackage {
+        name: "archinstall-rs-no-such-package".into(),
+        repo: String::new(),
+        version: String::new(),
+        description: String::new(),
+    });
+    let dry = ai::core::services::system::SystemService::build_pacstrap_plan(&state).commands;
+    state.dry_run = false;
+    let live = ai::core::services::system::SystemService::build_pacstrap_plan(&state).commands;
+    let pacstrap = |cmds: &[String]| {
+        cmds.iter()
+            .find(|c| c.contains("pacstrap -K /mnt"))
+            .cloned()
+            .expect("a pacstrap step")
+    };
+    assert_eq!(pacstrap(&dry), pacstrap(&live));
+    assert!(
+        pacstrap(&dry).contains(" archinstall-rs-no-such-package "),
+        "{dry:#?}"
+    );
+    assert!(
+        dry.iter()
+            .any(|c| c.starts_with("echo 'Not found in this host")
+                && c.contains("archinstall-rs-no-such-package")),
+        "{dry:#?}"
+    );
+}
+
+#[test]
 fn sysconfig_enables_sshd_when_selected() {
     let mut state = make_state();
     state.disks_selected_device = Some("/dev/sda".into());
