@@ -894,6 +894,55 @@ pub(crate) fn manual_disk_spec_end_for_parted(start: &str, size: &str) -> Result
     }
 }
 
+/// Byte position of a parted-style location: plain bytes, `<n>KiB|MiB|GiB|TiB` (binary),
+/// `<n>KB|MB|GB|TB` (decimal) or `<n>%` of `disk_size`. `None` for anything else.
+fn parted_position_bytes(s: &str, disk_size: u64) -> Option<u64> {
+    let s = s.trim();
+    if let Some(p) = s.strip_suffix('%') {
+        let pct: u64 = p.trim().parse().ok()?;
+        return (pct <= 100).then(|| (u128::from(disk_size) * u128::from(pct) / 100) as u64);
+    }
+    const UNITS: [(&str, u64); 8] = [
+        ("KiB", 1 << 10),
+        ("MiB", 1 << 20),
+        ("GiB", 1 << 30),
+        ("TiB", 1 << 40),
+        ("KB", 1_000),
+        ("MB", 1_000_000),
+        ("GB", 1_000_000_000),
+        ("TB", 1_000_000_000_000),
+    ];
+    for (suffix, mult) in UNITS {
+        if let Some(n) = s.strip_suffix(suffix) {
+            return n.trim().parse::<u64>().ok()?.checked_mul(mult);
+        }
+    }
+    s.parse::<u64>().ok()
+}
+
+/// Byte range `[start, end)` that a manual partition spec occupies on a disk of
+/// `disk_size` bytes, using the planner's semantics: a plain-digit `size` is a length added
+/// to `start`; anything else (`100%`, `<n>MiB`, …) is the absolute end position passed to
+/// `parted`. `None` when the spec cannot be resolved or is empty.
+pub(crate) fn manual_spec_byte_range(
+    start: &str,
+    size: &str,
+    disk_size: u64,
+) -> Option<(u64, u64)> {
+    let start_b = parted_position_bytes(start, disk_size)?;
+    let end_b = if spec_size_is_byte_length(size) {
+        start_b.checked_add(size.trim().parse::<u64>().ok()?)?
+    } else {
+        parted_position_bytes(size, disk_size)?
+    };
+    let end_b = if disk_size > 0 {
+        end_b.min(disk_size)
+    } else {
+        end_b
+    };
+    (end_b > start_b).then_some((start_b, end_b))
+}
+
 fn parse_parted_to_mib(s: &str) -> Result<f64, ()> {
     let s = s.trim();
     if let Some(v) = s.strip_suffix("MiB") {

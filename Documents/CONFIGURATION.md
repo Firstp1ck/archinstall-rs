@@ -13,7 +13,7 @@ Repository examples:
 
 `[mirrors].regions` entries must match a line from `reflector --list-countries` exactly (including spacing); mirror counts change when the upstream list changes, so re-copy that line from the ISO if a preset no longer loads a region.
 
-`[disks].wipe` is kept for compatibility only. Automatic and manual partitioning always replace the whole selected disk: the disk is wiped (`wipefs -a`), a new partition table is created and every existing partition and its data are deleted. Keeping or reusing existing partitions is not supported. A config with `wipe = false` still loads, but the value is ignored and the load message warns that the selected disk will be fully erased. Saving always writes `wipe = true`. Pre-mounted mode does not partition anything, so the key has no effect there.
+`[disks].wipe` is kept for compatibility only. Automatic and manual partitioning always replace the whole selected disk: the disk is wiped (`wipefs -a`), a new partition table is created and every existing partition and its data are deleted. Keeping or reusing existing partitions is not supported. A config with `wipe = false` still loads, but the value is ignored; in automatic and manual mode the load message warns that the selected disk will be fully erased. Saving always writes `wipe = true`. Pre-mounted mode does not partition anything, so the key has no effect there.
 
 Minimal illustrative schema (may omit fields your build defaults). For a working desktop install, include `[experience.desktop_env_packages]` for each selected desktop (see the `configs/examples` files); otherwise the saved package list for that environment may be empty after load.
 
@@ -35,7 +35,7 @@ custom_repos = []
 mode = "Best-effort partition layout"
 # Optional: "flat" | "standard" | "extended" — btrfs subvolumes for automatic btrfs root (defaults to flat if omitted)
 # btrfs_subvolume_preset = "flat"
-# wipe = true  # saved for older releases; always true (see below)
+# wipe = true  # saved for older releases; always true (see the [disks].wipe note above)
 
 [disk_encryption]
 encryption_type = "None"

@@ -15,6 +15,7 @@ mod minimal_confirm;
 mod server;
 mod sudo_select;
 mod text_input;
+mod wipe_confirm;
 mod xorg;
 
 pub fn draw_popup(frame: &mut Frame, app: &mut AppState) {
@@ -58,6 +59,12 @@ pub fn draw_popup(frame: &mut Frame, app: &mut AppState) {
         let w = area.width.clamp(28, 56);
         let h = area.height.clamp(9, 12);
         (w, h)
+    } else if matches!(app.popup_kind, Some(PopupKind::WipeConfirm)) {
+        // Wide enough that the device path and short options fit on one row at 80 columns.
+        (
+            area.width.saturating_sub(4).min(76),
+            area.height.saturating_sub(2).min(14),
+        )
     } else if matches!(app.popup_kind, Some(PopupKind::ConfigLoadSelect)) {
         let w = area
             .width
@@ -182,6 +189,11 @@ pub fn draw_popup(frame: &mut Frame, app: &mut AppState) {
 
     if matches!(app.popup_kind, Some(PopupKind::MinimalClearConfirm)) {
         minimal_confirm::draw(frame, app, popup_rect, title_text);
+        return;
+    }
+
+    if matches!(app.popup_kind, Some(PopupKind::WipeConfirm)) {
+        wipe_confirm::draw(frame, app, popup_rect, title_text);
         return;
     }
 

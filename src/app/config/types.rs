@@ -40,7 +40,7 @@ pub struct ConfigDisks {
     pub selected_device_read_only: Option<bool>,
     // Extended disk configuration for explicit partitioning
     pub label: Option<String>, // "gpt" | "msdos"
-    pub wipe: Option<bool>,    // wipe the disk before partitioning
+    pub wipe: Option<bool>,    // compatibility only: ignored on load, always saved as true
     pub align: Option<String>, // e.g. "1MiB"
     pub partitions: Vec<ConfigPartition>,
     pub btrfs_subvolume_preset: Option<String>, // "flat", "standard", "extended"

@@ -21,6 +21,16 @@ pub struct DiskDevice {
     pub read_only: bool,
 }
 
+/// One partition lsblk reports on the selected disk.
+pub(crate) struct ExistingPartition {
+    pub name: String,
+    pub size_bytes: u64,
+    pub start_bytes: u64,
+    pub end_bytes: u64,
+    pub fstype: String,
+    pub mountpoint: String,
+}
+
 pub fn draw_disks(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
     let title = Span::styled(
         "Disk Partitioning",
@@ -285,7 +295,7 @@ impl AppState {
 
     /// Read-only `lsblk -J -b` snapshot in the shape `manual_partition_rows` expects;
     /// `Null` when lsblk is unavailable or fails.
-    fn lsblk_partition_json() -> serde_json::Value {
+    pub(crate) fn lsblk_partition_json() -> serde_json::Value {
         Command::new("lsblk")
             .args([
                 "-J",
@@ -300,13 +310,60 @@ impl AppState {
             .unwrap_or(serde_json::Value::Null)
     }
 
+    /// The disk node for exactly `device` in `lsblk -J -b` output, its size in bytes and its
+    /// partitions. `None` when lsblk does not report that device. Shared by the manual
+    /// partition editor and the Disks info panel so both list the same partitions.
+    pub(crate) fn existing_partitions(
+        device: &str,
+        lsblk: &serde_json::Value,
+    ) -> Option<(u64, Vec<ExistingPartition>)> {
+        let dev = lsblk
+            .get("blockdevices")
+            .and_then(|v| v.as_array())?
+            .iter()
+            .find(|d| d.get("path").and_then(|v| v.as_str()) == Some(device))?;
+        let parent_size = dev.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let sector_size = dev
+            .get("phy-sec")
+            .and_then(|v| v.as_u64())
+            .or_else(|| dev.get("log-sec").and_then(|v| v.as_u64()))
+            .unwrap_or(512);
+        let parts = dev
+            .get("children")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter(|ch| ch.get("type").and_then(|v| v.as_str()) == Some("part"))
+            .map(|ch| {
+                let str_of = |k: &str| ch.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let size_bytes = ch.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                let start_bytes = ch
+                    .get("start")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    .saturating_mul(sector_size);
+                let name = str_of("name");
+                ExistingPartition {
+                    name: if name.is_empty() {
+                        device.to_string()
+                    } else {
+                        name
+                    },
+                    size_bytes,
+                    start_bytes,
+                    end_bytes: start_bytes.saturating_add(size_bytes),
+                    fstype: str_of("fstype"),
+                    mountpoint: str_of("mountpoint"),
+                }
+            })
+            .collect();
+        Some((parent_size, parts))
+    }
+
     /// Number of partitions lsblk currently reports on `device` (0 when unknown).
     pub(crate) fn existing_partition_count(&self, device: &str) -> usize {
-        Self::manual_partition_rows(device, &Self::lsblk_partition_json(), &[])
-            .1
-            .iter()
-            .filter(|m| m.kind == "existing")
-            .count()
+        Self::existing_partitions(device, &Self::lsblk_partition_json())
+            .map_or(0, |(_, parts)| parts.len())
     }
 
     /// One-line statement of what the selected disk mode does to the target disk, shared by
@@ -353,63 +410,29 @@ impl AppState {
         };
         let mut rows: Vec<String> = Vec::new();
         let mut meta: Vec<ManualPartitionRowMeta> = Vec::new();
-        let Some(dev) = lsblk
-            .get("blockdevices")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|d| d.get("path").and_then(|v| v.as_str()) == Some(device))
-            })
-        else {
+        let Some((parent_size, existing)) = Self::existing_partitions(device, lsblk) else {
             return (rows, meta);
         };
-        let parent_size = dev.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-        let sector_size = dev
-            .get("phy-sec")
-            .and_then(|v| v.as_u64())
-            .or_else(|| dev.get("log-sec").and_then(|v| v.as_u64()))
-            .unwrap_or(512);
-        for ch in dev
-            .get("children")
-            .and_then(|v| v.as_array())
-            .into_iter()
-            .flatten()
-        {
-            if ch.get("type").and_then(|v| v.as_str()) != Some("part") {
-                continue;
-            }
-            let str_of = |k: &str| ch.get(k).and_then(|v| v.as_str()).unwrap_or("");
-            let ch_size = ch.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-            let start_bytes = ch
-                .get("start")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-                .saturating_mul(sector_size);
-            let end_bytes = start_bytes.saturating_add(ch_size);
-            let name = if str_of("name").is_empty() {
-                device
-            } else {
-                str_of("name")
-            };
-            let start_h = if start_bytes == 0 {
+        for p in &existing {
+            let start_h = if p.start_bytes == 0 {
                 String::new()
             } else {
-                start_bytes.to_string()
+                p.start_bytes.to_string()
             };
-            let end_h = if end_bytes == 0 {
+            let end_h = if p.end_bytes == 0 {
                 String::new()
             } else {
-                end_bytes.to_string()
+                p.end_bytes.to_string()
             };
             rows.push(row(
                 "existing",
-                name,
+                &p.name,
                 "will be deleted",
                 &start_h,
                 &end_h,
-                &Self::human_bytes(ch_size),
-                str_of("fstype"),
-                str_of("mountpoint"),
+                &Self::human_bytes(p.size_bytes),
+                &p.fstype,
+                &p.mountpoint,
             ));
             meta.push(ManualPartitionRowMeta {
                 kind: "existing".into(),
@@ -431,12 +454,17 @@ impl AppState {
             let start = spec.start.clone().unwrap_or_default();
             let size = spec.size.clone().unwrap_or_default();
             let (end, size_h) =
-                if let (Ok(st), Ok(sz)) = (start.parse::<u64>(), size.parse::<u64>()) {
-                    let end_b = st.saturating_add(sz);
-                    used_ranges.push((st, end_b));
-                    (end_b.to_string(), Self::human_bytes(sz))
-                } else {
-                    (String::new(), size)
+                match crate::core::storage::manual_spec_byte_range(&start, &size, parent_size) {
+                    Some((st, end_b)) => {
+                        used_ranges.push((st, end_b));
+                        let end_h = if crate::core::storage::spec_size_is_byte_length(&size) {
+                            end_b.to_string()
+                        } else {
+                            size.clone()
+                        };
+                        (end_h, Self::human_bytes(end_b - st))
+                    }
+                    None => (String::new(), size),
                 };
             // Display numbering: 1 BOOT, 2 SWAP, 3 ROOT, >=4 OTHER
             let display_path = match role.as_str() {
@@ -761,6 +789,59 @@ mod tests {
             "{rows:#?}"
         );
         assert_eq!(meta.iter().filter(|m| m.kind == "created").count(), 1);
+    }
+
+    #[test]
+    fn free_space_excludes_a_spec_that_extends_to_the_disk_end() {
+        // Worked case from the F01 review: BOOT [1 MiB, 1025 MiB) and ROOT from 1025 MiB with
+        // size 100% leave only the first MiB free on a populated 10 GiB disk.
+        let spec = |role: &str, start: u64, size: &str| DiskPartitionSpec {
+            name: Some("/dev/vda".into()),
+            role: Some(role.into()),
+            start: Some(start.to_string()),
+            size: Some(size.into()),
+            ..Default::default()
+        };
+        let specs = vec![
+            spec("BOOT", MIB, &GIB.to_string()),
+            spec("ROOT", 1025 * MIB, "100%"),
+        ];
+        let (rows, meta) =
+            AppState::manual_partition_rows("/dev/vda", &lsblk_with_full_disk(), &specs);
+        assert_eq!(free_ranges(&meta), vec![(0, MIB)], "{rows:#?}");
+    }
+
+    #[test]
+    fn free_space_honours_absolute_unit_end_positions() {
+        let specs = vec![DiskPartitionSpec {
+            name: Some("/dev/vda".into()),
+            role: Some("ROOT".into()),
+            start: Some(MIB.to_string()),
+            size: Some("5121MiB".into()),
+            ..Default::default()
+        }];
+        let (rows, meta) =
+            AppState::manual_partition_rows("/dev/vda", &lsblk_with_full_disk(), &specs);
+        assert_eq!(
+            free_ranges(&meta),
+            vec![(0, MIB), (5121 * MIB, 10 * GIB)],
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn existing_partitions_match_the_device_exactly() {
+        let lsblk = serde_json::json!({ "blockdevices": [
+            { "name": "sda", "path": "/dev/sda", "type": "disk", "size": GIB, "children": [
+                { "name": "sda1", "path": "/dev/sda1", "type": "part", "size": MIB, "start": 2048 }
+            ] },
+            { "name": "sdaa", "path": "/dev/sdaa", "type": "disk", "size": GIB, "children": [
+                { "name": "sdaa1", "path": "/dev/sdaa1", "type": "part", "size": MIB, "start": 2048 }
+            ] }
+        ] });
+        let (_, parts) = AppState::existing_partitions("/dev/sda", &lsblk).expect("sda");
+        let names: Vec<&str> = parts.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["sda1"]);
     }
 
     #[test]

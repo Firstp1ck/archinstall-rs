@@ -546,7 +546,8 @@ impl AppState {
         if let Some(l) = cfg.disks.label.clone() {
             self.disks_label = Some(l);
         }
-        if cfg.disks.wipe == Some(false) {
+        // Pre-mounted mode partitions nothing, so the ignored value changes nothing there.
+        if cfg.disks.wipe == Some(false) && self.disks_mode_index != 2 {
             self.last_load_warnings.push(
                 "Disks: wipe = false ignored. Partition preservation is not supported; the \
                  selected disk will be fully erased (all partitions and data deleted)."
@@ -782,19 +783,38 @@ mod tests {
 
     #[test]
     fn wipe_false_is_normalised_with_a_warning() {
-        let (state, msg) = load_toml("[disks]\nmode = \"manual\"\nwipe = false\n");
-        assert!(msg.starts_with("Configuration loaded"), "{msg}");
-        assert!(state.disks_wipe, "wipe=false must be normalised to true");
-        assert!(
-            msg.contains("preservation is not supported") && msg.contains("fully erased"),
-            "load message must warn that the disk is erased: {msg}"
-        );
+        for (mode, index) in [
+            ("Best-effort partition layout", 0),
+            ("Manual Partitioning", 1),
+        ] {
+            let (state, msg) = load_toml(&format!("[disks]\nmode = \"{mode}\"\nwipe = false\n"));
+            assert!(msg.starts_with("Configuration loaded"), "{msg}");
+            assert_eq!(state.disks_mode_index, index, "{mode}");
+            assert!(state.disks_wipe, "wipe=false must be normalised to true");
+            assert!(
+                msg.contains("preservation is not supported") && msg.contains("fully erased"),
+                "load message must warn that the disk is erased in {mode}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn wipe_false_in_pre_mounted_mode_does_not_claim_an_erase() {
+        let (state, msg) =
+            load_toml("[disks]\nmode = \"Pre-mounted configuration\"\nwipe = false\n");
+        assert_eq!(state.disks_mode_index, 2);
+        assert!(state.disks_wipe);
+        assert!(!msg.contains("erased"), "{msg}");
     }
 
     #[test]
     fn wipe_true_or_absent_loads_without_wipe_warning() {
-        for text in ["[disks]\nwipe = true\n", "[disks]\nmode = \"manual\"\n"] {
+        for text in [
+            "[disks]\nmode = \"Manual Partitioning\"\nwipe = true\n",
+            "[disks]\nmode = \"Manual Partitioning\"\n",
+        ] {
             let (state, msg) = load_toml(text);
+            assert_eq!(state.disks_mode_index, 1);
             assert!(state.disks_wipe);
             assert!(!msg.contains("preservation is not supported"), "{msg}");
         }
@@ -802,7 +822,8 @@ mod tests {
 
     #[test]
     fn saved_config_keeps_writing_wipe_true() {
-        let (state, _) = load_toml("[disks]\nwipe = false\n");
+        let mut state = AppState::new(true);
+        state.disks_wipe = false;
         let text = toml::to_string(&state.build_config()).expect("serialize");
         assert!(text.contains("wipe = true"), "{text}");
     }

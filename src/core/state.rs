@@ -263,7 +263,9 @@ pub struct AppState {
 
     // Install flow temp state
     /// Set by answering Yes in WipeConfirm; consumed by the next `start_install`.
-    pub pending_wipe_confirm: Option<bool>,
+    pub pending_wipe_confirm: bool,
+    /// Body of the WipeConfirm popup, built when it opens so rendering runs no lsblk.
+    pub wipe_confirm_message: String,
 
     // Live install logging state
     pub install_running: bool,
@@ -637,7 +639,8 @@ impl AppState {
 
             processed_sections: BTreeSet::new(),
 
-            pending_wipe_confirm: None,
+            pending_wipe_confirm: false,
+            wipe_confirm_message: String::new(),
 
             install_running: false,
             install_log: Vec::new(),

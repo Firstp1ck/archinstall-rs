@@ -10,6 +10,51 @@ use crate::core::storage::planner::{StoragePlanner, luks_credentials_error};
 use std::process::Stdio;
 use std::thread;
 
+/// Outcome of the checks `start_install` runs before anything is installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InstallGate {
+    /// A required section is missing or invalid; the message explains what.
+    Blocked(String),
+    /// The selected desktop needs NetworkManager but another network mode is set.
+    NeedsNetworkManager,
+    /// Automatic or manual partitioning erases the whole disk and the user has not said yes.
+    NeedsEraseConfirm,
+    Proceed,
+}
+
+/// Pure ordering of the install checks: NetworkManager, then requirements, then the erase
+/// confirmation when the disk mode partitions (`erases_disk`) and the user has not confirmed.
+fn decide_install_gate(
+    needs_nm_switch: bool,
+    validation: Option<String>,
+    erases_disk: bool,
+    erase_confirmed: bool,
+) -> InstallGate {
+    if needs_nm_switch {
+        InstallGate::NeedsNetworkManager
+    } else if let Some(msg) = validation {
+        InstallGate::Blocked(msg)
+    } else if erases_disk && !erase_confirmed {
+        InstallGate::NeedsEraseConfirm
+    } else {
+        InstallGate::Proceed
+    }
+}
+
+/// Body of the whole-disk erase confirmation for `dev` with `existing` partitions.
+fn wipe_confirm_message(dev: &str, existing: usize) -> String {
+    let partitions = match existing {
+        0 => String::new(),
+        1 => "its 1 existing partition and ".into(),
+        n => format!("all {n} existing partitions and "),
+    };
+    format!(
+        "Installing erases the entire disk {dev}: {partitions}all data on it are deleted and a \
+         new partition table is created. Keeping partitions is not supported. This cannot be \
+         undone."
+    )
+}
+
 impl AppState {
     pub fn start_install(&mut self) {
         // Prevent starting a second install while one is already running
@@ -21,13 +66,57 @@ impl AppState {
 
         // Taken up front so a confirmation never carries over to a later attempt that
         // stopped at another prompt or a validation error.
-        let erase_confirmed = self.pending_wipe_confirm.take() == Some(true);
-        let original_bootloader_index = self.bootloader_index;
-        let mut bootloader_autocorrected = false;
+        let erase_confirmed = std::mem::take(&mut self.pending_wipe_confirm);
+        match self.install_gate(erase_confirmed) {
+            InstallGate::NeedsNetworkManager => {
+                self.popup_kind = Some(crate::core::types::PopupKind::NetworkManagerSwitchConfirm);
+                self.popup_open = true;
+                self.popup_items = vec![
+                    "Switch to NetworkManager and continue".into(),
+                    "Cancel (I'll change it manually)".into(),
+                ];
+                self.popup_visible_indices = vec![0, 1];
+                self.popup_selected_visible = 0;
+                self.popup_in_search = false;
+                self.popup_search_query.clear();
+            }
+            InstallGate::Blocked(msg) => {
+                self.debug_log("start_install: rejected, requirements not met");
+                self.open_info_popup(msg);
+            }
+            InstallGate::NeedsEraseConfirm => {
+                // Checked before asking so the user is not asked to erase a disk the install
+                // would refuse anyway; select_target_and_run_prechecks repeats it after Yes.
+                if let Some(dev) = self.disks_selected_device.clone()
+                    && self.disk_has_mounted_partitions(&dev)
+                {
+                    self.debug_log(&format!(
+                        "start_install: mounted partitions on {dev}, not asking to erase"
+                    ));
+                    self.open_info_popup(format!(
+                        "Device {dev} has mounted partitions. Unmount before proceeding."
+                    ));
+                    return;
+                }
+                self.debug_log("start_install: waiting for whole-disk erase confirmation");
+                self.open_wipe_confirm();
+            }
+            InstallGate::Proceed => {
+                self.debug_log("start_install: starting install flow");
+                self.start_install_flow();
+            }
+        }
+    }
 
-        // Auto-correct invalid bootloader selection on legacy (non-UEFI) systems.
-        // - systemd-boot requires UEFI
-        // - efistub (experimental) requires UEFI
+    /// Decide what `start_install` does next, in this order: NetworkManager requirement,
+    /// install requirements, then the whole-disk erase confirmation (auto/manual modes only,
+    /// skipped when `erase_confirmed`).
+    ///
+    /// On legacy BIOS an invalid bootloader (systemd-boot, EFISTUB) is switched to GRUB for
+    /// the checks; the switch is kept only on `Proceed` and reverted otherwise. No popup is
+    /// opened and nothing is started.
+    pub(crate) fn install_gate(&mut self, erase_confirmed: bool) -> InstallGate {
+        let original_bootloader_index = self.bootloader_index;
         if !self.is_uefi() && matches!(self.bootloader_index, 0 | 2) {
             // GRUB is index 1 in `bootloader_index`.
             self.debug_log(&format!(
@@ -35,54 +124,32 @@ impl AppState {
                 self.bootloader_index
             ));
             self.bootloader_index = 1;
-            bootloader_autocorrected = true;
         }
 
-        // Guard: Desktop (KDE/GNOME) requires NetworkManager
-        let needs_nm = self.active_profile().requires_network_manager();
-        if needs_nm && self.network_mode_index != 2 {
-            if bootloader_autocorrected {
-                self.debug_log(&format!(
-                    "start_install: reverting bootloader_index {} -> {} (install did not proceed)",
-                    self.bootloader_index, original_bootloader_index
-                ));
-                self.bootloader_index = original_bootloader_index;
-            }
-            self.popup_kind = Some(crate::core::types::PopupKind::NetworkManagerSwitchConfirm);
-            self.popup_open = true;
-            self.popup_items = vec![
-                "Switch to NetworkManager and continue".into(),
-                "Cancel (I'll change it manually)".into(),
-            ];
-            self.popup_visible_indices = vec![0, 1];
-            self.popup_selected_visible = 0;
-            self.popup_in_search = false;
-            self.popup_search_query.clear();
-            return;
+        let needs_nm_switch =
+            self.active_profile().requires_network_manager() && self.network_mode_index != 2;
+        // Validation probes the host (findmnt, lsblk), so it only runs when NetworkManager
+        // does not stop the install first, as before.
+        let validation = if needs_nm_switch {
+            None
+        } else {
+            self.validate_install_requirements()
+        };
+        let gate = decide_install_gate(
+            needs_nm_switch,
+            validation,
+            self.disks_mode_index != 2,
+            erase_confirmed,
+        );
+
+        if gate != InstallGate::Proceed && self.bootloader_index != original_bootloader_index {
+            self.debug_log(&format!(
+                "start_install: reverting bootloader_index {} -> {} (install did not proceed)",
+                self.bootloader_index, original_bootloader_index
+            ));
+            self.bootloader_index = original_bootloader_index;
         }
-        // Validate required sections before proceeding
-        if let Some(msg) = self.validate_install_requirements() {
-            self.debug_log("start_install: rejected, requirements not met");
-            self.open_info_popup(msg);
-            if bootloader_autocorrected {
-                self.debug_log(&format!(
-                    "start_install: reverting bootloader_index {} -> {} (install did not proceed)",
-                    self.bootloader_index, original_bootloader_index
-                ));
-                self.bootloader_index = original_bootloader_index;
-            }
-            return;
-        }
-        if self.disks_mode_index != 2 && !erase_confirmed {
-            if bootloader_autocorrected {
-                self.bootloader_index = original_bootloader_index;
-            }
-            self.debug_log("start_install: waiting for whole-disk erase confirmation");
-            self.open_wipe_confirm();
-            return;
-        }
-        self.debug_log("start_install: starting install flow");
-        self.start_install_flow();
+        gate
     }
 
     pub fn start_install_flow(&mut self) {
@@ -480,17 +547,15 @@ impl AppState {
             .disks_selected_device
             .clone()
             .unwrap_or_else(|| "the selected disk".into());
-        let existing = match self.existing_partition_count(&dev) {
-            0 => String::new(),
-            1 => " (1 existing partition)".to_string(),
-            n => format!(" ({n} existing partitions)"),
-        };
+        let existing = self.existing_partition_count(&dev);
+        self.show_wipe_confirm(&dev, existing);
+    }
+
+    fn show_wipe_confirm(&mut self, dev: &str, existing: usize) {
+        self.wipe_confirm_message = wipe_confirm_message(dev, existing);
         self.popup_kind = Some(PopupKind::WipeConfirm);
         self.popup_open = true;
-        self.popup_items = vec![
-            format!("Yes — erase ALL partitions and data on {dev}{existing} and install"),
-            "No — cancel".into(),
-        ];
+        self.popup_items = vec![format!("Yes, erase {dev} and install"), "No, cancel".into()];
         self.popup_visible_indices = vec![0, 1];
         // Destructive and irreversible, so the safe answer is preselected.
         self.popup_selected_visible = 1;
@@ -1091,14 +1156,20 @@ mod tests {
             state.popup_items
         );
         assert!(!state.install_running);
-        let text = state.popup_items.join("\n");
         assert!(
-            text.contains("erase ALL partitions and data on /dev/archinstall-rs-test-disk"),
-            "{text}"
+            state
+                .wipe_confirm_message
+                .contains("erases the entire disk /dev/archinstall-rs-test-disk"),
+            "{}",
+            state.wipe_confirm_message
+        );
+        assert_eq!(
+            state.popup_items[0],
+            "Yes, erase /dev/archinstall-rs-test-disk and install"
         );
         assert_eq!(
             state.popup_items[state.popup_visible_indices[state.popup_selected_visible]],
-            "No — cancel",
+            "No, cancel",
             "the destructive answer must not be preselected"
         );
     }
@@ -1107,24 +1178,132 @@ mod tests {
     fn review_screen_states_full_disk_erasure() {
         let mut state = ready_auto_state();
         state.disks_mode_index = 1;
-        let backend = ratatui::backend::TestBackend::new(220, 80);
+        let backend = ratatui::backend::TestBackend::new(100, 30);
         let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
         terminal
             .draw(|f| crate::app::install::draw_install(f, &mut state, f.area()))
             .expect("draw");
-        let buf = terminal.backend().buffer();
-        let text: String = (0..buf.area.height)
+        let text = buffer_text(terminal.backend().buffer());
+        // The review column wraps the sentence at normal widths, so match short fragments.
+        assert!(
+            text.contains("Entire disk") && text.contains("erased: all existing partitions"),
+            "{text}"
+        );
+    }
+
+    fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
+        (0..buf.area.height)
             .map(|y| {
                 (0..buf.area.width)
                     .map(|x| buf[(x, y)].symbol().to_string())
                     .collect::<String>()
                     + "\n"
             })
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn erase_confirmation_shows_full_device_and_count_at_80x24() {
+        let mut state = ready_auto_state();
+        state.show_wipe_confirm("/dev/nvme0n1", 3);
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|f| crate::render::draw(f, &mut state))
+            .expect("draw");
+        let text = buffer_text(terminal.backend().buffer());
+        let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            text.contains("Entire disk /dev/archinstall-rs-test-disk is erased"),
+            joined.contains(
+                "Installing erases the entire disk /dev/nvme0n1: all 3 existing partitions"
+            ),
             "{text}"
         );
+        assert!(joined.contains("This cannot be undone."), "{text}");
+        assert!(
+            text.contains("Yes, erase /dev/nvme0n1 and install"),
+            "{text}"
+        );
+        assert!(text.contains("▶ No, cancel"), "{text}");
+        assert!(text.contains("Erase entire disk?"), "{text}");
+    }
+
+    #[test]
+    fn erase_confirmation_counts_partitions_in_words() {
+        assert!(super::wipe_confirm_message("/dev/sda", 0).contains("/dev/sda: all data on it"));
+        assert!(
+            super::wipe_confirm_message("/dev/sda", 1).contains("its 1 existing partition and")
+        );
+        assert!(super::wipe_confirm_message("/dev/sda", 2).contains("all 2 existing partitions"));
+    }
+
+    #[test]
+    fn install_gate_proceeds_when_erase_is_confirmed() {
+        let mut state = ready_auto_state();
+        assert_eq!(state.install_gate(true), super::InstallGate::Proceed);
+        assert!(!state.popup_open && !state.install_running);
+    }
+
+    #[test]
+    fn install_gate_decision_order() {
+        use super::{InstallGate, decide_install_gate};
+        // (confirmed, auto or manual) and (unconfirmed, pre-mounted) both proceed.
+        assert_eq!(
+            decide_install_gate(false, None, true, true),
+            InstallGate::Proceed
+        );
+        assert_eq!(
+            decide_install_gate(false, None, false, false),
+            InstallGate::Proceed
+        );
+        assert_eq!(
+            decide_install_gate(false, None, true, false),
+            InstallGate::NeedsEraseConfirm
+        );
+        // Requirements are reported before the erase question, NetworkManager before both.
+        assert_eq!(
+            decide_install_gate(false, Some("x".into()), true, false),
+            InstallGate::Blocked("x".into())
+        );
+        assert_eq!(
+            decide_install_gate(true, Some("x".into()), true, false),
+            InstallGate::NeedsNetworkManager
+        );
+    }
+
+    #[test]
+    fn install_gate_never_asks_to_erase_in_pre_mounted_mode() {
+        // Pre-mounted validation depends on what the host has mounted at /mnt, so only the
+        // absence of the erase question is host-independent here.
+        let mut state = ready_auto_state();
+        state.disks_mode_index = 2;
+        assert_ne!(
+            state.install_gate(false),
+            super::InstallGate::NeedsEraseConfirm
+        );
+    }
+
+    #[test]
+    fn install_gate_asks_to_erase_and_keeps_bootloader_on_legacy_bios() {
+        let mut state = ready_auto_state();
+        state.firmware_uefi_override = Some(false);
+        state.bootloader_index = 0; // systemd-boot, corrected to GRUB only for the checks
+        assert_eq!(
+            state.install_gate(false),
+            super::InstallGate::NeedsEraseConfirm
+        );
+        assert_eq!(state.bootloader_index, 0);
+        assert!(!state.popup_open);
+    }
+
+    #[test]
+    fn install_gate_reports_missing_requirements_before_the_erase_question() {
+        let mut state = ready_auto_state();
+        state.hostname_value.clear();
+        assert!(matches!(
+            state.install_gate(false),
+            super::InstallGate::Blocked(msg) if msg.to_lowercase().contains("hostname")
+        ));
     }
 
     #[test]

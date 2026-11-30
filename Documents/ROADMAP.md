@@ -9,7 +9,7 @@
 - Pre-mounted mode when `/mnt` is already prepared; install skips repartitioning
 - Partitioning via parted/mkfs/cryptsetup with safety checks
 - Abort if target has mounted partitions
-- Wipe confirmation when a device already appears partitioned
+- Whole-disk erase confirmation before every automatic or manual install
 - Dry-run mode shows the full command plan without applying changes
 - Mirrors (reflector regions, custom servers, optional/custom repos) persisted
 - Mount filesystems, enable swap, pacstrap base and selected packages

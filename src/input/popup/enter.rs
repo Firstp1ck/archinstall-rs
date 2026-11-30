@@ -886,7 +886,7 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                 let yes = global_idx == 0;
                 app.close_popup();
                 if yes {
-                    app.pending_wipe_confirm = Some(true);
+                    app.pending_wipe_confirm = true;
                     app.start_install();
                 }
             }
