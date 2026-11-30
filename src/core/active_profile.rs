@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::common::env_packages::get_env_packages;
 use crate::core::state::AppState;
 
 /// Experience type name (desktop environment, server or Xorg type) to its packages.
@@ -41,8 +42,11 @@ impl ExperienceMode {
 /// - Server: server types with their package sets, graphics drivers.
 /// - Xorg: Xorg types with their package sets, graphics drivers.
 ///
-/// Package maps hold only the active types; a type without a stored set maps
-/// to an empty set, which is what the install has always used for it.
+/// Package maps hold only the active types. A desktop environment without a
+/// stored set (its package pane was never shown, or a config omitted it) maps to
+/// the pane's defaults from [`get_env_packages`]; a stored set, even an empty
+/// one, is the user's choice. Server and Xorg types seed their set when
+/// toggled, so a missing set maps to an empty one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveProfile {
     pub mode: ExperienceMode,
@@ -55,10 +59,24 @@ pub struct ActiveProfile {
     pub graphic_drivers: BTreeSet<String>,
 }
 
-fn active_types(types: &BTreeSet<String>, packages: &TypePackages) -> TypePackages {
+fn active_types(
+    types: &BTreeSet<String>,
+    packages: &TypePackages,
+    defaults: impl Fn(&str) -> BTreeSet<String>,
+) -> TypePackages {
     types
         .iter()
-        .map(|t| (t.clone(), packages.get(t).cloned().unwrap_or_default()))
+        .map(|t| {
+            let set = packages.get(t).cloned().unwrap_or_else(|| defaults(t));
+            (t.clone(), set)
+        })
+        .collect()
+}
+
+fn desktop_defaults(env: &str) -> BTreeSet<String> {
+    get_env_packages(env)
+        .into_iter()
+        .map(str::to_string)
         .collect()
 }
 
@@ -76,8 +94,11 @@ impl ActiveProfile {
         };
         match mode {
             ExperienceMode::Desktop => {
-                profile.desktop_envs =
-                    active_types(&state.selected_desktop_envs, &state.selected_env_packages);
+                profile.desktop_envs = active_types(
+                    &state.selected_desktop_envs,
+                    &state.selected_env_packages,
+                    desktop_defaults,
+                );
                 profile.login_manager = state
                     .selected_login_manager
                     .clone()
@@ -92,11 +113,15 @@ impl ActiveProfile {
                 profile.server_types = active_types(
                     &state.selected_server_types,
                     &state.selected_server_packages,
+                    |_| BTreeSet::new(),
                 );
             }
             ExperienceMode::Xorg => {
-                profile.xorg_types =
-                    active_types(&state.selected_xorg_types, &state.selected_xorg_packages);
+                profile.xorg_types = active_types(
+                    &state.selected_xorg_types,
+                    &state.selected_xorg_packages,
+                    |_| BTreeSet::new(),
+                );
             }
         }
         if mode != ExperienceMode::Minimal {
@@ -141,5 +166,45 @@ impl ActiveProfile {
 impl AppState {
     pub fn active_profile(&self) -> ActiveProfile {
         ActiveProfile::from_state(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desktop_state(env: &str) -> AppState {
+        let mut state = AppState::new(true);
+        state.experience_mode_index = 0;
+        state.selected_desktop_envs = [env.to_string()].into_iter().collect();
+        state.selected_env_packages.clear();
+        state
+    }
+
+    #[test]
+    fn desktop_without_a_stored_set_installs_the_pane_defaults() {
+        let packages = ActiveProfile::from_state(&desktop_state("Xfce4")).packages();
+        for pkg in get_env_packages("Xfce4") {
+            assert!(packages.contains(pkg), "missing {pkg}: {packages:?}");
+        }
+        assert!(packages.contains("xfce4"), "{packages:?}");
+    }
+
+    #[test]
+    fn desktop_with_a_stored_set_keeps_the_user_choice() {
+        let mut state = desktop_state("Xfce4");
+        state
+            .selected_env_packages
+            .insert("Xfce4".into(), ["xfce4".to_string()].into_iter().collect());
+        let profile = ActiveProfile::from_state(&state);
+        assert_eq!(
+            profile.desktop_envs.get("Xfce4"),
+            Some(&["xfce4".to_string()].into_iter().collect())
+        );
+        state
+            .selected_env_packages
+            .insert("Xfce4".into(), BTreeSet::new());
+        let profile = ActiveProfile::from_state(&state);
+        assert_eq!(profile.desktop_envs.get("Xfce4"), Some(&BTreeSet::new()));
     }
 }

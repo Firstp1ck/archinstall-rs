@@ -68,262 +68,7 @@ pub(crate) fn handle_space(app: &mut AppState) -> bool {
                 if let Some(&global_idx) = app.popup_visible_indices.get(app.popup_selected_visible)
                     && let Some(env_name) = app.popup_items.get(global_idx)
                 {
-                    let packages: Vec<&str> = match env_name.as_str() {
-                        "Awesome" => vec![
-                            "alacritty",
-                            "awesome",
-                            "feh",
-                            "gnu-free-fonts",
-                            "slock",
-                            "terminus-font",
-                            "ttf-liberation",
-                            "xorg-server",
-                            "xorg-xinit",
-                            "xorg-xrandr",
-                            "xsel",
-                            "xterm",
-                            "htop",
-                            "iwd",
-                            "nano",
-                            "openssh",
-                            "smartmontools",
-                            "vim",
-                            "wget",
-                            "wireless_tools",
-                            "wpa_supplicant",
-                            "xdg-utils",
-                        ],
-                        "Bspwm" => vec![
-                            "bspwm",
-                            "dmenu",
-                            "rxvt-unicode",
-                            "sxhkd",
-                            "xdo",
-                            "htop",
-                            "iwd",
-                            "nano",
-                            "openssh",
-                            "smartmontools",
-                            "vim",
-                            "wget",
-                            "wireless_tools",
-                            "wpa_supplicant",
-                            "xdg-utils",
-                        ],
-                        "Budgie" => vec![
-                            "arc-gtk-theme",
-                            "budgie",
-                            "mate-terminal",
-                            "nemo",
-                            "papirus-icon-theme",
-                            "htop",
-                            "iwd",
-                            "nano",
-                            "openssh",
-                            "smartmontools",
-                            "vim",
-                            "wget",
-                            "wireless_tools",
-                            "wpa_supplicant",
-                            "xdg-utils",
-                        ],
-                        "Cinnamon" => vec![
-                            "blueman",
-                            "blue-utils",
-                            "cinnamon",
-                            "engrampa",
-                            "gnome-keyring",
-                            "gnome-screenshot",
-                            "gnome-terminal",
-                            "gvfs-smb",
-                            "system-config-printer",
-                            "xdg-user-dirs-gtk",
-                            "xed",
-                            "htop",
-                            "iwd",
-                            "nano",
-                            "openssh",
-                            "smartmontools",
-                            "vim",
-                            "wget",
-                            "wireless_tools",
-                            "wpa_supplicant",
-                            "xdg-utils",
-                        ],
-                        "Cutefish" => vec![
-                            "cutefish",
-                            "noto-fonts",
-                            "htop",
-                            "iwd",
-                            "nano",
-                            "openssh",
-                            "smartmontools",
-                            "vim",
-                            "wget",
-                            "wireless_tools",
-                            "wpa_supplicant",
-                            "xdg-utils",
-                        ],
-                        "Deepin" => vec![
-                            "deepin",
-                            "deepin-editor",
-                            "deepin-terminal",
-                            "htop",
-                            "iwd",
-                            "nano",
-                            "openssh",
-                            "smartmontools",
-                            "vim",
-                            "wget",
-                            "wireless_tools",
-                            "wpa_supplicant",
-                            "xdg-utils",
-                        ],
-                        "Enlightenment" => vec![
-                            "enlightenment",
-                            "terminology",
-                            "htop",
-                            "iwd",
-                            "nano",
-                            "openssh",
-                            "smartmontools",
-                            "vim",
-                            "wget",
-                            "wireless_tools",
-                            "wpa_supplicant",
-                            "xdg-utils",
-                        ],
-                        "GNOME" => vec![
-                            "gnome",
-                            "gnome-tweaks",
-                            "htop",
-                            "iwd",
-                            "nano",
-                            "openssh",
-                            "smartmontools",
-                            "vim",
-                            "wget",
-                            "wireless_tools",
-                            "wpa_supplicant",
-                            "xdg-utils",
-                        ],
-                        "Hyprland" => vec![
-                            "dolphin",
-                            "dunst",
-                            "grim",
-                            "hyprland",
-                            "kitty",
-                            "polkit-kde-agent",
-                            "qt5-wayland",
-                            "qt6-wayland",
-                            "slurp",
-                            "polkit",
-                            "wofi",
-                            "xdg-desktop-portal-hyprland",
-                            "htop",
-                            "iwd",
-                            "nano",
-                            "openssh",
-                            "smartmontools",
-                            "vim",
-                            "wget",
-                            "wireless_tools",
-                            "wpa_supplicant",
-                            "xdg-utils",
-                        ],
-                        "KDE Plasma" => vec![
-                            "ark",
-                            "dolphin",
-                            "kate",
-                            "konsole",
-                            "plasma-meta",
-                            "plasma-workspace",
-                            "htop",
-                            "iwd",
-                            "nano",
-                            "openssh",
-                            "smartmontools",
-                            "vim",
-                            "wget",
-                            "wireless_tools",
-                            "wpa_supplicant",
-                            "xdg-utils",
-                        ],
-                        "Lxqt" => vec![
-                            "breeze-icons",
-                            "leafpad",
-                            "oxygen-icons",
-                            "slock",
-                            "ttf-freefont",
-                            "xdg-utils",
-                            "htop",
-                            "iwd",
-                            "nano",
-                            "openssh",
-                            "smartmontools",
-                            "vim",
-                            "wget",
-                            "wireless_tools",
-                            "wpa_supplicant",
-                        ],
-                        "Mate" => vec![
-                            "mate",
-                            "mate-extra",
-                            "htop",
-                            "iwd",
-                            "nano",
-                            "openssh",
-                            "smartmontools",
-                            "vim",
-                            "wget",
-                            "wireless_tools",
-                            "wpa_supplicant",
-                            "xdg-utils",
-                        ],
-                        "Qtile" => vec![
-                            "alacritty",
-                            "qtile",
-                            "htop",
-                            "iwd",
-                            "nano",
-                            "openssh",
-                            "smartmontools",
-                            "vim",
-                            "wget",
-                            "wireless_tools",
-                            "wpa_supplicant",
-                            "xdg-utils",
-                        ],
-                        "Sway" => vec![
-                            "brightnessctl",
-                            "dmenu",
-                            "foot",
-                            "grim",
-                            "pavucontrol",
-                            "slurp",
-                            "sway",
-                            "swaybg",
-                            "swayidle",
-                            "swaylock",
-                            "waybar",
-                            "xorg-xwayland",
-                        ],
-                        "Xfce4" => {
-                            vec!["gvfs", "pavucontrol", "xarchiver", "xfce4", "xfce4-goodies"]
-                        }
-                        "i3-wm" => vec![
-                            "dmenu",
-                            "i3-wm",
-                            "i3blocks",
-                            "i3lock",
-                            "i3status",
-                            "lightdm",
-                            "lightdm-gtk-greeter",
-                            "xss-lock",
-                            "xterm",
-                        ],
-                        _ => vec![],
-                    };
+                    let packages = crate::common::env_packages::get_env_packages(env_name);
                     if !packages.is_empty() {
                         let set = app
                             .selected_env_packages
@@ -886,4 +631,34 @@ pub(crate) fn handle_space(app: &mut AppState) -> bool {
         _ => {}
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::env_packages::get_env_packages;
+    use crate::core::types::PopupKind;
+
+    #[test]
+    fn desktop_package_toggle_uses_the_rendered_list() {
+        // The pane renders `get_env_packages`; the toggle must index the same list, including
+        // the shared tools after the environment's own packages.
+        let packages = get_env_packages("i3-wm");
+        let idx = packages
+            .iter()
+            .position(|p| *p == "htop")
+            .expect("htop listed");
+        let mut app = AppState::new(true);
+        app.popup_kind = Some(PopupKind::DesktopEnvSelect);
+        app.popup_items = vec!["i3-wm".into()];
+        app.popup_visible_indices = vec![0];
+        app.popup_selected_visible = 0;
+        app.popup_packages_focus = true;
+        app.popup_packages_selected_index = idx;
+        app.selected_env_packages.remove("i3-wm");
+        handle_space(&mut app);
+        let set = &app.selected_env_packages["i3-wm"];
+        assert!(!set.contains("htop"), "toggle must deselect htop: {set:?}");
+        assert_eq!(set.len(), packages.len() - 1);
+    }
 }
