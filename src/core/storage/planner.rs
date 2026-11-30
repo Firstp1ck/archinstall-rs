@@ -853,6 +853,9 @@ pub fn luks_requested(state: &AppState) -> bool {
 /// these through `compile`; the Disks screen shows them as a notice
 /// (`compile_with_boot_notice`).
 pub fn boot_layout_error(state: &AppState, plan: &StoragePlan) -> Option<ValidationError> {
+    if state.bootloader_index == 3 && !state.is_uefi() {
+        return limine_bios_layout_error(plan).map(|message| ValidationError { message });
+    }
     if plan.esp_chroot_mountpoint() != "/efi" {
         // Limine reads limine-bios.sys, limine.conf and the kernels only from FAT; on any
         // other filesystem the installed disk stops at "Stage 3 file not found". The ESP
@@ -885,12 +888,41 @@ pub fn boot_layout_error(state: &AppState, plan: &StoragePlan) -> Option<Validat
              (kernel files must reside on the ESP). Either mount the ESP at /boot, or enable \
              Unified Kernel Images."
             .to_string(),
-        (3, false, _) => "Limine on BIOS reads kernels from the partition mounted at /efi, but \
-             they are installed to /boot. Mount that partition at /boot, or choose GRUB."
-            .to_string(),
         _ => return None,
     };
     Some(ValidationError { message })
+}
+
+/// Limine on BIOS loads `limine.conf`, `limine-bios.sys` and the kernels from `/boot`, and
+/// its BIOS stage reads only FAT (and ISO 9660). A `/boot` on the root filesystem (the
+/// best-effort layout on BIOS) or on any other type installs without an error but cannot
+/// boot, so it is refused before the disk is touched.
+fn limine_bios_layout_error(plan: &StoragePlan) -> Option<String> {
+    if plan.esp_chroot_mountpoint() == "/efi" {
+        return Some(
+            "Limine on BIOS reads kernels from the partition mounted at /efi, but they are \
+             installed to /boot. Mount that partition at /boot, or choose GRUB."
+                .into(),
+        );
+    }
+    let boot = plan
+        .mounts
+        .iter()
+        .find(|m| m.target == "/mnt/boot" && !m.is_swap);
+    match boot {
+        Some(m) if m.fstype == "vfat" => None,
+        Some(m) => Some(format!(
+            "Limine on BIOS can only read FAT, but /boot is {}. Format the partition at /boot \
+             as FAT32, or choose GRUB.",
+            m.fstype
+        )),
+        None => Some(
+            "Limine on BIOS can only read FAT, but /boot is on the root filesystem (the \
+             best-effort layout on BIOS has no /boot partition). Choose GRUB, or partition \
+             manually with a FAT32 partition at /boot."
+                .into(),
+        ),
+    }
 }
 
 /// Order in which manual specs become partitions 1, 2, …; the Disks preview uses it too.
@@ -3769,5 +3801,91 @@ mod tests {
             let plan = StoragePlanner::compile(&state).expect("auto plan");
             assert_eq!(tools(&plan), expected, "uefi={uefi}");
         }
+    }
+
+    // ── Limine on BIOS needs a FAT /boot ──
+
+    fn limine_bios_error(state: &crate::core::state::AppState) -> Option<String> {
+        match StoragePlanner::compile(state) {
+            Ok(_) => None,
+            Err(errors) => Some(
+                errors
+                    .iter()
+                    .map(|e| e.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        }
+    }
+
+    #[test]
+    fn limine_on_bios_is_refused_with_boot_on_the_auto_root() {
+        for fs in AutoRootFilesystem::ALL {
+            for luks in [false, true] {
+                let mut state = auto_state(fs, false, false, luks);
+                state.bootloader_index = 3;
+                let err = limine_bios_error(&state)
+                    .unwrap_or_else(|| panic!("{fs:?} luks={luks} must be refused"));
+                assert!(
+                    err.contains("/boot is on the root filesystem") && err.contains("GRUB"),
+                    "{err}"
+                );
+                // GRUB reads /boot from the root and stays accepted; Limine on UEFI loads
+                // from the ESP.
+                state.bootloader_index = 1;
+                assert_eq!(limine_bios_error(&state), None);
+                state.bootloader_index = 3;
+                state.firmware_uefi_override = Some(true);
+                assert_eq!(limine_bios_error(&state), None);
+            }
+        }
+    }
+
+    #[test]
+    fn limine_on_bios_accepts_only_a_fat_partition_at_boot() {
+        let mib: u64 = 1 << 20;
+        let manual = |boot_fs: &str| {
+            let mut state = make_manual_state();
+            state.firmware_uefi_override = Some(false);
+            state.bootloader_index = 3;
+            for (role, fs, start, size, mp) in [
+                ("OTHER", boot_fs, mib, 1024 * mib, "/boot"),
+                ("ROOT", "ext4", 1025 * mib, 8192 * mib, "/"),
+            ] {
+                state
+                    .disks_partitions
+                    .push(crate::core::types::DiskPartitionSpec {
+                        name: Some("/dev/sda".into()),
+                        role: Some(role.into()),
+                        fs: Some(fs.into()),
+                        start: Some(start.to_string()),
+                        size: Some(size.to_string()),
+                        mountpoint: Some(mp.into()),
+                        ..Default::default()
+                    });
+            }
+            state
+        };
+        assert_eq!(limine_bios_error(&manual("fat32")), None);
+        let err = limine_bios_error(&manual("ext4")).expect("ext4 /boot must be refused");
+        assert!(err.contains("/boot is ext4"), "{err}");
+
+        let premounted = |boot_fs: &str| {
+            let json = format!(
+                r#"{{"filesystems": [{{"target": "/mnt", "source": "/dev/vda2",
+                    "fstype": "ext4", "options": "rw", "children": [{{"target": "/mnt/boot",
+                    "source": "/dev/vda1", "fstype": "{boot_fs}", "options": "rw"}}]}}]}}"#
+            );
+            let mut state = crate::core::state::AppState::new(true);
+            state.firmware_uefi_override = Some(false);
+            state.bootloader_index = 3;
+            state.swap_enabled = false;
+            let plan = StoragePlanner::pre_mounted_plan_from(&state, Some(json.as_bytes()), "")
+                .expect("pre-mounted plan");
+            boot_layout_error(&state, &plan).map(|e| e.message)
+        };
+        assert_eq!(premounted("vfat"), None);
+        let err = premounted("xfs").expect("xfs /boot must be refused");
+        assert!(err.contains("/boot is xfs"), "{err}");
     }
 }

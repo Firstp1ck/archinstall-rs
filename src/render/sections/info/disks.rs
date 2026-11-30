@@ -183,9 +183,14 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
                 info_lines.push(Line::from(format!("- swap: {swap_gib:.2}GiB")));
             }
             info_lines.push(Line::from(format!("- root: {root_fs}{enc} (rest)")));
-            if bl != "GRUB" && bl != "Limine" {
+            if bl == "Limine" {
                 info_lines.push(Line::from(
-                    "Warning: Selected bootloader requires UEFI; choose GRUB or Limine for BIOS.",
+                    "Warning: Limine on BIOS needs a FAT /boot partition, which this layout \
+                     lacks; choose GRUB, or partition manually.",
+                ));
+            } else if bl != "GRUB" {
+                info_lines.push(Line::from(
+                    "Warning: Selected bootloader requires UEFI; choose GRUB for BIOS.",
                 ));
             }
         }

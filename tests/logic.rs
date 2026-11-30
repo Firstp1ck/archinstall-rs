@@ -924,9 +924,28 @@ fn bootloader_limine_bios_installs_and_creates_conf() {
     state.firmware_uefi_override = Some(false);
     state.disks_selected_device = Some("/dev/sda".into());
     state.bootloader_index = 3;
+    // Limine's BIOS stage reads only FAT, so the layout needs a FAT partition at /boot.
+    state.disks_mode_index = 1;
+    let mib: u64 = 1 << 20;
+    for (role, fs, start, size, mountpoint) in [
+        ("OTHER", "fat32", mib, 1024 * mib, "/boot"),
+        ("ROOT", "ext4", 1025 * mib, 8192 * mib, "/"),
+    ] {
+        state
+            .disks_partitions
+            .push(ai::core::types::DiskPartitionSpec {
+                name: Some("/dev/sda".into()),
+                role: Some(role.into()),
+                fs: Some(fs.into()),
+                start: Some(start.to_string()),
+                size: Some(size.to_string()),
+                mountpoint: Some(mountpoint.into()),
+                ..Default::default()
+            });
+    }
     let device = "/dev/sda";
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
-        .expect("auto plan should compile");
+        .expect("manual plan with a FAT /boot should compile");
     let plan = ai::core::services::bootloader::BootloaderService::build_plan(
         &state,
         device,
