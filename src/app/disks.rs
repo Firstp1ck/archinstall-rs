@@ -131,6 +131,12 @@ pub fn draw_disks(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
     frame.render_widget(content, area);
 }
 
+/// Whether an lsblk row can be an install target. zram and RAM disks report the type `disk`
+/// but live in memory, so an install on them is gone at the next boot.
+fn is_install_target(name: &str, devtype: &str) -> bool {
+    devtype == "disk" && !name.starts_with("zram") && !name.starts_with("ram")
+}
+
 impl AppState {
     pub(crate) fn human_bytes(n: u64) -> String {
         const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
@@ -168,7 +174,12 @@ impl AppState {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
-                        if devtype != "disk" {
+                        let name = dev
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if !is_install_target(&name, &devtype) {
                             continue;
                         }
                         let mut model = dev
@@ -176,11 +187,6 @@ impl AppState {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .trim()
-                            .to_string();
-                        let name = dev
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
                             .to_string();
                         if model.is_empty() {
                             model = name.clone();
@@ -986,5 +992,15 @@ mod tests {
     fn unknown_device_yields_no_rows() {
         let (rows, meta) = AppState::manual_partition_rows("/dev/vd", &lsblk_with_full_disk(), &[]);
         assert!(rows.is_empty() && meta.is_empty());
+    }
+
+    #[test]
+    fn memory_disks_are_not_install_targets() {
+        assert!(super::is_install_target("vda", "disk"));
+        assert!(super::is_install_target("nvme0n1", "disk"));
+        assert!(!super::is_install_target("zram0", "disk"));
+        assert!(!super::is_install_target("ram0", "disk"));
+        assert!(!super::is_install_target("loop0", "loop"));
+        assert!(!super::is_install_target("sr0", "rom"));
     }
 }
