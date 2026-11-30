@@ -143,6 +143,83 @@ fn network_file_is_written_byte_for_byte_by_the_shell() {
     );
 }
 
+/// Runs the Copy ISO step that copies networkd files, with the live `/etc/systemd/network`
+/// at `live` and the target root at `target`.
+fn run_networkd_copy(live: &std::path::Path, target: &std::path::Path) {
+    let mut state = make_state();
+    state.network_mode_index = 0;
+    let plan = ai::core::services::network::NetworkService::build_plan(&state);
+    let copy = plan
+        .commands
+        .iter()
+        .find(|c| c.contains("cp -a /etc/systemd/network/."))
+        .expect("a step copies the live networkd files");
+    let script = copy
+        .replace("/mnt/", "@TARGET@/")
+        .replace("/etc/systemd/network", &live.display().to_string())
+        .replace("@TARGET@", &target.display().to_string());
+    let target_dir = target.join(live.strip_prefix("/").unwrap_or(live));
+    std::fs::create_dir_all(&target_dir).expect("target dir");
+    // `script` runs each step in the live user's shell, which is zsh on the ISO.
+    let shells: Vec<&str> = ["bash", "zsh"]
+        .into_iter()
+        .filter(|sh| {
+            std::process::Command::new(sh)
+                .args(["-c", "true"])
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+        .collect();
+    assert!(shells.contains(&"bash"), "bash is needed for this test");
+    for sh in shells {
+        let _ = std::fs::remove_dir_all(target);
+        std::fs::create_dir_all(&target_dir).expect("target dir");
+        let status = std::process::Command::new(sh)
+            .arg("-c")
+            .arg(&script)
+            .status()
+            .expect("shell");
+        assert!(status.success(), "{sh}: {script}");
+    }
+}
+
+#[test]
+fn copy_iso_network_keeps_the_live_files_and_falls_back_to_dhcp() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let live = dir.path().join("live/etc/systemd/network");
+    std::fs::create_dir_all(&live).expect("live dir");
+    let ethernet = "[Match]\nName=en*\nName=eth*\n\n[Network]\nDHCP=yes\n";
+    std::fs::write(live.join("20-ethernet.network"), ethernet).expect("seed");
+    let target = dir.path().join("target");
+    run_networkd_copy(&live, &target);
+    let copied = target
+        .join(live.strip_prefix("/").unwrap())
+        .join("20-ethernet.network");
+    assert_eq!(std::fs::read_to_string(copied).expect("copied"), ethernet);
+
+    let empty_live = dir.path().join("empty/etc/systemd/network");
+    std::fs::create_dir_all(&empty_live).expect("empty dir");
+    let target = dir.path().join("target2");
+    run_networkd_copy(&empty_live, &target);
+    let fallback = target
+        .join(empty_live.strip_prefix("/").unwrap())
+        .join("20-wired.network");
+    assert_eq!(
+        std::fs::read_to_string(fallback).expect("fallback"),
+        "[Match]\nName=en*\nName=eth*\n\n[Network]\nDHCP=yes\n"
+    );
+}
+
+#[test]
+fn copy_iso_network_reads_no_live_addresses() {
+    let mut state = make_state();
+    state.network_mode_index = 0;
+    let plan = ai::core::services::network::NetworkService::build_plan(&state);
+    let joined = plan.commands.join("\n");
+    assert!(!joined.contains("Address="), "{joined}");
+    assert!(!joined.contains("Gateway="), "{joined}");
+}
+
 #[test]
 fn usersetup_redacts_passwords_in_dry_run() {
     let mut state = make_state();

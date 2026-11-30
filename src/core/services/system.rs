@@ -156,6 +156,9 @@ impl SystemService {
         if state.network_mode_index == 2 {
             package_set.insert("networkmanager".into());
         }
+        if crate::core::services::network::NetworkService::copies_wifi(state) {
+            package_set.insert("iwd".into());
+        }
 
         // Audio
         match state.audio_index {
