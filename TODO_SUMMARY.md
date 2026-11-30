@@ -140,7 +140,7 @@ Follow-ups found while doing them, and their status on `fix/misc`:
 
 | Follow-up | Status |
 | --- | --- |
-| Best-effort auto layout supports btrfs only | Open (feature, not a defect). |
+| Best-effort auto layout supports btrfs only | Done on `feat/auto-layout-filesystems`: btrfs (default), ext4 or xfs root (`2443b7b`, `[disks] root_filesystem`; older configs load as btrfs) and the root's tools package. No defect: nothing offered a filesystem choice before. VM: `auto-ext4-luks-swap-sdboot` and `auto-xfs-grub-bios` pass (`b8ca698`), and a `69597c5` binary fails the xfs scenario. Manual mode still installs no filesystem tools. |
 | Manual "rest of disk" ROOT size can end past the device | Already fixed before this pass. |
 | zram and RAM disks offered as targets | Fixed in `69954f2`. |
 | GRUB with an encrypted `/boot` | Fixed in `cc373c8`. Best-effort on BIOS with LUKS puts `/boot` inside the LUKS2 root (manual mode cannot encrypt, pre-mounted is F10), and `grub-install` refused it after the disk was erased. GRUB now gets `GRUB_ENABLE_CRYPTODISK=y`; GRUB 2.16 unlocks the default Argon2id keyslot, so no PBKDF2 fallback is needed. VM: `bios-grub-luks-encrypted-boot` passes; the pre-fix binary stops at `grub-install`. Limine on BIOS: see the next row. |
