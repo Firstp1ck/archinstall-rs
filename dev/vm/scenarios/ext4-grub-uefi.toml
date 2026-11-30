@@ -79,7 +79,9 @@ disk_mode = "manual"
 target_disk = "/dev/vda"
 partitions = [
   { kind = "BOOT", fs = "fat32", mountpoint = "/boot", size_gib = 1 },
-  { kind = "ROOT", fs = "ext4", mountpoint = "/" },
+  # Explicit size: the default "rest of disk" ends exactly at the device end, which parted
+  # rejects (see README, product findings).
+  { kind = "ROOT", fs = "ext4", mountpoint = "/", size_gib = 18 },
 ]
 
 [[assert]]

@@ -1,0 +1,21 @@
+# Harness self-test: an assertion that must fail.
+#
+# Covers: the harness itself. Inherits ext4-grub-uefi but claims the root filesystem is xfs, so
+# a correct harness exits non-zero with "assertion failed". Run it against an existing
+# ext4-grub-uefi install so it costs one boot instead of a full install:
+#
+#   dev/vm/run-scenario harness-selftest-wrong-fstype \
+#       --boot-only <runs dir>/<UTC>-ext4-grub-uefi
+#
+# Owner: F00. Status: validated by F00 (fails as expected).
+
+[scenario]
+base = "ext4-grub-uefi"
+description = "Negative test: expects xfs on an ext4 root"
+owner = "F00"
+status = "validated"
+
+[[assert]]
+name = "root filesystem is xfs (deliberately wrong)"
+cmd = "findmnt -no FSTYPE /"
+equals = "xfs"

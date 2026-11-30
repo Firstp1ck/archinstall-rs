@@ -325,7 +325,8 @@ class Driver:
         self.popup_select("free", "Options")
         s = self.tui.wait(lambda t: "OTHER" in t and "SWAP" in t, "partition type popup")
         self.popup_select(kind, self.popup_title_containing(s, "OTHER"))
-        s = self.tui.wait_text("--UNITS--", "partition size popup")
+        s = self.tui.wait_text("Units (Enter to select)", "partition size popup")
+        self.tui.wait_text("Size (GiB) (focused)", "size field focused")
         if "size_gib" in spec:
             for _ in range(12):
                 self.tui.keys("BSpace")
@@ -333,29 +334,44 @@ class Driver:
         self.tui.snap(f"size-{kind}")
         # First Enter moves focus to the units list (GiB preselected), the second confirms.
         self.tui.keys("Enter")
-        time.sleep(0.3)  # focus-only change; confirmed by the next text wait
+        self.tui.wait(lambda t: "Size (GiB) (focused)" not in t, "units list focused")
         self.tui.keys("Enter")
         if kind == "SWAP":
-            self.wait_partition_table()
+            self.wait_partition_table(kind)
             return
         fs = spec["fs"]
-        s = self.tui.wait(lambda t: "--UNITS--" not in t and f" {fs}" in t, "filesystem popup")
+        s = self.tui.wait(lambda t: "Units (Enter to select)" not in t and f" {fs}" in t, "filesystem popup")
         self.tui.snap(f"fs-{kind}")
         self.popup_select_exact(fs, self.popup_title_containing(s, fs))
         s = self.tui.wait(
             lambda t: "Status   | Path" not in t and f"{SELECTED}{fs}" not in t, "mountpoint popup"
         )
-        self.tui.snap(f"mountpoint-{kind}")
-        for _ in range(16):
-            self.tui.keys("BSpace")
-        self.enter_text(spec["mountpoint"], "mountpoint")
-        self.wait_partition_table()
+        s = self.tui.snap(f"mountpoint-{kind}")
+        mp = spec["mountpoint"]
+        if TEXT_POPUP_RESERVED & set(mp):
+            # `/` cannot be typed into text popups (audit F22); accept only the installer's
+            # prefilled default (/boot for BOOT, / for ROOT, /mnt for OTHER).
+            if not re.search(rf">\s*{re.escape(mp)}\s*│", s):
+                raise DriveError(
+                    f"mountpoint {mp!r} is not the prefilled default and cannot be typed (F22)"
+                )
+            self.tui.keys("Enter")
+        else:
+            for _ in range(16):
+                self.tui.keys("BSpace")
+            self.enter_text(mp, "mountpoint")
+        self.wait_partition_table(kind)
         self.tui.snap(f"created-{kind}")
 
-    def wait_partition_table(self) -> str:
-        return self.tui.wait(
-            lambda t: "Status   | Path" in t and "Free space" in t, "manual partition table"
-        )
+    def wait_partition_table(self, role: str | None = None) -> str:
+        """Wait for the partition table; with `role`, until a created row for it is listed."""
+        def ready(t: str) -> bool:
+            if "Status   | Path" not in t:
+                return False
+            if role is None:
+                return "Free space" in t
+            return re.search(rf"created\s+\|[^|]*\|\s*{role}\s", t) is not None
+        return self.tui.wait(ready, f"manual partition table{' with ' + role if role else ''}")
 
     def popup_select_exact(self, value: str, title: str) -> None:
         """Like popup_select, but the highlighted row must equal `value` exactly."""
@@ -554,7 +570,7 @@ def resolve_regions(config: str) -> str:
     rows: list[str] = []
     # The list comes from archlinux.org, which can fail while the ISO's network is still
     # coming up; retry a bounded number of times.
-    for attempt in range(1, 7):
+    for attempt in range(1, 10):
         out = subprocess.run(
             ["reflector", "--list-countries"], capture_output=True, text=True, timeout=60
         )
