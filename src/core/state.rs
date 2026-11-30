@@ -83,6 +83,11 @@ pub struct AppState {
     pub pre_mounted_cache_findmnt_failed: bool,
     pub pre_mounted_cache_swap_devices: Vec<String>,
     pub pre_mounted_cache_instant: Option<std::time::Instant>,
+    /// Existing partitions of the selected disk for the Manual mode info panel, refreshed by
+    /// `maybe_refresh_manual_existing_cache` so rendering does not run lsblk every frame.
+    pub manual_existing_cache_lines: Vec<String>,
+    /// Device and time of the last refresh of `manual_existing_cache_lines`.
+    pub manual_existing_cache_key: Option<(String, std::time::Instant)>,
 
     // Manual Partitioning: create partition popup state
     pub manual_create_units_index: usize, // 0: B, 1: KiB/KB, 2: MiB/MB, 3: GiB/GB
@@ -467,6 +472,8 @@ impl AppState {
             pre_mounted_cache_findmnt_failed: false,
             pre_mounted_cache_swap_devices: Vec::new(),
             pre_mounted_cache_instant: None,
+            manual_existing_cache_lines: Vec::new(),
+            manual_existing_cache_key: None,
 
             manual_create_units_index: 0,
             manual_create_free_start_bytes: 0,

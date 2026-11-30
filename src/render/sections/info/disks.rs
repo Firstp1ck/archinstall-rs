@@ -120,24 +120,14 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
             right_lines.push(line.trim().to_string());
         }
 
-        let mut left_lines: Vec<String> = Vec::new();
-        if let Some(dev) = &app.disks_selected_device
-            && let Some((_, parts)) = crate::app::AppState::existing_partitions(
-                dev,
-                &crate::app::AppState::lsblk_partition_json(),
-            )
-        {
-            for p in parts {
-                left_lines.push(format!(
-                    "{} {} [{}..{}] {}",
-                    p.name,
-                    crate::app::AppState::human_bytes(p.size_bytes),
-                    p.start_bytes,
-                    p.end_bytes,
-                    p.fstype
-                ));
-            }
-        }
+        // Filled by AppState::maybe_refresh_manual_existing_cache; lsblk is too slow per frame.
+        let left_lines: Vec<String> =
+            match (&app.disks_selected_device, &app.manual_existing_cache_key) {
+                (Some(dev), Some((cached, _))) if dev == cached => {
+                    app.manual_existing_cache_lines.clone()
+                }
+                _ => Vec::new(),
+            };
 
         let right_block = Block::default().borders(Borders::ALL).title(" Partitions ");
         frame.render_widget(right_block.clone(), cols[1]);

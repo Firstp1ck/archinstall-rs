@@ -222,6 +222,7 @@ fn run_loop_inner(
         }
 
         app.maybe_refresh_pre_mounted_probe_cache();
+        app.maybe_refresh_manual_existing_cache();
         terminal.draw(|frame| draw(frame, app))?;
 
         let elapsed = last_tick.elapsed();

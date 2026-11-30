@@ -722,6 +722,51 @@ impl AppState {
         self.pre_mounted_cache_instant = Some(Instant::now());
     }
 
+    /// Refreshes the Manual mode panel's list of existing partitions on the selected disk
+    /// while the Disks screen shows it: at once after the device changes, else every 3 s.
+    pub fn maybe_refresh_manual_existing_cache(&mut self) {
+        if self.current_screen() != Screen::Disks || self.disks_mode_index != 1 {
+            return;
+        }
+        let Some(device) = self.disks_selected_device.clone() else {
+            self.manual_existing_cache_lines.clear();
+            self.manual_existing_cache_key = None;
+            return;
+        };
+        const TTL: Duration = Duration::from_secs(3);
+        let fresh = self
+            .manual_existing_cache_key
+            .as_ref()
+            .is_some_and(|(cached, at)| *cached == device && at.elapsed() < TTL);
+        if fresh {
+            return;
+        }
+        self.manual_existing_cache_lines =
+            Self::existing_partition_lines(&device, &Self::lsblk_partition_json());
+        self.manual_existing_cache_key = Some((device, Instant::now()));
+    }
+
+    /// One summary line per existing partition of `device` in `lsblk`, for the info panel.
+    pub(crate) fn existing_partition_lines(device: &str, lsblk: &serde_json::Value) -> Vec<String> {
+        Self::existing_partitions(device, lsblk)
+            .map(|(_, parts)| {
+                parts
+                    .into_iter()
+                    .map(|p| {
+                        format!(
+                            "{} {} [{}..{}] {}",
+                            p.name,
+                            Self::human_bytes(p.size_bytes),
+                            p.start_bytes,
+                            p.end_bytes,
+                            p.fstype
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Refreshes pre-mounted probe data when the user is on that screen, throttled by TTL.
     pub fn maybe_refresh_pre_mounted_probe_cache(&mut self) {
         if self.current_screen() != Screen::Disks || self.disks_mode_index != 2 {
@@ -992,6 +1037,68 @@ mod tests {
     fn unknown_device_yields_no_rows() {
         let (rows, meta) = AppState::manual_partition_rows("/dev/vd", &lsblk_with_full_disk(), &[]);
         assert!(rows.is_empty() && meta.is_empty());
+    }
+
+    fn on_manual_disks_screen(device: &str) -> AppState {
+        let mut app = AppState::new(false);
+        app.selected_index = app
+            .menu_entries
+            .iter()
+            .position(|e| e.screen == crate::core::types::Screen::Disks)
+            .expect("Disks entry");
+        app.disks_mode_index = 1;
+        app.disks_selected_device = Some(device.into());
+        app
+    }
+
+    #[test]
+    fn existing_partition_lines_summarise_each_partition() {
+        assert_eq!(
+            AppState::existing_partition_lines("/dev/vda", &lsblk_with_full_disk()),
+            vec![
+                format!("vda1 512.0 MiB [{}..{}] vfat", MIB, 513 * MIB),
+                format!("vda2 9.5 GiB [{}..{}] ext4", 513 * MIB, 10 * GIB),
+            ]
+        );
+        assert!(AppState::existing_partition_lines("/dev/vdb", &lsblk_with_full_disk()).is_empty());
+    }
+
+    #[test]
+    fn the_partition_cache_is_reused_until_it_expires_or_the_device_changes() {
+        let mut app = on_manual_disks_screen("/dev/vda");
+        app.manual_existing_cache_lines = vec!["cached".into()];
+        app.manual_existing_cache_key = Some(("/dev/vda".into(), std::time::Instant::now()));
+        app.maybe_refresh_manual_existing_cache();
+        assert_eq!(app.manual_existing_cache_lines, vec!["cached".to_string()]);
+
+        // A different device refreshes at once; the test disk path does not exist, so no lines.
+        app.disks_selected_device = Some("/dev/archinstall-rs-test-missing".into());
+        app.maybe_refresh_manual_existing_cache();
+        assert!(app.manual_existing_cache_lines.is_empty());
+        assert_eq!(
+            app.manual_existing_cache_key
+                .as_ref()
+                .map(|(d, _)| d.as_str()),
+            Some("/dev/archinstall-rs-test-missing")
+        );
+    }
+
+    #[test]
+    fn the_manual_info_panel_lists_cached_partitions() {
+        let mut app = on_manual_disks_screen("/dev/vda");
+        app.manual_existing_cache_lines = vec!["vda1 cached".into()];
+        app.manual_existing_cache_key = Some(("/dev/vda".into(), std::time::Instant::now()));
+        let backend = ratatui::backend::TestBackend::new(120, 40);
+        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|f| crate::render::draw(f, &mut app))
+            .expect("draw");
+        let buf = terminal.backend().buffer();
+        let text: String = (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].symbol().to_string())
+            .collect();
+        assert!(text.contains("- vda1 cached"), "{text}");
     }
 
     #[test]
