@@ -96,7 +96,7 @@ Logs go to the path printed at startup.
    - **Xorg**: Xorg types and their packages, graphics drivers; no display manager.
 
    Selections made in another mode are kept, so switching back restores them, and they are still saved to the config file, but they have no effect on the install. Choosing Minimal clears the desktop, display-manager and graphics-driver selections after confirmation. Packages added under **Additional packages** are installed in every mode.
-10. **Audio** — PulseAudio, PipeWire, ALSA-only, or none.
+10. **Audio** — PipeWire, PulseAudio, or no audio server. With no audio server, programs use the kernel's ALSA drivers directly; no ALSA utilities are installed.
 11. **Kernels** — e.g. `linux`, `linux-lts`, `linux-hardened`, `linux-zen`.
 12. **Network** — NetworkManager; copy ISO network; manual options. KDE/GNOME paths may prompt for NetworkManager.
 13. **Additional packages** — Extra packages and AUR helper options where applicable.

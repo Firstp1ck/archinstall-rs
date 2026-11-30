@@ -10,7 +10,7 @@
 - **Packages and mirrors**: Mirror selection, optional repositories, extra packages
 - **Users**: User creation, sudo, password handling
 - **Bootloaders**: systemd-boot and GRUB (and room for more over time)
-- **Audio**: Subsystem selection (e.g. PipeWire, PulseAudio, ALSA-only, none)
+- **Audio**: PipeWire, PulseAudio, or no audio server (kernel ALSA only)
 - **Networking**: Target network configuration modes
 - **Kernels**: Multiple kernel packages selectable in the UI
 - **Swap**: Optional swap setup
