@@ -1395,3 +1395,243 @@ fn dry_run_and_live_plan_the_same_credential_steps() {
     assert_eq!(logged(&live), logged(&dry));
     assert_eq!(chpasswd_entries(&live), chpasswd_entries(&dry));
 }
+
+// ── F03: btrfs root subvolume reaches non-GRUB kernel cmdlines ──
+
+const PRESET_FLAT: usize = 0;
+const PRESET_STANDARD: usize = 1;
+const PRESET_EXTENDED: usize = 2;
+
+fn btrfs_state(preset: usize, bootloader: usize, uki: bool, luks: bool) -> ai::app::AppState {
+    let mut state = make_state();
+    state.disks_selected_device = Some("/dev/sda".into());
+    state.firmware_uefi_override = Some(true);
+    state.btrfs_subvolume_preset = preset;
+    state.bootloader_index = bootloader;
+    state.uki_enabled = uki;
+    if luks {
+        state.disk_encryption_type_index = 1;
+        set_luks_passphrase(&mut state);
+    }
+    state
+}
+
+fn bootloader_cmds(state: &ai::app::AppState) -> String {
+    let storage_plan =
+        ai::core::storage::planner::StoragePlanner::compile(state).expect("plan should compile");
+    ai::core::services::bootloader::BootloaderService::build_plan(state, "/dev/sda", &storage_plan)
+        .commands
+        .join("\n")
+}
+
+fn sysconfig_cmds(state: &ai::app::AppState) -> String {
+    let storage_plan =
+        ai::core::storage::planner::StoragePlanner::compile(state).expect("plan should compile");
+    logged(
+        &ai::core::services::sysconfig::SysConfigService::build_plan(state, &storage_plan).commands,
+    )
+}
+
+/// Every kernel-options `echo` ends in `rw rootflags=subvol=@` and none is left without it.
+fn assert_rootflags_on_every_cmdline(joined: &str, ctx: &str) {
+    assert!(
+        joined.contains(" rw rootflags=subvol=@\""),
+        "{ctx}: missing rootflags=subvol=@: {joined}"
+    );
+    assert!(
+        !joined.contains(" rw\""),
+        "{ctx}: a cmdline variant lacks rootflags: {joined}"
+    );
+    assert!(
+        !joined.contains("rootflags=subvol=@ rootflags"),
+        "{ctx}: rootflags duplicated: {joined}"
+    );
+    assert!(
+        !joined.contains("rootflags=subvol=@home") && !joined.contains("rootflags=subvol=@var_log"),
+        "{ctx}: wrong subvolume chosen as root: {joined}"
+    );
+}
+
+#[test]
+fn btrfs_subvol_systemd_boot_entries_carry_rootflags() {
+    for preset in [PRESET_STANDARD, PRESET_EXTENDED] {
+        for luks in [false, true] {
+            let joined = bootloader_cmds(&btrfs_state(preset, 0, false, luks));
+            let ctx = format!("systemd-boot preset={preset} luks={luks}");
+            assert!(
+                joined.contains("loader/entries/arch.conf"),
+                "{ctx}: {joined}"
+            );
+            assert_rootflags_on_every_cmdline(&joined, &ctx);
+            if luks {
+                assert!(
+                    joined.contains(
+                        "rd.luks.name=$luksuuid=$mapper root=$rootdev rw rootflags=subvol=@\""
+                    ) && joined.contains(
+                        "cryptdevice=UUID=$luksuuid:$mapper root=$rootdev rw rootflags=subvol=@\""
+                    ),
+                    "{ctx}: both LUKS variants need rootflags: {joined}"
+                );
+            }
+            assert!(joined.contains("rootdev=\"${rootdev%%"), "{ctx}: {joined}");
+        }
+    }
+}
+
+#[test]
+fn btrfs_subvol_limine_non_uki_cmdline_carries_rootflags() {
+    for preset in [PRESET_STANDARD, PRESET_EXTENDED] {
+        for luks in [false, true] {
+            let joined = bootloader_cmds(&btrfs_state(preset, 3, false, luks));
+            let ctx = format!("limine preset={preset} luks={luks}");
+            assert!(joined.contains("cmdline: $OPTS"), "{ctx}: {joined}");
+            assert_rootflags_on_every_cmdline(&joined, &ctx);
+        }
+    }
+}
+
+#[test]
+fn btrfs_subvol_efistub_non_uki_cmdline_carries_rootflags() {
+    for preset in [PRESET_STANDARD, PRESET_EXTENDED] {
+        for luks in [false, true] {
+            let joined = bootloader_cmds(&btrfs_state(preset, 2, false, luks));
+            let ctx = format!("efistub preset={preset} luks={luks}");
+            assert!(joined.contains("efibootmgr --create"), "{ctx}: {joined}");
+            assert!(joined.contains("startup.nsh"), "{ctx}: {joined}");
+            assert!(joined.contains("99-efistub-direct.hook"), "{ctx}: {joined}");
+            assert_rootflags_on_every_cmdline(&joined, &ctx);
+        }
+    }
+}
+
+#[test]
+fn btrfs_subvol_uki_kernel_cmdline_carries_rootflags_before_mkinitcpio() {
+    for bootloader in [0, 2, 3] {
+        for preset in [PRESET_STANDARD, PRESET_EXTENDED] {
+            for luks in [false, true] {
+                let joined = sysconfig_cmds(&btrfs_state(preset, bootloader, true, luks));
+                let ctx = format!("uki bootloader={bootloader} preset={preset} luks={luks}");
+                let cmdline_at = joined
+                    .find("> /etc/kernel/cmdline")
+                    .unwrap_or_else(|| panic!("{ctx}: no /etc/kernel/cmdline: {joined}"));
+                let mkinitcpio_at = joined
+                    .find("mkinitcpio -P")
+                    .unwrap_or_else(|| panic!("{ctx}: no mkinitcpio -P: {joined}"));
+                assert!(
+                    cmdline_at < mkinitcpio_at,
+                    "{ctx}: cmdline must be written before mkinitcpio builds the UKI"
+                );
+                assert_rootflags_on_every_cmdline(&joined, &ctx);
+            }
+        }
+    }
+}
+
+#[test]
+fn btrfs_flat_cmdlines_have_no_rootflags() {
+    for luks in [false, true] {
+        for bootloader in [0, 2, 3] {
+            let joined = bootloader_cmds(&btrfs_state(PRESET_FLAT, bootloader, false, luks));
+            assert!(
+                !joined.contains("rootflags"),
+                "flat bootloader={bootloader} luks={luks}: {joined}"
+            );
+            assert!(
+                joined.contains(" rw\""),
+                "flat should keep plain options: {joined}"
+            );
+        }
+        let joined = sysconfig_cmds(&btrfs_state(PRESET_FLAT, 0, true, luks));
+        assert!(joined.contains("/etc/kernel/cmdline"), "{joined}");
+        assert!(
+            !joined.contains("rootflags"),
+            "flat uki luks={luks}: {joined}"
+        );
+    }
+}
+
+#[test]
+fn btrfs_subvol_grub_plan_is_unchanged() {
+    // grub-mkconfig adds rootflags=subvol= itself, so GRUB output must not depend on the preset.
+    for luks in [false, true] {
+        let flat = bootloader_cmds(&btrfs_state(PRESET_FLAT, 1, false, luks));
+        for preset in [PRESET_STANDARD, PRESET_EXTENDED] {
+            let subvol = bootloader_cmds(&btrfs_state(preset, 1, false, luks));
+            assert!(
+                !subvol.contains("rootflags"),
+                "grub preset={preset}: {subvol}"
+            );
+            assert_eq!(
+                flat, subvol,
+                "grub plan changed for preset={preset} luks={luks}"
+            );
+        }
+        if luks {
+            assert!(flat.contains("GRUB_CMDLINE_LINUX"), "{flat}");
+        }
+    }
+}
+
+fn pre_mounted_plan(root_subvol: Option<&str>) -> ai::core::storage::StoragePlan {
+    use ai::core::storage::{PlannedMount, StorageMode, StoragePlan};
+    StoragePlan {
+        devices: vec![],
+        mounts: vec![
+            PlannedMount {
+                source: "/dev/sda2".into(),
+                target: "/mnt".into(),
+                fstype: "btrfs".into(),
+                options: root_subvol
+                    .map(|s| vec![format!("subvol={s}")])
+                    .unwrap_or_default(),
+                is_swap: false,
+                subvolume: root_subvol.map(str::to_string),
+            },
+            PlannedMount {
+                source: "/dev/sda1".into(),
+                target: "/mnt/boot".into(),
+                fstype: "vfat".into(),
+                options: vec![],
+                is_swap: false,
+                subvolume: None,
+            },
+        ],
+        mode: StorageMode::PreMounted,
+        stacks: vec![],
+    }
+}
+
+#[test]
+fn btrfs_pre_mounted_findmnt_subvol_is_normalised() {
+    let plan = pre_mounted_plan(Some("/@"));
+    assert_eq!(plan.root_subvolume(), Ok(Some("@".to_string())));
+    let state = btrfs_state(PRESET_FLAT, 0, false, false);
+    let joined = ai::core::services::bootloader::BootloaderService::build_plan(&state, "", &plan)
+        .commands
+        .join("\n");
+    assert_rootflags_on_every_cmdline(&joined, "pre-mounted subvol=/@");
+    assert!(!joined.contains("subvol=/@"), "{joined}");
+}
+
+#[test]
+fn btrfs_unsafe_root_subvolume_is_rejected_loudly() {
+    let plan = pre_mounted_plan(Some("/@$(reboot)"));
+    assert!(plan.root_subvolume().is_err());
+    assert!(
+        plan.validate()
+            .iter()
+            .any(|e| e.message.contains("Root btrfs subvolume name")),
+        "validation must block the install: {:?}",
+        plan.validate()
+    );
+    let state = btrfs_state(PRESET_FLAT, 0, false, false);
+    let joined = ai::core::services::bootloader::BootloaderService::build_plan(&state, "", &plan)
+        .commands
+        .join("\n");
+    assert!(
+        !joined.contains("reboot"),
+        "unsafe name leaked into script: {joined}"
+    );
+    assert!(joined.contains("OPTS=$("), "{joined}");
+    assert!(joined.contains(") || exit 1;"), "{joined}");
+}

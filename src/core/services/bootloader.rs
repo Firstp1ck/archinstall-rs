@@ -1,5 +1,5 @@
 use crate::core::state::AppState;
-use crate::core::storage::StoragePlan;
+use crate::core::storage::{StoragePlan, ValidationError};
 use std::process::Command;
 
 #[derive(Clone, Debug)]
@@ -67,13 +67,30 @@ impl BootloaderService {
     /// Inputs:
     /// - `encrypted`: When true, resolves LUKS mapper + UUID and emits `rd.luks.name=…` or
     ///   `cryptdevice=UUID=…` based on `/etc/mkinitcpio.conf` hooks; otherwise emits `root=UUID=… rw`.
+    /// - `root_subvolume`: Result of [`StoragePlan::root_subvolume`]. `Ok(Some(name))` appends
+    ///   `rootflags=subvol=<name>` once to every variant; `Ok(None)` leaves the options unchanged.
     ///
     /// Output:
     /// - A shell script body (no surrounding quotes) suitable for `OPTS=$(…)` substitution.
+    ///   For `Err` (unsafe subvolume name) the snippet prints an error to stderr and exits
+    ///   non-zero, so callers must propagate the substitution's status (`OPTS=$(…) || exit 1`).
     ///
     /// Details:
     /// - Strips btrfs `[@subvol]` suffixes from `findmnt` output before `blkid`/`cryptsetup`.
-    pub(crate) fn boot_options_script(encrypted: bool) -> String {
+    /// - Without `rootflags` (and without `btrfs subvolume set-default`) the kernel mounts the
+    ///   btrfs top level, which has no `/sbin/init` when the system lives in a subvolume.
+    pub(crate) fn boot_options_script(
+        encrypted: bool,
+        root_subvolume: &Result<Option<String>, ValidationError>,
+    ) -> String {
+        let rootflags = match root_subvolume {
+            Ok(Some(name)) => format!(" rootflags=subvol={name}"),
+            Ok(None) => String::new(),
+            // The name is not repeated here: it is exactly what is unsafe to put in the script.
+            Err(_) => {
+                return "echo 'archinstall-rs: unsafe btrfs root subvolume name; refusing to write kernel options' >&2; exit 1".into();
+            }
+        };
         let strip_subvol = "rootdev=$(findmnt -n -o SOURCE /); rootdev=\"${rootdev%%\\[*}\"";
         if encrypted {
             format!(
@@ -83,20 +100,20 @@ impl BootloaderService {
                    underlying=$(cryptsetup status \"$mapper\" | awk '/device:/{{print $2}}'); \
                    luksuuid=$(blkid -s UUID -o value \"$underlying\" || true); \
                    if grep -qP '^HOOKS=.*\\bsystemd\\b' /etc/mkinitcpio.conf; then \
-                     echo \"rd.luks.name=$luksuuid=$mapper root=$rootdev rw\"; \
+                     echo \"rd.luks.name=$luksuuid=$mapper root=$rootdev rw{rootflags}\"; \
                    else \
-                     echo \"cryptdevice=UUID=$luksuuid:$mapper root=$rootdev rw\"; \
+                     echo \"cryptdevice=UUID=$luksuuid:$mapper root=$rootdev rw{rootflags}\"; \
                    fi; \
                  else \
                    rootuuid=$(blkid -s UUID -o value \"$rootdev\" || true); \
-                   echo \"root=UUID=$rootuuid rw\"; \
+                   echo \"root=UUID=$rootuuid rw{rootflags}\"; \
                  fi"
             )
         } else {
             format!(
                 "{strip_subvol}; \
                  rootuuid=$(blkid -s UUID -o value \"$rootdev\" || true); \
-                 echo \"root=UUID=$rootuuid rw\""
+                 echo \"root=UUID=$rootuuid rw{rootflags}\""
             )
         }
     }
@@ -311,7 +328,7 @@ done"
         } else {
             // Build non-UKI limine.conf entries for each selected kernel
             let mut conf = format!(
-                "OPTS=$({boot_options_script}); cat > {esp}/limine.conf <<LIMINEOF\ntimeout: 5\n"
+                "OPTS=$({boot_options_script}) || exit 1; cat > {esp}/limine.conf <<LIMINEOF\ntimeout: 5\n"
             );
             for kernel in state.selected_kernels.iter() {
                 let ka = kernel_artifacts(kernel);
@@ -410,7 +427,10 @@ HOOK_EOF"
             esp
         ));
 
-        let boot_options_script = Self::boot_options_script(encrypted);
+        let boot_options_script =
+            Self::boot_options_script(encrypted, &storage_plan.root_subvolume());
+        // grub-mkconfig's 10_linux adds rootflags=subvol= itself; passing it here would duplicate it.
+        let grub_boot_options_script = Self::boot_options_script(encrypted, &Ok(None));
         let uki = Self::uki_requested(state)
             || (state.bootloader_index == 2 && state.is_secure_boot_enabled());
         let ucode = detect_microcode();
@@ -468,12 +488,12 @@ HOOK_EOF"
                     } else {
                         let ucode_line = systemd_boot_ucode_line(ucode);
                         cmds.push(chroot_cmd(&format!(
-                            "OPTS=$({boot_options_script}); cat > {esp}/loader/entries/{conf_name}.conf <<EOF\ntitle   Arch Linux{title_suffix}\nlinux   /{vmlinuz}\n{ucode_line}initrd  /{initramfs}\noptions $OPTS\nEOF",
+                            "OPTS=$({boot_options_script}) || exit 1; cat > {esp}/loader/entries/{conf_name}.conf <<EOF\ntitle   Arch Linux{title_suffix}\nlinux   /{vmlinuz}\n{ucode_line}initrd  /{initramfs}\noptions $OPTS\nEOF",
                             vmlinuz = ka.vmlinuz,
                             initramfs = ka.initramfs,
                         )));
                         cmds.push(chroot_cmd(&format!(
-                            "OPTS=$({boot_options_script}); cat > {esp}/loader/entries/{conf_name}-fallback.conf <<EOF\ntitle   Arch Linux{title_suffix} (fallback initramfs)\nlinux   /{vmlinuz}\n{ucode_line}initrd  /{initramfs_fb}\noptions $OPTS\nEOF",
+                            "OPTS=$({boot_options_script}) || exit 1; cat > {esp}/loader/entries/{conf_name}-fallback.conf <<EOF\ntitle   Arch Linux{title_suffix} (fallback initramfs)\nlinux   /{vmlinuz}\n{ucode_line}initrd  /{initramfs_fb}\noptions $OPTS\nEOF",
                             vmlinuz = ka.vmlinuz,
                             initramfs_fb = ka.initramfs_fallback,
                         )));
@@ -501,7 +521,7 @@ HOOK_EOF"
                 // For LUKS, inject rd.luks.name / root= into GRUB_CMDLINE_LINUX before grub-mkconfig
                 if encrypted {
                     cmds.push(chroot_cmd(
-                        &format!("OPTS=$({boot_options_script}); \
+                        &format!("OPTS=$({grub_boot_options_script}); \
                          sed -i \"s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\\\"$OPTS\\\"|\" /etc/default/grub")
                     ));
                 }
@@ -623,7 +643,7 @@ HOOK_EOF",
                             .map(|u| format!(" initrd=%d:\\EFI\\Linux\\{u}"))
                             .unwrap_or_default();
                         cmds.push(chroot_cmd(&format!(
-                            "OPTS=$({boot_options_script}); cat > {esp}/startup.nsh <<'NSHEOF'\n\
+                            "OPTS=$({boot_options_script}) || exit 1; cat > {esp}/startup.nsh <<'NSHEOF'\n\
 @echo -off\n\
 for %d in FS0 FS1 FS2 FS3 FS4 FS5 FS6 FS7 FS8 FS9\n\
   if exist %d:\\EFI\\Linux\\{vmlinuz} then\n\
@@ -674,7 +694,7 @@ HOOK_EOF",
                              PART=$(lsblk -no PARTN \"$BOOTSRC\"); \
                              PARTUUID=$(lsblk -no PARTUUID \"$BOOTSRC\" 2>/dev/null | head -1 | tr 'A-Z' 'a-z'); \
                              {nvram_cleanup}; \
-                             OPTS=$({boot_options_script}); \
+                             OPTS=$({boot_options_script}) || exit 1; \
                              echo \"EFISTUB-DIAG: esp={esp} bootsrc=$BOOTSRC disk=/dev/$DISK part=$PART\"; \
                              if [ -z \"$BOOTSRC\" ] || [ -z \"$DISK\" ] || [ -z \"$PART\" ]; then \
                                echo 'EFISTUB-DIAG: failed to resolve ESP source/disk/partition from findmnt/lsblk'; \
@@ -774,6 +794,51 @@ HOOK_EOF",
 mod tests {
     use super::BootloaderService;
     use crate::app::AppState;
+    use crate::core::storage::ValidationError;
+
+    #[test]
+    fn boot_options_rootflags_appended_once_per_variant() {
+        let plain = BootloaderService::boot_options_script(false, &Ok(Some("@".into())));
+        assert_eq!(plain.matches("rootflags=subvol=@").count(), 1, "{plain}");
+        assert!(
+            plain.contains("root=UUID=$rootuuid rw rootflags=subvol=@\""),
+            "{plain}"
+        );
+
+        let luks = BootloaderService::boot_options_script(true, &Ok(Some("@".into())));
+        // rd.luks.name, cryptdevice and the not-actually-encrypted fallback branch.
+        assert_eq!(
+            luks.matches(" rw rootflags=subvol=@\"").count(),
+            3,
+            "{luks}"
+        );
+        assert!(!luks.contains(" rw\""), "{luks}");
+
+        for encrypted in [false, true] {
+            let none = BootloaderService::boot_options_script(encrypted, &Ok(None));
+            assert!(!none.contains("rootflags"), "{none}");
+        }
+    }
+
+    #[test]
+    fn boot_options_unsafe_subvolume_aborts_the_caller() {
+        let script = BootloaderService::boot_options_script(
+            false,
+            &Err(ValidationError {
+                message: "unsafe".into(),
+            }),
+        );
+        assert!(!script.contains("rootflags"), "{script}");
+        // Same propagation pattern the bootloader call sites use.
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!("OPTS=$({script}) || exit 1; echo reached"))
+            .output()
+            .expect("bash runs");
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("reached"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unsafe btrfs root subvolume"));
+    }
 
     #[test]
     fn systemd_boot_ucode_line_ends_in_a_real_newline() {

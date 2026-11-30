@@ -2014,6 +2014,61 @@ mod tests {
         }
     }
 
+    fn btrfs_root_with_subvolume(subvol: Option<&str>) -> PlannedMount {
+        PlannedMount {
+            source: "/dev/sda2".into(),
+            target: "/mnt".into(),
+            fstype: "btrfs".into(),
+            options: vec![],
+            is_swap: false,
+            subvolume: subvol.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn root_subvolume_from_automatic_presets() {
+        for (preset, expected) in [(0, None), (1, Some("@")), (2, Some("@"))] {
+            let mut state = AppState::new(true);
+            state.disks_selected_device = Some("/dev/sda".into());
+            state.btrfs_subvolume_preset = preset;
+            let plan = StoragePlanner::compile(&state).expect("compile");
+            assert_eq!(
+                plan.root_subvolume(),
+                Ok(expected.map(str::to_string)),
+                "preset={preset}"
+            );
+        }
+    }
+
+    #[test]
+    fn root_subvolume_normalises_findmnt_names() {
+        let cases = [
+            (Some("/@"), Some("@")),
+            (Some("@"), Some("@")),
+            (Some("/@root/sub"), Some("@root/sub")),
+            (Some("/"), None),
+            (None, None),
+        ];
+        for (raw, expected) in cases {
+            let plan = make_pre_mounted_plan(vec![btrfs_root_with_subvolume(raw)]);
+            assert_eq!(
+                plan.root_subvolume(),
+                Ok(expected.map(str::to_string)),
+                "raw={raw:?}"
+            );
+            assert!(plan.validate().is_empty(), "raw={raw:?}");
+        }
+    }
+
+    #[test]
+    fn root_subvolume_rejects_shell_unsafe_names() {
+        for raw in ["@ x", "@;reboot", "@$(id)", "@'", "@\"", "@`id`", "@\\"] {
+            let plan = make_pre_mounted_plan(vec![btrfs_root_with_subvolume(Some(raw))]);
+            assert!(plan.root_subvolume().is_err(), "raw={raw:?}");
+            assert_eq!(plan.validate().len(), 1, "raw={raw:?}");
+        }
+    }
+
     #[test]
     fn test_pre_mounted_no_partition_commands() {
         let plan = make_pre_mounted_plan(vec![PlannedMount {

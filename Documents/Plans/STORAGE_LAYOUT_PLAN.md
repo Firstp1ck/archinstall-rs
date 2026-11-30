@@ -222,6 +222,8 @@ Old services deprecated:
 
 - [x] `fstab_check_commands()` validates each subvolume mount via `mountpoint -q` checks.
 
+- [x] Kernel cmdline: `StoragePlan::root_subvolume()` (the `/mnt` mount's subvolume, leading `/` from findmnt stripped, restricted to `[A-Za-z0-9@._/-]`) feeds `BootloaderService::boot_options_script`, which appends `rootflags=subvol=<name>` for systemd-boot entries, Limine (non-UKI), EFISTUB (efibootmgr, `startup.nsh`, pacman hook) and the UKI `/etc/kernel/cmdline`. GRUB is left to `grub-mkconfig`, which adds the flag itself. No `btrfs subvolume set-default`, so the top level stays the default subvolume.
+
 - [x] Config persistence:
   - Added `btrfs_subvolume_preset` (String: "flat"/"standard"/"extended") to `ConfigDisks` in `src/app/config/types.rs`.
   - Wired save/load in `src/app/config/io.rs`.

@@ -21,7 +21,8 @@ impl SysConfigService {
         let mut cmds: Vec<InstallCmd> = Vec::new();
         let encrypted = storage_plan.has_encryption();
         let uki = BootloaderService::uki_requested(state);
-        let boot_options_script = BootloaderService::boot_options_script(encrypted);
+        let boot_options_script =
+            BootloaderService::boot_options_script(encrypted, &storage_plan.root_subvolume());
 
         const MKINITCPIO_P: &str = "out=$(mkinitcpio -P 2>&1); rc=$?; printf '%s\\n' \"$out\"; if [ \"$rc\" -ne 0 ]; then if printf '%s\\n' \"$out\" | grep -q '^==> ERROR:'; then exit \"$rc\"; fi; if printf '%s\\n' \"$out\" | grep -q 'WARNING: errors were encountered during the build'; then echo 'mkinitcpio returned warnings-only non-zero exit; continuing install' >&2; else exit \"$rc\"; fi; fi";
 

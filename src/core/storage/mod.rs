@@ -702,6 +702,10 @@ impl StoragePlan {
     pub fn validate(&self) -> Vec<ValidationError> {
         let mut errors = Vec::new();
 
+        if let Err(e) = self.root_subvolume() {
+            errors.push(e);
+        }
+
         if self.mode == StorageMode::PreMounted {
             let has_root = self.mounts.iter().any(|m| m.target == "/mnt");
             if !has_root {
@@ -794,6 +798,43 @@ impl StoragePlan {
             }
         }
         None
+    }
+
+    /// What: Returns the btrfs subvolume the installed system's `/` lives on.
+    ///
+    /// Output:
+    /// - `Ok(Some(name))` for a root mount with a subvolume, without a leading `/`
+    ///   (pre-mounted findmnt reports `subvol=/@`, the kernel's `rootflags=subvol=` takes `@`).
+    /// - `Ok(None)` for non-btrfs roots, the flat preset, or the top-level subvolume (`/`).
+    /// - `Err` when the name contains characters outside `[A-Za-z0-9@._/-]`.
+    ///
+    /// Details:
+    /// - The name is embedded unquoted in generated shell, heredocs and the kernel cmdline,
+    ///   so anything outside the safe set is rejected rather than quoted.
+    pub fn root_subvolume(&self) -> Result<Option<String>, ValidationError> {
+        let Some(raw) = self
+            .mounts
+            .iter()
+            .find(|m| m.target == "/mnt" && !m.is_swap)
+            .and_then(|m| m.subvolume.as_deref())
+        else {
+            return Ok(None);
+        };
+        let name = raw.trim_start_matches('/');
+        if name.is_empty() {
+            return Ok(None);
+        }
+        let safe = name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '_' | '/' | '-'));
+        if !safe {
+            return Err(ValidationError {
+                message: format!(
+                    "Root btrfs subvolume name {raw:?} contains characters outside [A-Za-z0-9@._/-]"
+                ),
+            });
+        }
+        Ok(Some(name.to_string()))
     }
 
     pub fn esp_device_path(&self) -> Option<String> {
