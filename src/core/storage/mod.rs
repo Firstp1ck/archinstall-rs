@@ -316,16 +316,6 @@ impl AutoRootFilesystem {
             Self::Xfs => "xfs",
         }
     }
-
-    /// The package with this filesystem's mkfs, fsck and repair tools. pacstrap pulls in
-    /// `e2fsprogs` as a dependency, but not the other two.
-    pub fn tools_package(self) -> &'static str {
-        match self {
-            Self::Btrfs => "btrfs-progs",
-            Self::Ext4 => "e2fsprogs",
-            Self::Xfs => "xfsprogs",
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -796,6 +786,33 @@ impl StoragePlan {
         errors
     }
 
+    /// Packages with the check and repair tools (fsck, xfs_repair, btrfs check) for every
+    /// filesystem the installer creates or the installed system mounts.
+    ///
+    /// pacstrap pulls in only `e2fsprogs` as a dependency. Without the others the target
+    /// cannot check or repair its own filesystems, and systemd-fsck silently skips them at
+    /// boot. Pre-mounted filesystems are included: the installed system mounts them too.
+    pub fn filesystem_tools_packages(&self) -> std::collections::BTreeSet<&'static str> {
+        let created = self
+            .devices
+            .iter()
+            .flat_map(|d| d.partitions.iter().map(|p| p.filesystem.fstype.as_str()));
+        let stacked = self
+            .stacks
+            .iter()
+            .filter_map(|s| s.filesystem.as_ref().map(|f| f.fstype.as_str()));
+        let mounted = self
+            .mounts
+            .iter()
+            .filter(|m| !m.is_swap)
+            .map(|m| m.fstype.as_str());
+        created
+            .chain(stacked)
+            .chain(mounted)
+            .filter_map(filesystem_tools_package)
+            .collect()
+    }
+
     pub fn root_device_path(&self) -> Option<String> {
         for mount in &self.mounts {
             if mount.target == "/mnt" && !mount.is_swap {
@@ -913,6 +930,20 @@ impl StoragePlan {
 
 /// True when `size` is a plain decimal byte length (manual UI and typical configs).
 /// Values like `100%` or `512MiB` are treated as absolute `parted` end coordinates.
+/// The package with the tools for `fstype`, a planner name (`fat32`) or a kernel/findmnt
+/// name (`vfat`). `None` for swap, the BIOS boot partition and types without a known package.
+pub(crate) fn filesystem_tools_package(fstype: &str) -> Option<&'static str> {
+    Some(match fstype {
+        "btrfs" => "btrfs-progs",
+        "ext2" | "ext3" | "ext4" => "e2fsprogs",
+        "xfs" => "xfsprogs",
+        "f2fs" => "f2fs-tools",
+        "vfat" | "fat12" | "fat16" | "fat32" => "dosfstools",
+        "exfat" => "exfatprogs",
+        _ => return None,
+    })
+}
+
 pub(crate) fn spec_size_is_byte_length(size: &str) -> bool {
     let s = size.trim();
     !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())

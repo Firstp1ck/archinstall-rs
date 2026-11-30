@@ -6,6 +6,16 @@ fn make_state() -> ai::app::AppState {
     ai::app::AppState::new(true)
 }
 
+/// A storage plan without filesystems, for pacstrap tests that are not about storage.
+fn no_storage() -> ai::core::storage::StoragePlan {
+    ai::core::storage::StoragePlan {
+        devices: vec![],
+        mounts: vec![],
+        mode: ai::core::storage::StorageMode::Automatic,
+        stacks: vec![],
+    }
+}
+
 /// Each step as the install log prints it, one per line.
 fn logged(cmds: &[ai::common::install_cmd::InstallCmd]) -> String {
     cmds.iter()
@@ -352,9 +362,12 @@ fn dry_run_previews_the_same_pacstrap_command_as_a_live_install() {
         version: String::new(),
         description: String::new(),
     });
-    let dry = ai::core::services::system::SystemService::build_pacstrap_plan(&state).commands;
+    let dry = ai::core::services::system::SystemService::build_pacstrap_plan(&state, &no_storage())
+        .commands;
     state.dry_run = false;
-    let live = ai::core::services::system::SystemService::build_pacstrap_plan(&state).commands;
+    let live =
+        ai::core::services::system::SystemService::build_pacstrap_plan(&state, &no_storage())
+            .commands;
     let pacstrap = |cmds: &[String]| {
         cmds.iter()
             .find(|c| c.contains("pacstrap -K /mnt"))
@@ -571,7 +584,8 @@ fn fstab_generates_and_checks_mountpoints() {
 fn system_pacstrap_plan_includes_pacstrap_when_not_dry_run() {
     let state = ai::app::AppState::new(false); // non-dry-run branch
     // Ensure at least one kernel is present (AppState::new adds 'linux' by default)
-    let plan = ai::core::services::system::SystemService::build_pacstrap_plan(&state);
+    let plan =
+        ai::core::services::system::SystemService::build_pacstrap_plan(&state, &no_storage());
     let joined = plan.commands.join("\n");
     assert!(joined.contains("pacman -Syy"), "{joined}");
     assert!(joined.contains(" pacstrap -K /mnt "), "{joined}");
@@ -582,7 +596,8 @@ fn system_pacstrap_plan_skips_desktop_packages_when_mode_is_server() {
     let mut state = make_state();
     state.experience_mode_index = 2; // Server
 
-    let plan = ai::core::services::system::SystemService::build_pacstrap_plan(&state);
+    let plan =
+        ai::core::services::system::SystemService::build_pacstrap_plan(&state, &no_storage());
     let joined = plan.commands.join("\n");
 
     // Sanity: we still build a pacstrap command.
@@ -604,7 +619,8 @@ fn system_pacstrap_plan_skips_login_manager_and_polkit_outside_desktop_mode() {
     state.selected_desktop_envs.insert("Sway".into());
     state.selected_login_manager = Some("sddm".into());
 
-    let plan = ai::core::services::system::SystemService::build_pacstrap_plan(&state);
+    let plan =
+        ai::core::services::system::SystemService::build_pacstrap_plan(&state, &no_storage());
     let joined = plan.commands.join("\n");
 
     assert!(joined.contains(" pacstrap -K /mnt "), "{joined}");
@@ -956,7 +972,8 @@ fn uki_pacstrap_includes_systemd_ukify_when_enabled() {
     state.disks_selected_device = Some("/dev/sda".into());
     state.uki_enabled = true;
     state.bootloader_index = 0; // systemd-boot
-    let plan = ai::core::services::system::SystemService::build_pacstrap_plan(&state);
+    let plan =
+        ai::core::services::system::SystemService::build_pacstrap_plan(&state, &no_storage());
     let joined = plan.commands.join("\n");
     assert!(
         joined.contains("systemd-ukify"),
@@ -970,7 +987,8 @@ fn uki_pacstrap_omits_systemd_ukify_for_grub() {
     state.disks_selected_device = Some("/dev/sda".into());
     state.uki_enabled = true;
     state.bootloader_index = 1; // GRUB — UKI not integrated
-    let plan = ai::core::services::system::SystemService::build_pacstrap_plan(&state);
+    let plan =
+        ai::core::services::system::SystemService::build_pacstrap_plan(&state, &no_storage());
     let joined = plan.commands.join("\n");
     assert!(
         !joined.contains("systemd-ukify"),
@@ -1321,7 +1339,9 @@ fn make_live_plan_state() -> ai::app::AppState {
 }
 
 fn pacstrap_packages(state: &ai::app::AppState) -> std::collections::BTreeSet<String> {
-    let plan = ai::core::services::system::SystemService::build_pacstrap_plan(state);
+    let storage_plan = ai::core::storage::planner::StoragePlanner::compile(state)
+        .expect("storage plan should compile");
+    let plan = ai::core::services::system::SystemService::build_pacstrap_plan(state, &storage_plan);
     let line = plan
         .commands
         .iter()

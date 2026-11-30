@@ -3696,4 +3696,78 @@ mod tests {
         let state = crate::core::state::AppState::new(true);
         assert_eq!(state.auto_root_filesystem, AutoRootFilesystem::Btrfs);
     }
+
+    // ── Filesystem tools for the installed system ──
+
+    #[test]
+    fn filesystem_tools_cover_every_created_and_mounted_filesystem() {
+        use std::collections::BTreeSet;
+        let tools =
+            |plan: &StoragePlan| -> BTreeSet<&'static str> { plan.filesystem_tools_packages() };
+
+        // Manual: every partition type the editor offers, swap and BIOS boot add nothing.
+        let mut state = make_manual_state();
+        state.firmware_uefi_override = Some(true);
+        let gib: u64 = 1 << 30;
+        for (i, (role, fs, mp)) in [
+            ("BOOT", "fat32", "/boot"),
+            ("SWAP", "linux-swap", ""),
+            ("ROOT", "ext4", "/"),
+            ("OTHER", "xfs", "/srv/a"),
+            ("OTHER", "f2fs", "/srv/b"),
+            ("OTHER", "ext3", "/srv/c"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let start = (1u64 << 20) + i as u64 * gib;
+            state
+                .disks_partitions
+                .push(crate::core::types::DiskPartitionSpec {
+                    name: Some("/dev/sda".into()),
+                    role: Some(role.into()),
+                    fs: Some(fs.into()),
+                    start: Some(start.to_string()),
+                    size: Some(gib.to_string()),
+                    mountpoint: (!mp.is_empty()).then(|| mp.into()),
+                    ..Default::default()
+                });
+        }
+        let plan = StoragePlanner::compile(&state).expect("manual plan");
+        assert_eq!(
+            tools(&plan),
+            BTreeSet::from(["dosfstools", "e2fsprogs", "f2fs-tools", "xfsprogs"])
+        );
+
+        // Manual with a btrfs root inside LUKS: the filesystem on the mapper still counts.
+        let mut state = make_manual_state();
+        esp_root_specs(&mut state);
+        state.disks_partitions[1].encrypt = Some(true);
+        state.disk_encryption_password = "pw".into();
+        state.disk_encryption_password_confirm = "pw".into();
+        let plan = StoragePlanner::compile(&state).expect("manual luks plan");
+        assert_eq!(tools(&plan), BTreeSet::from(["btrfs-progs", "dosfstools"]));
+
+        // Pre-mounted: findmnt names (vfat, ext4) map like the planner's own names.
+        let plan = StoragePlanner::pre_mounted_plan_from(
+            &uefi_state(),
+            Some(findmnt_json("xfs").as_bytes()),
+            "/dev/vda4 partition 2G 0B -2\n",
+        )
+        .expect("pre-mounted plan");
+        assert_eq!(
+            tools(&plan),
+            BTreeSet::from(["dosfstools", "e2fsprogs", "xfsprogs"])
+        );
+
+        // Automatic: the chosen root plus the ESP on UEFI, the root alone on BIOS.
+        for (uefi, expected) in [
+            (true, BTreeSet::from(["dosfstools", "xfsprogs"])),
+            (false, BTreeSet::from(["xfsprogs"])),
+        ] {
+            let state = auto_state(AutoRootFilesystem::Xfs, uefi, true, true);
+            let plan = StoragePlanner::compile(&state).expect("auto plan");
+            assert_eq!(tools(&plan), expected, "uefi={uefi}");
+        }
+    }
 }

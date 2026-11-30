@@ -719,7 +719,7 @@ impl AppState {
         ));
         sections.push((
             "System package installations".into(),
-            SystemService::build_pacstrap_plan(self)
+            SystemService::build_pacstrap_plan(self, &storage_plan)
                 .commands
                 .into_iter()
                 .map(InstallCmd::shell)
