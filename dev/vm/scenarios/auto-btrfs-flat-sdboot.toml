@@ -1,0 +1,94 @@
+# Best-effort (automatic) partitioning on UEFI: ESP + btrfs root without subvolumes (Flat
+# preset), systemd-boot without UKI, Minimal experience, no swap, no LUKS.
+#
+# Covers: the installer's default partitioning path end to end, and the harness pipeline
+# itself. Best-effort mode always formats the root as btrfs, so the ext4 baseline uses manual
+# partitioning instead (baseline-ext4-sdboot).
+#
+# Owner: F00. Status: validated by F00.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Best-effort partition layout"
+btrfs_subvolume_preset = "flat"
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "systemd-boot"
+
+[system]
+hostname = "vmhauto"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "CopyISO"
+'''
+
+[scenario]
+description = "Best-effort layout, btrfs flat root, systemd-boot, Minimal"
+owner = "F00"
+status = "validated"
+firmware = "uefi"
+install_timeout = 2400
+boot_timeout = 240
+
+[credentials]
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+
+[install]
+disk_mode = "auto"
+target_disk = "/dev/vda"
+
+[[assert]]
+name = "root filesystem is btrfs"
+cmd = "findmnt -no FSTYPE /"
+equals = "btrfs"
+
+[[assert]]
+name = "systemd-boot is installed"
+cmd = "bootctl is-installed"
+expect_rc = 0
+
+[[assert]]
+name = "hostname from config"
+cmd = "cat /etc/hostname"
+equals = "vmhauto"
