@@ -1841,3 +1841,67 @@ fn grub_bios_reads_its_config_from_boot_even_with_an_efi_mount() {
         assert!(!joined.contains("/efi/grub"), "{target}: {joined}");
     }
 }
+
+/// Runs the `arch-chroot /mnt bash -lc '<inner>'` command `cmd` on the host with `/etc` moved
+/// under `root`.
+fn run_chroot_cmd_under(cmd: &str, root: &std::path::Path) {
+    let inner = cmd
+        .strip_prefix("arch-chroot /mnt bash -lc '")
+        .and_then(|c| c.strip_suffix('\''))
+        .expect("chroot command")
+        .replace("'\\''", "'")
+        .replace("/etc/", &format!("{}/etc/", root.display()));
+    let status = std::process::Command::new("bash")
+        .args(["-c", &inner])
+        .status()
+        .expect("bash");
+    assert!(status.success(), "{inner}");
+}
+
+#[test]
+fn efistub_uki_fallback_hook_keeps_its_loop_variable() {
+    // Earlier releases wrote this hook through an unquoted heredoc, so `$f` was expanded
+    // (to nothing) while installing and the hook never copied anything.
+    let mut state = make_state(); // UEFI
+    state.disks_selected_device = Some("/dev/sda".into());
+    state.bootloader_index = 2;
+    state.uki_enabled = true;
+    let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state).unwrap();
+    let esp = storage_plan.esp_chroot_mountpoint().to_string();
+    let plan = ai::core::services::bootloader::BootloaderService::build_plan(
+        &state,
+        "/dev/sda",
+        &storage_plan,
+    );
+    let cmd = plan
+        .commands
+        .iter()
+        .find(|c| c.contains("99-efistub-uki-fallback.hook"))
+        .expect("fallback hook command");
+
+    let root = std::env::temp_dir().join(format!("ai-uki-hook-{}", std::process::id()));
+    std::fs::create_dir_all(root.join(format!(".{esp}/EFI/Linux"))).unwrap();
+    run_chroot_cmd_under(cmd, &root);
+    let hook =
+        std::fs::read_to_string(root.join("etc/pacman.d/hooks/99-efistub-uki-fallback.hook"))
+            .unwrap();
+    let exec = hook
+        .lines()
+        .find_map(|l| l.strip_prefix("Exec = "))
+        .expect("Exec line");
+    assert!(exec.contains("\"$f\""), "{hook}");
+
+    // Run the Exec line as pacman would (it splits the line into words, honouring quotes):
+    // the default UKI must be copied to the removable-media path.
+    let uki = root.join(format!(".{esp}/EFI/Linux/arch-linux.efi"));
+    std::fs::write(&uki, b"uki").unwrap();
+    let exec = exec.replace(&format!("{esp}/"), &format!("{}{esp}/", root.display()));
+    let status = std::process::Command::new("bash")
+        .args(["-c", "eval \"set -- $1\"; exec \"$@\"", "_", &exec])
+        .status()
+        .unwrap();
+    assert!(status.success(), "{exec}");
+    let copied = std::fs::read(root.join(format!(".{esp}/EFI/BOOT/BOOTX64.EFI"))).unwrap();
+    assert_eq!(copied, b"uki");
+    std::fs::remove_dir_all(&root).ok();
+}

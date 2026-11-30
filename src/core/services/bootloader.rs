@@ -366,7 +366,7 @@ done"
                  install -m 0644 /usr/share/limine/BOOTX64.EFI {esp}/EFI/BOOT/BOOTX64.EFI"
             )));
             out.push(chroot_cmd(&format!(
-                "install -d -m 0755 /etc/pacman.d/hooks && cat > /etc/pacman.d/hooks/99-limine.hook <<HOOK_EOF\n\
+                "install -d -m 0755 /etc/pacman.d/hooks && cat > /etc/pacman.d/hooks/99-limine.hook <<'HOOK_EOF'\n\
 [Trigger]\n\
 Operation = Install\n\
 Operation = Upgrade\n\
@@ -559,14 +559,16 @@ HOOK_EOF"
                             uki_default = first_ka.uki_default,
                         )));
 
-                        // Pacman hook: refresh fallback copy on kernel upgrade (any selected kernel)
+                        // Pacman hook: refresh fallback copy on kernel upgrade (any selected kernel).
+                        // The heredoc is quoted: `$f` belongs to the hook's shell, and an
+                        // unquoted one expanded it to nothing while writing the file.
                         let hook_targets: String = state
                             .selected_kernels
                             .iter()
                             .map(|k| format!("Target = {k}\n"))
                             .collect();
                         cmds.push(chroot_cmd(&format!(
-                            "install -d -m 0755 /etc/pacman.d/hooks && cat > /etc/pacman.d/hooks/99-efistub-uki-fallback.hook <<HOOK_EOF\n\
+                            "install -d -m 0755 /etc/pacman.d/hooks && cat > /etc/pacman.d/hooks/99-efistub-uki-fallback.hook <<'HOOK_EOF'\n\
 [Trigger]\n\
 Operation = Install\n\
 Operation = Upgrade\n\
@@ -576,7 +578,7 @@ Type = Package\n\
 [Action]\n\
 Description = Refresh UEFI fallback UKI copy after kernel upgrade\n\
 When = PostTransaction\n\
-Exec = /bin/sh -c \"for f in {esp}/EFI/Linux/{uki_default} {esp}/EFI/Linux/{uki_fallback}; do [ -f \\\"$f\\\" ] && /usr/bin/install -Dm 0644 \\\"$f\\\" {esp}/EFI/BOOT/BOOTX64.EFI && break; done\"\n\
+Exec = /bin/sh -c 'for f in {esp}/EFI/Linux/{uki_default} {esp}/EFI/Linux/{uki_fallback}; do [ -f \"$f\" ] && /usr/bin/install -Dm 0644 \"$f\" {esp}/EFI/BOOT/BOOTX64.EFI && break; done'\n\
 HOOK_EOF",
                             uki_default = first_ka.uki_default,
                             uki_fallback = first_ka.uki_fallback,
