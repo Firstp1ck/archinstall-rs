@@ -14,6 +14,15 @@ impl UserSetupPlan {
 
 pub struct UserSetupService;
 
+/// systemd unit of a login-manager package. The LightDM greeters are packages that depend
+/// on `lightdm`, which owns the service; the other choices ship a unit named after the package.
+fn display_manager_service(login_manager: &str) -> &str {
+    match login_manager {
+        "lightdm-gtk-greeter" | "lightdm-slick-greeter" => "lightdm",
+        other => other,
+    }
+}
+
 impl UserSetupService {
     pub fn build_plan(state: &AppState) -> UserSetupPlan {
         let mut cmds: Vec<InstallCmd> = Vec::new();
@@ -58,8 +67,17 @@ impl UserSetupService {
         // Only the active profile installs a login manager, so only it may enable one.
         let login_manager = state.active_profile().login_manager;
         if let Some(lm) = &login_manager {
+            if lm == "lightdm-slick-greeter" {
+                // LightDM starts lightdm-gtk-greeter unless told otherwise.
+                cmds.push(InstallCmd::shell(
+                    "install -d /mnt/etc/lightdm/lightdm.conf.d && printf '[Seat:*]\\n\
+                     greeter-session=lightdm-slick-greeter\\n' \
+                     > /mnt/etc/lightdm/lightdm.conf.d/50-greeter.conf",
+                ));
+            }
             cmds.push(InstallCmd::shell(format!(
-                "systemctl --root=/mnt enable {lm}"
+                "systemctl --root=/mnt enable {}",
+                display_manager_service(lm)
             )));
         }
 
@@ -78,5 +96,82 @@ impl UserSetupService {
         ));
 
         UserSetupPlan::new(cmds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan_for(login_manager: &str) -> Vec<String> {
+        let mut state = AppState::new(true);
+        state.experience_mode_index = 0;
+        state.selected_desktop_envs = ["Xfce4".to_string()].into_iter().collect();
+        state.selected_login_manager = Some(login_manager.into());
+        UserSetupService::build_plan(&state)
+            .commands
+            .iter()
+            .map(|c| c.for_log())
+            .collect()
+    }
+
+    #[test]
+    fn lightdm_greeters_enable_the_lightdm_service() {
+        for greeter in ["lightdm-gtk-greeter", "lightdm-slick-greeter"] {
+            let cmds = plan_for(greeter);
+            assert!(
+                cmds.iter()
+                    .any(|c| c == "systemctl --root=/mnt enable lightdm"),
+                "{greeter}: {cmds:?}"
+            );
+            assert!(
+                !cmds
+                    .iter()
+                    .any(|c| c.contains(&format!("enable {greeter}"))),
+                "{greeter}: {cmds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn slick_greeter_is_selected_in_lightdm_config() {
+        let slick = plan_for("lightdm-slick-greeter").join("\n");
+        assert!(
+            slick.contains("greeter-session=lightdm-slick-greeter"),
+            "{slick}"
+        );
+        // Run the generated command against a scratch root to check the file it writes.
+        let cmd = plan_for("lightdm-slick-greeter")
+            .into_iter()
+            .find(|c| c.contains("lightdm.conf.d"))
+            .expect("drop-in command");
+        let root = std::env::temp_dir().join(format!("ai-lightdm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(cmd.replace("/mnt/", &format!("{}/", root.display())))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let written =
+            std::fs::read_to_string(root.join("etc/lightdm/lightdm.conf.d/50-greeter.conf"))
+                .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(written, "[Seat:*]\ngreeter-session=lightdm-slick-greeter\n");
+        let gtk = plan_for("lightdm-gtk-greeter").join("\n");
+        assert!(!gtk.contains("greeter-session"), "{gtk}");
+    }
+
+    #[test]
+    fn other_login_managers_enable_their_own_unit() {
+        for lm in ["gdm", "sddm", "ly"] {
+            let cmds = plan_for(lm);
+            assert!(
+                cmds.iter()
+                    .any(|c| c == &format!("systemctl --root=/mnt enable {lm}")),
+                "{lm}: {cmds:?}"
+            );
+        }
     }
 }
