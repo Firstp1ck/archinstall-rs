@@ -295,22 +295,32 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn chpasswd_spawn_path_sends_exact_bytes_to_stub_arch_chroot() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write;
 
         let dir = tempfile::tempdir().unwrap();
         let args_file = dir.path().join("args");
         let stdin_file = dir.path().join("stdin");
         let stub = dir.path().join("arch-chroot");
-        std::fs::write(
-            &stub,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\n",
-                args_file.display(),
-                stdin_file.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\n",
+            args_file.display(),
+            stdin_file.display()
+        );
+        // A child process writes the stub: a write descriptor held by this process could leak
+        // into a sibling test's fork and make the exec below fail with ETXTBSY.
+        let mut writer = Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&stub)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        assert!(writer.wait().unwrap().success());
 
         // The stub's own `cat` and `printf` resolve through this PATH as well.
         let search_path = format!("{}:/usr/bin:/bin", dir.path().display());

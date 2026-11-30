@@ -1,5 +1,7 @@
 use archinstall_rs as ai;
 
+mod support;
+
 fn make_state() -> ai::app::AppState {
     ai::app::AppState::new(true)
 }
@@ -1508,7 +1510,6 @@ fn btrfs_subvol_efistub_non_uki_nvram_cmdline_carries_rootflags() {
 /// host is read or written. Returns (startup.nsh kernel line, hook text, helper path, sandbox).
 #[cfg(unix)]
 fn run_efistub_writers(preset: usize, luks: bool) -> (String, String, String, tempfile::TempDir) {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path().to_str().expect("utf-8 temp path").to_string();
     let bin = tmp.path().join("bin");
@@ -1517,8 +1518,7 @@ fn run_efistub_writers(preset: usize, luks: bool) -> (String, String, String, te
     }
     let stub = |name: &str, body: &str| {
         let path = bin.join(name);
-        std::fs::write(&path, format!("#!/bin/bash\n{body}\n")).expect("write stub");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        support::write_exec(&path, &format!("#!/bin/bash\n{body}\n"));
     };
     // arch-chroot /mnt bash -lc '<script>': run the script without login profiles.
     stub("arch-chroot", "exec bash --norc --noprofile -c \"$4\"");

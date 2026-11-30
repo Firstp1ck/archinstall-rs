@@ -10,8 +10,9 @@
 // Windows dry-run builds must still compile the remaining test targets.
 #![cfg(unix)]
 
+mod support;
+
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -28,8 +29,7 @@ fn find_tool(name: &str) -> Option<PathBuf> {
 }
 
 fn write_exec(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(path, body);
 }
 
 struct Sandbox {
