@@ -10,6 +10,7 @@ use crate::app::{
 };
 
 use super::types::*;
+use crate::core::storage::AutoRootFilesystem;
 
 #[derive(Debug)]
 pub enum ConfigLoadError {
@@ -116,6 +117,7 @@ impl AppState {
                 }
                 .into(),
             ),
+            root_filesystem: Some(self.auto_root_filesystem.name().into()),
         };
         let encryption_type = match self.disk_encryption_type_index {
             0 => "None",
@@ -680,6 +682,18 @@ impl AppState {
                 0,
             ),
         };
+        self.auto_root_filesystem = match cfg.disks.root_filesystem.as_deref() {
+            None => AutoRootFilesystem::default(),
+            Some(fs) => {
+                let names = AutoRootFilesystem::ALL.map(AutoRootFilesystem::name);
+                let default_idx = AutoRootFilesystem::ALL
+                    .iter()
+                    .position(|f| *f == AutoRootFilesystem::default())
+                    .unwrap_or(0);
+                AutoRootFilesystem::ALL
+                    [self.load_named_option("Disks: root_filesystem", fs, &names, default_idx)]
+            }
+        };
         self.disks_partitions = cfg
             .disks
             .partitions
@@ -925,6 +939,7 @@ fn default_index(options: &[String], is_default: impl Fn(&str) -> bool) -> usize
 #[cfg(test)]
 mod tests {
     use crate::app::AppState;
+    use crate::core::storage::AutoRootFilesystem;
 
     /// A dry-run state with fixed option lists, so loads do not depend on the host's
     /// keymaps, locale.gen or reflector.
@@ -965,6 +980,7 @@ aur_helper = "paru"
 
 [disks]
 mode = "Manual Partitioning"
+root_filesystem = "xfs"
 
 [disk_encryption]
 encryption_type = "LUKS"
@@ -994,6 +1010,7 @@ optional_repos = ["community"]
 
 [disks]
 mode = "Whole disk"
+root_filesystem = "zfs"
 
 [disk_encryption]
 encryption_type = "VeraCrypt"
@@ -1033,6 +1050,7 @@ mode = "iwd"
         assert!(app.aur_selected);
         assert_eq!(app.aur_helper_index, Some(1));
         assert_eq!(app.disks_mode_index, 1);
+        assert_eq!(app.auto_root_filesystem, AutoRootFilesystem::Xfs);
         assert_eq!(app.disk_encryption_type_index, 1);
         assert_eq!(app.bootloader_index, 1);
         assert_eq!(app.audio_index, 2);
@@ -1052,6 +1070,7 @@ mode = "iwd"
         assert!(!app.aur_selected, "AUR came only from the first file");
         assert_eq!(app.aur_helper_index, None);
         assert_eq!(app.disks_mode_index, fresh.disks_mode_index);
+        assert_eq!(app.auto_root_filesystem, fresh.auto_root_filesystem);
         assert_eq!(
             app.disk_encryption_type_index,
             fresh.disk_encryption_type_index
@@ -1066,6 +1085,7 @@ mode = "iwd"
             "region 'Atlantis'",
             "optional repository 'community'",
             "Disks: mode 'Whole disk'",
+            "Disks: root_filesystem 'zfs' is not known; using 'btrfs'",
             "DiskEncryption: encryption_type 'VeraCrypt'",
             "Bootloader: kind 'refind'",
             "Audio: kind 'jack'",
@@ -1313,5 +1333,54 @@ mode = "iwd"
         state.disks_wipe = false;
         let text = toml::to_string(&state.build_config()).expect("serialize");
         assert!(text.contains("wipe = true"), "{text}");
+    }
+
+    #[test]
+    fn auto_root_filesystem_round_trips_and_old_files_load_as_btrfs() {
+        for fs in AutoRootFilesystem::ALL {
+            let mut app = state_with_fixed_options();
+            app.auto_root_filesystem = fs;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("archinstall-rs.config.toml");
+            app.save_config_to(&path).expect("save");
+            let text = std::fs::read_to_string(&path).expect("read");
+            assert!(
+                text.contains(&format!("root_filesystem = \"{}\"", fs.name())),
+                "{text}"
+            );
+
+            let mut loaded = state_with_fixed_options();
+            loaded.auto_root_filesystem = AutoRootFilesystem::Xfs;
+            loaded.load_config_from_path(&path).expect("load");
+            assert_eq!(loaded.auto_root_filesystem, fs);
+            assert!(
+                loaded.last_load_warnings.is_empty(),
+                "{:?}",
+                loaded.last_load_warnings
+            );
+        }
+
+        // A file from before the key existed: the layout those releases built, no warning and
+        // nothing reported missing.
+        let mut app = state_with_fixed_options();
+        app.auto_root_filesystem = AutoRootFilesystem::Ext4;
+        load(
+            &mut app,
+            "[disks]\nmode = \"Best-effort partition layout\"\nbtrfs_subvolume_preset = \"standard\"\n",
+        );
+        assert_eq!(app.auto_root_filesystem, AutoRootFilesystem::Btrfs);
+        assert_eq!(app.btrfs_subvolume_preset, 1);
+        assert!(
+            app.last_load_warnings.is_empty(),
+            "{:?}",
+            app.last_load_warnings
+        );
+        assert!(
+            !app.last_load_missing_sections
+                .iter()
+                .any(|s| s.contains("root_filesystem")),
+            "{:?}",
+            app.last_load_missing_sections
+        );
     }
 }

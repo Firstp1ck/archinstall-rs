@@ -58,6 +58,7 @@ pub fn draw_popup(frame: &mut Frame, app: &mut AppState) {
             | Some(PopupKind::NetworkDNS)
             | Some(PopupKind::AurHelperSelect)
             | Some(PopupKind::BtrfsSubvolumePreset)
+            | Some(PopupKind::AutoRootFilesystem)
     ) {
         let w = area.width.clamp(28, 56);
         let h = area.height.clamp(9, 12);
@@ -154,6 +155,7 @@ pub fn draw_popup(frame: &mut Frame, app: &mut AppState) {
         Some(PopupKind::TimezoneSelect) => " Select Timezone ",
         Some(PopupKind::AurHelperSelect) => " Choose AUR helper ",
         Some(PopupKind::BtrfsSubvolumePreset) => " Btrfs Subvolume Layout ",
+        Some(PopupKind::AutoRootFilesystem) => " Root Filesystem ",
         Some(PopupKind::ConfigLoadSelect) => " Load Configuration (Enter to select) ",
         None => " Select ",
     };
@@ -227,6 +229,7 @@ pub fn draw_popup(frame: &mut Frame, app: &mut AppState) {
             | Some(PopupKind::ManualPartitionEdit)
             | Some(PopupKind::AurHelperSelect)
             | Some(PopupKind::BtrfsSubvolumePreset)
+            | Some(PopupKind::AutoRootFilesystem)
     );
     if !hide_search {
         let search_label = if app.popup_in_search { "/" } else { "" };

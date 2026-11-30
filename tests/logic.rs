@@ -486,6 +486,38 @@ fn partitioning_auto_uses_partition_path_helper_for_nvme_devices() {
 }
 
 #[test]
+fn partitioning_auto_formats_the_chosen_root_filesystem() {
+    use ai::core::storage::AutoRootFilesystem;
+    for (fs, mkfs) in [
+        (AutoRootFilesystem::Ext4, "mkfs.ext4 -F"),
+        (AutoRootFilesystem::Xfs, "mkfs.xfs -f"),
+    ] {
+        for luks in [false, true] {
+            let mut state = make_state();
+            state.firmware_uefi_override = Some(true);
+            state.swap_enabled = true;
+            state.auto_root_filesystem = fs;
+            state.disk_encryption_type_index = usize::from(luks);
+            let device = "/dev/sda";
+            let plan =
+                ai::core::services::partitioning::PartitioningService::build_plan(&state, device);
+            let joined = plan.commands.join("\n");
+            assert!(
+                joined.contains(&format!("parted -s {device} mkpart root {} ", fs.name())),
+                "{joined}"
+            );
+            let target = if luks {
+                "/dev/mapper/cryptroot".to_string()
+            } else {
+                format!("{device}3")
+            };
+            assert!(joined.contains(&format!("{mkfs} {target}")), "{joined}");
+            assert!(!joined.contains("btrfs"), "{joined}");
+        }
+    }
+}
+
+#[test]
 fn partitioning_manual_converts_bytes_to_mib() {
     let mut state = make_state();
     state.disks_mode_index = 1; // manual
@@ -1330,6 +1362,36 @@ fn switch_to_minimal(state: &mut ai::app::AppState) {
     state.selected_env_packages.clear();
     state.selected_login_manager = None;
     state.login_manager_user_set = false;
+}
+
+#[test]
+fn auto_layout_installs_the_tools_of_its_root_filesystem() {
+    use ai::core::storage::AutoRootFilesystem;
+    for (fs, tools, others) in [
+        (
+            AutoRootFilesystem::Btrfs,
+            "btrfs-progs",
+            ["xfsprogs", "e2fsprogs"],
+        ),
+        (
+            AutoRootFilesystem::Ext4,
+            "e2fsprogs",
+            ["btrfs-progs", "xfsprogs"],
+        ),
+        (
+            AutoRootFilesystem::Xfs,
+            "xfsprogs",
+            ["btrfs-progs", "e2fsprogs"],
+        ),
+    ] {
+        let mut state = make_live_plan_state();
+        state.auto_root_filesystem = fs;
+        let pkgs = pacstrap_packages(&state);
+        assert!(pkgs.contains(tools), "{fs:?}: {pkgs:?}");
+        for other in others {
+            assert!(!pkgs.contains(other), "{fs:?}: {pkgs:?}");
+        }
+    }
 }
 
 #[test]

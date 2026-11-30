@@ -152,6 +152,11 @@ impl SystemService {
             package_set.insert("systemd-ukify".into());
         }
 
+        // Userspace tools (fsck, repair) for the root filesystem the Best-effort layout creates.
+        if state.disks_mode_index == 0 {
+            package_set.insert(state.auto_root_filesystem.tools_package().into());
+        }
+
         // Network stack
         if state.network_mode_index == 2 {
             package_set.insert("networkmanager".into());

@@ -203,12 +203,19 @@ impl StoragePlanner {
             None
         };
 
-        let preset = match state.btrfs_subvolume_preset {
-            1 => BtrfsSubvolumePreset::Standard,
-            2 => BtrfsSubvolumePreset::Extended,
-            _ => BtrfsSubvolumePreset::Flat,
+        let root_fs = state.auto_root_filesystem;
+        // The preset is kept in the state (and the config) when another filesystem is chosen,
+        // so switching back to btrfs restores it; it only applies to a btrfs root.
+        let subvolumes = if root_fs == AutoRootFilesystem::Btrfs {
+            match state.btrfs_subvolume_preset {
+                1 => BtrfsSubvolumePreset::Standard,
+                2 => BtrfsSubvolumePreset::Extended,
+                _ => BtrfsSubvolumePreset::Flat,
+            }
+            .subvolumes()
+        } else {
+            Vec::new()
         };
-        let subvolumes = preset.subvolumes();
 
         partitions.push(PlannedPartition {
             number: part_num,
@@ -216,7 +223,7 @@ impl StoragePlanner {
             start: root_start,
             end: "100%".into(),
             filesystem: FilesystemSpec {
-                fstype: "btrfs".into(),
+                fstype: root_fs.name().into(),
                 mkfs_options: vec![],
             },
             flags: vec![],
@@ -231,13 +238,13 @@ impl StoragePlanner {
         };
 
         if subvolumes.is_empty() {
-            // Flat: single root mount, no subvolumes
+            // A non-btrfs root or the flat preset: single root mount, no subvolumes
             mounts.insert(
                 0,
                 PlannedMount {
                     source: root_source,
                     target: "/mnt".into(),
-                    fstype: "btrfs".into(),
+                    fstype: root_fs.name().into(),
                     options: vec![],
                     is_swap: false,
                     subvolume: None,
@@ -3551,5 +3558,142 @@ mod tests {
         state.disk_encryption_password_confirm = "manual-pw".into();
         let plan = StoragePlanner::compile(&state).expect("manual luks should compile");
         assert_luks_steps_structured(&plan, "manual-pw");
+    }
+
+    // ── Best-effort layout: root filesystem choice ──
+
+    fn auto_state(
+        fs: AutoRootFilesystem,
+        uefi: bool,
+        swap: bool,
+        luks: bool,
+    ) -> crate::core::state::AppState {
+        let mut state = crate::core::state::AppState::new(true);
+        state.firmware_uefi_override = Some(uefi);
+        // GRUB boots both firmware types, so the boot-layout check never gets in the way.
+        state.bootloader_index = 1;
+        state.disks_mode_index = 0;
+        state.disks_selected_device = Some("/dev/vda".into());
+        state.swap_enabled = swap;
+        state.swap_size_mib = 4096;
+        state.auto_root_filesystem = fs;
+        if luks {
+            state.disk_encryption_type_index = 1;
+            state.disk_encryption_password = "pw".into();
+            state.disk_encryption_password_confirm = "pw".into();
+        }
+        state
+    }
+
+    #[test]
+    fn auto_layout_formats_and_mounts_the_chosen_root_filesystem() {
+        for fs in AutoRootFilesystem::ALL {
+            for uefi in [true, false] {
+                for swap in [true, false] {
+                    for luks in [true, false] {
+                        let case = format!("{fs:?} uefi={uefi} swap={swap} luks={luks}");
+                        let state = auto_state(fs, uefi, swap, luks);
+                        let plan = StoragePlanner::compile(&state)
+                            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+
+                        // ESP or BIOS boot, then swap, then root at the rest of the disk.
+                        let root_num = 2 + u32::from(swap);
+                        let root_part = plan.devices[0]
+                            .partitions
+                            .iter()
+                            .find(|p| p.role == PartitionRole::Root)
+                            .expect("root partition");
+                        assert_eq!(root_part.number, root_num, "{case}");
+                        assert_eq!(root_part.filesystem.fstype, fs.name(), "{case}");
+                        assert_eq!(root_part.end, "100%", "{case}");
+                        let start = match (uefi, swap) {
+                            (true, true) => "5121MiB",
+                            (true, false) => "1025MiB",
+                            (false, true) => "4098MiB",
+                            (false, false) => "2MiB",
+                        };
+                        assert_eq!(root_part.start, start, "{case}");
+
+                        let root_dev = if luks {
+                            "/dev/mapper/cryptroot".to_string()
+                        } else {
+                            format!("/dev/vda{root_num}")
+                        };
+                        let cmds = partition_cmds_joined(&plan.partition_commands());
+                        assert!(
+                            cmds.contains(&format!(
+                                "parted -s /dev/vda mkpart root {} {start} 100%",
+                                fs.name()
+                            )),
+                            "{case}: {cmds}"
+                        );
+                        let mkfs = DeviceStack::mkfs_command(fs.name(), &root_dev).unwrap();
+                        assert!(cmds.contains(&mkfs), "{case}: {cmds}");
+                        let mkfs_lines = cmds.lines().filter(|l| l.starts_with("mkfs.")).count();
+                        assert_eq!(mkfs_lines, 1 + usize::from(uefi), "{case}: {cmds}");
+
+                        let root_mount = &plan.mounts[0];
+                        assert_eq!(root_mount.target, "/mnt", "{case}");
+                        assert_eq!(root_mount.source, root_dev, "{case}");
+                        assert_eq!(root_mount.fstype, fs.name(), "{case}");
+                        assert!(root_mount.options.is_empty(), "{case}");
+                        assert_eq!(
+                            plan.mounts.iter().filter(|m| m.is_swap).count(),
+                            usize::from(swap),
+                            "{case}"
+                        );
+                        assert_eq!(plan.has_encryption(), luks, "{case}");
+                        assert!(
+                            plan.fstab_check_commands()
+                                .contains(&filesystem_type_check(&root_dev, fs.name())),
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn auto_layout_applies_btrfs_subvolumes_only_to_a_btrfs_root() {
+        for preset in [1, 2] {
+            for fs in [AutoRootFilesystem::Ext4, AutoRootFilesystem::Xfs] {
+                let mut state = auto_state(fs, true, false, false);
+                state.btrfs_subvolume_preset = preset;
+                let plan = StoragePlanner::compile(&state).expect("compiles");
+                let cmds = partition_cmds_joined(&plan.partition_commands());
+                assert!(!cmds.contains("btrfs"), "{fs:?} preset={preset}: {cmds}");
+                assert!(
+                    plan.mounts.iter().all(|m| m.subvolume.is_none()),
+                    "{fs:?} preset={preset}"
+                );
+                assert_eq!(plan.mounts.len(), 2, "root and ESP only");
+                assert_eq!(plan.root_subvolume().unwrap(), None);
+                for encrypted in [false, true] {
+                    let script =
+                        crate::core::services::bootloader::BootloaderService::boot_options_script(
+                            encrypted,
+                            &plan.root_subvolume(),
+                        );
+                    assert!(!script.contains("rootflags"), "{script}");
+                }
+            }
+
+            // The same state with btrfs still gets the subvolume layout and rootflags.
+            let mut state = auto_state(AutoRootFilesystem::Btrfs, true, false, false);
+            state.btrfs_subvolume_preset = preset;
+            let plan = StoragePlanner::compile(&state).expect("compiles");
+            assert_eq!(plan.root_subvolume().unwrap().as_deref(), Some("@"));
+            assert!(
+                partition_cmds_joined(&plan.partition_commands())
+                    .contains("btrfs subvolume create /mnt/@home")
+            );
+        }
+    }
+
+    #[test]
+    fn auto_layout_defaults_to_btrfs() {
+        let state = crate::core::state::AppState::new(true);
+        assert_eq!(state.auto_root_filesystem, AutoRootFilesystem::Btrfs);
     }
 }

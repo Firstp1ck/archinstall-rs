@@ -290,6 +290,44 @@ impl DeviceStack {
     }
 }
 
+/// Root filesystem of the Best-effort (automatic) layout.
+///
+/// A short list on purpose: manual mode offers every filesystem `DeviceStack::mkfs_command`
+/// can create, the automatic layout only those that make sense for a new root. On BIOS the
+/// root also holds `/boot`, which GRUB reads, so f2fs (incomplete GRUB support) is left out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutoRootFilesystem {
+    /// The previous fixed choice, so configs without `root_filesystem` install as before.
+    #[default]
+    Btrfs,
+    Ext4,
+    Xfs,
+}
+
+impl AutoRootFilesystem {
+    /// Popup order; the index of each entry is its row.
+    pub const ALL: [AutoRootFilesystem; 3] = [Self::Btrfs, Self::Ext4, Self::Xfs];
+
+    /// The fstype for the planner, the config value and the label shown on the Disks screen.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Btrfs => "btrfs",
+            Self::Ext4 => "ext4",
+            Self::Xfs => "xfs",
+        }
+    }
+
+    /// The package with this filesystem's mkfs, fsck and repair tools. pacstrap pulls in
+    /// `e2fsprogs` as a dependency, but not the other two.
+    pub fn tools_package(self) -> &'static str {
+        match self {
+            Self::Btrfs => "btrfs-progs",
+            Self::Ext4 => "e2fsprogs",
+            Self::Xfs => "xfsprogs",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SubvolumeSpec {
     pub name: String,

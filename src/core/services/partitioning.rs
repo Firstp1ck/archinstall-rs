@@ -59,14 +59,15 @@ impl PartitioningService {
             ));
         } else {
             state.debug_log(&format!(
-                "partitioning: auto device={} label={} wipe={} align={} uefi={} swap={} luks={}",
+                "partitioning: auto device={} label={} wipe={} align={} uefi={} swap={} luks={} root_fs={}",
                 device,
                 label,
                 state.disks_wipe,
                 align,
                 state.is_uefi(),
                 state.swap_enabled,
-                state.disk_encryption_type_index == 1
+                state.disk_encryption_type_index == 1,
+                state.auto_root_filesystem.name()
             ));
         }
 
@@ -121,9 +122,14 @@ impl PartitioningService {
             next_start = swap_end;
         }
 
+        let root_fs = state.auto_root_filesystem.name();
         part_cmds.push(format!(
-            "parted -s {device} mkpart root btrfs {next_start} 100%"
+            "parted -s {device} mkpart root {root_fs} {next_start} 100%"
         ));
+        let mkfs_root = |target: &str| {
+            crate::core::storage::DeviceStack::mkfs_command(root_fs, target)
+                .expect("every AutoRootFilesystem has a mkfs command")
+        };
         let luks = state.disk_encryption_type_index == 1;
         if luks {
             // Legacy string plan (bash -lc each line). Real installs use StoragePlanner + InstallCmd.
@@ -138,9 +144,9 @@ impl PartitioningService {
             part_cmds.push(format!(
                 "cryptsetup open --type luks {root_part_path} cryptroot"
             ));
-            part_cmds.push("mkfs.btrfs -f /dev/mapper/cryptroot".into());
+            part_cmds.push(mkfs_root("/dev/mapper/cryptroot"));
         } else {
-            part_cmds.push(format!("mkfs.btrfs -f {root_part_path}"));
+            part_cmds.push(mkfs_root(&root_part_path));
         }
     }
 

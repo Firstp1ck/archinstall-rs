@@ -1509,7 +1509,7 @@ mod tests {
             ),
             "fixture must use the default bootloader selection"
         );
-        state.disks_focus_index = 4;
+        state.disks_focus_index = crate::app::disks::DISKS_ROW_CONTINUE;
         let before = state.selected_index;
         crate::input::screens::disks::handle_enter_disks(&mut state);
         assert_eq!(state.selected_index, before + 1, "Disks must advance");
@@ -1527,7 +1527,7 @@ mod tests {
 
         for (bootloader, uki) in [(1, false), (0, true)] {
             let mut ok = manual_uefi_state_with_esp_at("/efi", bootloader, uki);
-            ok.disks_focus_index = 4;
+            ok.disks_focus_index = crate::app::disks::DISKS_ROW_CONTINUE;
             let before = ok.selected_index;
             crate::input::screens::disks::handle_enter_disks(&mut ok);
             assert_eq!(ok.popup_kind, None, "bootloader {bootloader} uki={uki}");
@@ -1541,7 +1541,7 @@ mod tests {
         state
             .disks_partitions
             .retain(|p| p.role.as_deref() != Some("ROOT"));
-        state.disks_focus_index = 4;
+        state.disks_focus_index = crate::app::disks::DISKS_ROW_CONTINUE;
         let before = state.selected_index;
         crate::input::screens::disks::handle_enter_disks(&mut state);
         assert_eq!(state.selected_index, before);

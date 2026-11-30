@@ -44,6 +44,9 @@ pub struct ConfigDisks {
     pub align: Option<String>, // e.g. "1MiB"
     pub partitions: Vec<ConfigPartition>,
     pub btrfs_subvolume_preset: Option<String>, // "flat", "standard", "extended"
+    /// Best-effort layout only: "btrfs", "ext4" or "xfs". Missing in files written before this
+    /// key existed, which load as btrfs, the layout those releases always created.
+    pub root_filesystem: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]

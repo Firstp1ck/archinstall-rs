@@ -33,7 +33,11 @@ custom_repos = []
 
 [disks]
 mode = "Best-effort partition layout"
-# Optional: "flat" | "standard" | "extended" — btrfs subvolumes for automatic btrfs root (defaults to flat if omitted)
+# Optional: "btrfs" | "ext4" | "xfs" — root filesystem of the Best-effort layout (defaults to
+# btrfs if omitted; manual mode sets it per partition). Releases before this key ignore it and
+# create btrfs.
+# root_filesystem = "btrfs"
+# Optional: "flat" | "standard" | "extended" — btrfs subvolumes for automatic btrfs root (defaults to flat if omitted; ignored for ext4 and xfs)
 # btrfs_subvolume_preset = "flat"
 # wipe = true  # saved for older releases; always true (see the [disks].wipe note above)
 
