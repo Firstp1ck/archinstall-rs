@@ -143,7 +143,8 @@ Follow-ups found while doing them, and their status on `fix/misc`:
 | Best-effort auto layout supports btrfs only | Open (feature, not a defect). |
 | Manual "rest of disk" ROOT size can end past the device | Already fixed before this pass. |
 | zram and RAM disks offered as targets | Fixed in `69954f2`. |
-| GRUB with an encrypted `/boot` | Fixed in `cc373c8`. Best-effort on BIOS with LUKS puts `/boot` inside the LUKS2 root (manual mode cannot encrypt, pre-mounted is F10), and `grub-install` refused it after the disk was erased. GRUB now gets `GRUB_ENABLE_CRYPTODISK=y`; GRUB 2.16 unlocks the default Argon2id keyslot, so no PBKDF2 fallback is needed. VM: `bios-grub-luks-encrypted-boot` passes; the pre-fix binary stops at `grub-install`. Not covered: Limine on BIOS with the same layout. |
+| GRUB with an encrypted `/boot` | Fixed in `cc373c8`. Best-effort on BIOS with LUKS puts `/boot` inside the LUKS2 root (manual mode cannot encrypt, pre-mounted is F10), and `grub-install` refused it after the disk was erased. GRUB now gets `GRUB_ENABLE_CRYPTODISK=y`; GRUB 2.16 unlocks the default Argon2id keyslot, so no PBKDF2 fallback is needed. VM: `bios-grub-luks-encrypted-boot` passes; the pre-fix binary stops at `grub-install`. Limine on BIOS: see the next row. |
+| Limine on BIOS with Best-effort + LUKS | Fixed in `d6e1fce`. Limine reads only FAT, but Best-effort on BIOS gave it GRUB's layout (BIOS boot partition + btrfs root, here inside LUKS2): the install reported success and the disk stopped at "Stage 3 file not found", with or without LUKS. Limine on BIOS now gets a 1 GiB FAT32 `/boot` after the BIOS boot partition (Limine 12 still needs that one on GPT); any other Limine-on-BIOS layout without a FAT `/boot` is refused (Disks notice, Install error). VM: `bios-limine-luks-auto` passes; the pre-fix binary panics in Limine's stage 2. Tests: `limine_on_bios_gets_a_fat_boot_partition_in_the_automatic_layout`, `limine_on_bios_without_a_fat_boot_is_refused`. |
 | Encrypted GRUB `OPTS=$(…)` lacks `\|\| exit 1` | Already fixed before this pass. |
 | `findmnt`/`blkid`/`cryptsetup` failures in the options snippet exit 0 | Already fixed; executed-writer test added with the pre-mounted seam (see below). |
 | No VM scenario boots EFISTUB without UKI | Already covered by `efistub-no-uki`. |
@@ -160,4 +161,4 @@ Follow-ups found while doing them, and their status on `fix/misc`:
 | Pre-mounted Disks popup clips the last note line at 80 columns | Fixed in `1cbe633`. |
 | `*_reopen_after_info` flags survive Esc | Fixed in `d4cb728`. |
 
-Known gap, not caused by this pass: Limine on BIOS does not check that `/boot` is FAT.
+Limine on BIOS now checks that `/boot` is FAT (`d6e1fce`).
