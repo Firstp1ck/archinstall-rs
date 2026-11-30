@@ -49,6 +49,16 @@ pub(crate) fn detect_microcode() -> Option<&'static str> {
     }
 }
 
+/// systemd-boot entry line that loads CPU microcode before the initramfs.
+///
+/// The entry is written by an unquoted heredoc, where `\n` stays two literal
+/// characters; systemd-boot then looks for an initrd named `amd-ucode.img\ninitrd ...`
+/// and the entry fails with "Error preparing initrd: Not found". The line must end in a
+/// real newline.
+fn systemd_boot_ucode_line(ucode: Option<&str>) -> String {
+    ucode.map(|u| format!("initrd  /{u}\n")).unwrap_or_default()
+}
+
 pub struct BootloaderService;
 
 impl BootloaderService {
@@ -456,9 +466,7 @@ HOOK_EOF"
                             uki_fallback = ka.uki_fallback,
                         )));
                     } else {
-                        let ucode_line = ucode
-                            .map(|u| format!("initrd  /{u}\\n"))
-                            .unwrap_or_default();
+                        let ucode_line = systemd_boot_ucode_line(ucode);
                         cmds.push(chroot_cmd(&format!(
                             "OPTS=$({boot_options_script}); cat > {esp}/loader/entries/{conf_name}.conf <<EOF\ntitle   Arch Linux{title_suffix}\nlinux   /{vmlinuz}\n{ucode_line}initrd  /{initramfs}\noptions $OPTS\nEOF",
                             vmlinuz = ka.vmlinuz,
@@ -766,6 +774,15 @@ HOOK_EOF",
 mod tests {
     use super::BootloaderService;
     use crate::app::AppState;
+
+    #[test]
+    fn systemd_boot_ucode_line_ends_in_a_real_newline() {
+        assert_eq!(
+            super::systemd_boot_ucode_line(Some("amd-ucode.img")),
+            "initrd  /amd-ucode.img\n"
+        );
+        assert_eq!(super::systemd_boot_ucode_line(None), "");
+    }
 
     #[test]
     fn effective_bios_grub_disk_passes_through_partition_target() {

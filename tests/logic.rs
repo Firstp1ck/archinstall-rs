@@ -383,6 +383,9 @@ fn bootloader_systemd_boot_writes_loader_and_entries() {
     assert!(joined.contains("loader.conf"), "{joined}");
     assert!(joined.contains("arch.conf"), "{joined}");
     assert!(joined.contains("arch-fallback.conf"), "{joined}");
+    // A literal backslash-n before the initramfs line breaks the entry at boot
+    // (only reachable on hosts with Intel/AMD microcode detected).
+    assert!(!joined.contains("\\ninitrd"), "{joined}");
     // Non-encrypted: should use simple root=UUID= options
     assert!(!joined.contains("rd.luks.name"), "{joined}");
     assert!(
