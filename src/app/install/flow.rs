@@ -614,6 +614,15 @@ impl AppState {
                     .into(),
             );
         }
+        // Limine's UKI entries use `protocol: efi`, which Limine cannot chainload from BIOS,
+        // and the UKI presets build no separate initramfs for a `protocol: linux` entry.
+        if self.bootloader_index == 3 && !self.is_uefi() && self.uki_enabled {
+            issues.push(
+                "Limine on BIOS/legacy cannot boot Unified Kernel Images (they are EFI \
+                 executables). Disable Unified Kernel Images, or choose GRUB."
+                    .into(),
+            );
+        }
         if self.bootloader_index == 2 && self.is_secure_boot_enabled() && !self.uki_enabled {
             issues.push(
                 "Secure Boot with Efistub (experimental) requires Unified Kernel Images (UKI). \
@@ -1207,6 +1216,28 @@ mod tests {
         }
         let at_boot = manual_state_with_esp_at("/boot", 3, false, false);
         assert!(StoragePlanner::compile(&at_boot).is_ok());
+    }
+
+    #[test]
+    fn limine_on_bios_refuses_uki_and_accepts_plain_kernels() {
+        let bios_uki_issue = |uki: bool| {
+            manual_state_with_esp_at("/boot", 3, uki, false)
+                .validate_install_requirements()
+                .unwrap_or_default()
+                .lines()
+                .find(|l| l.contains("cannot boot Unified Kernel Images"))
+                .map(str::to_string)
+        };
+        let issue = bios_uki_issue(true).expect("Limine BIOS with UKI must be refused");
+        assert!(issue.contains("Disable Unified Kernel Images"), "{issue}");
+        assert_eq!(bios_uki_issue(false), None);
+        let uefi = manual_uefi_state_with_esp_at("/boot", 3, true)
+            .validate_install_requirements()
+            .unwrap_or_default();
+        assert!(
+            !uefi.contains("cannot boot Unified Kernel Images"),
+            "{uefi}"
+        );
     }
 
     #[test]
