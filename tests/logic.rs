@@ -1749,6 +1749,195 @@ fn btrfs_subvol_efistub_non_uki_nvram_cmdline_carries_rootflags() {
     }
 }
 
+/// Runs generated bootloader commands on the host against stub tools. `/boot` and `/etc` are
+/// rewritten into a temp dir; `findmnt` reports a btrfs root on `@` (nothing for `/` when
+/// `fail_root` is set), `efibootmgr` appends its arguments to `efibootmgr.log`.
+#[cfg(unix)]
+struct BootSandbox {
+    tmp: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl BootSandbox {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for dir in [
+            "bin",
+            "boot/loader/entries",
+            "boot/EFI/Linux",
+            "etc/default",
+        ] {
+            std::fs::create_dir_all(tmp.path().join(dir)).expect("mkdir");
+        }
+        let bin = tmp.path().join("bin");
+        let stub = |name: &str, body: &str| {
+            support::write_exec(&bin.join(name), &format!("#!/bin/bash\n{body}\n"));
+        };
+        stub("arch-chroot", "exec bash --norc --noprofile -c \"$4\"");
+        stub(
+            "findmnt",
+            "if [ \"${!#}\" != / ]; then echo /dev/sda1; exit 0; fi; \
+             [ \"$FAIL_ROOT\" = 1 ] && exit 1; \
+             if [ \"$ENC\" = 1 ]; then echo '/dev/mapper/cryptroot[/@]'; else echo '/dev/sda2[/@]'; fi",
+        );
+        stub(
+            "blkid",
+            "if [ \"$ENC\" = 1 ] && [ \"${!#}\" = /dev/sda2 ]; then echo LUKS-UUID; else echo FS-UUID; fi",
+        );
+        stub(
+            "cryptsetup",
+            "[ \"$ENC\" = 1 ] || exit 1; echo '  device:  /dev/sda2'",
+        );
+        stub(
+            "lsblk",
+            "case \"$2\" in pkname) echo sda;; PARTN) echo 1;; PARTUUID) echo part-uuid;; esac",
+        );
+        stub("mountpoint", "exit 0");
+        stub(
+            "efibootmgr",
+            &format!(
+                "printf '%s\\n' \"$*\" >> '{}'",
+                tmp.path().join("efibootmgr.log").display()
+            ),
+        );
+        std::fs::write(
+            tmp.path().join("etc/mkinitcpio.conf"),
+            "HOOKS=(base systemd autodetect modconf block sd-encrypt filesystems fsck)\n",
+        )
+        .expect("mkinitcpio.conf");
+        std::fs::write(
+            tmp.path().join("etc/default/grub"),
+            "GRUB_CMDLINE_LINUX=\"\"\n",
+        )
+        .expect("default/grub");
+        Self { tmp }
+    }
+
+    fn file(&self, rel: &str) -> std::path::PathBuf {
+        self.tmp.path().join(rel)
+    }
+
+    fn read(&self, rel: &str) -> Option<String> {
+        std::fs::read_to_string(self.file(rel)).ok()
+    }
+
+    /// Runs one `arch-chroot /mnt bash -lc '…'` command; returns whether it succeeded.
+    fn run(&self, cmd: &str, luks: bool, fail_root: bool) -> bool {
+        let root = self.tmp.path().display().to_string();
+        let cmd = cmd
+            .replace("/etc/", &format!("{root}/etc/"))
+            .replace("/boot", &format!("{root}/boot"));
+        let path = format!("{root}/bin:{}", std::env::var("PATH").unwrap_or_default());
+        std::process::Command::new("bash")
+            .args(["--norc", "--noprofile", "-c", &cmd])
+            .env("PATH", path)
+            .env("ENC", if luks { "1" } else { "0" })
+            .env("FAIL_ROOT", if fail_root { "1" } else { "0" })
+            .output()
+            .expect("run bash")
+            .status
+            .success()
+    }
+}
+
+/// The bootloader commands that compute kernel options and write them somewhere.
+fn option_writers(state: &ai::app::AppState, marker: &str) -> Vec<String> {
+    let storage_plan =
+        ai::core::storage::planner::StoragePlanner::compile(state).expect("plan should compile");
+    let cmds = ai::core::services::bootloader::BootloaderService::build_plan(
+        state,
+        "/dev/sda",
+        &storage_plan,
+    )
+    .commands;
+    let writers: Vec<String> = cmds
+        .into_iter()
+        .filter(|c| c.contains("OPTS=$(") && c.contains(marker))
+        .collect();
+    assert!(!writers.is_empty(), "no command writes {marker}");
+    writers
+}
+
+/// Executes the systemd-boot, Limine, EFISTUB-NVRAM and GRUB (LUKS) option writers: what they
+/// write carries the btrfs root's `rootflags`, and when the root cannot be resolved each one
+/// fails before writing anything (the `OPTS=$(…) || exit 1` guards).
+#[cfg(unix)]
+#[test]
+fn executed_option_writers_carry_rootflags_and_stop_without_a_root() {
+    // (bootloader, marker in the writer command, where the options end up)
+    let cases: [(usize, &str, &[&str]); 3] = [
+        (
+            0,
+            "loader/entries/",
+            &[
+                "boot/loader/entries/arch.conf",
+                "boot/loader/entries/arch-fallback.conf",
+            ],
+        ),
+        (3, "limine.conf", &["boot/limine.conf"]),
+        (2, "efibootmgr --create", &["efibootmgr.log"]),
+    ];
+    for luks in [false, true] {
+        for (bootloader, marker, outputs) in cases {
+            let ctx = format!("bootloader={bootloader} luks={luks}");
+            let writers = option_writers(
+                &btrfs_state(PRESET_STANDARD, bootloader, false, luks),
+                marker,
+            );
+
+            let ok = BootSandbox::new();
+            for cmd in &writers {
+                assert!(ok.run(cmd, luks, false), "{ctx}: {cmd}");
+            }
+            for out in outputs {
+                let text = ok
+                    .read(out)
+                    .unwrap_or_else(|| panic!("{ctx}: {out} not written"));
+                assert!(
+                    text.contains("rw rootflags=subvol=@"),
+                    "{ctx}: {out}: {text}"
+                );
+                if bootloader == 2 {
+                    assert_eq!(text.matches("--create").count(), 2, "{ctx}: {text}");
+                }
+            }
+
+            let failing = BootSandbox::new();
+            for cmd in &writers {
+                assert!(
+                    !failing.run(cmd, luks, true),
+                    "{ctx}: ran without a root: {cmd}"
+                );
+            }
+            for out in outputs {
+                // The NVRAM script lists entries (a bare `efibootmgr`) before computing options.
+                let text = failing.read(out).unwrap_or_default();
+                let written = if bootloader == 2 {
+                    text.contains("--create")
+                } else {
+                    !text.is_empty()
+                };
+                assert!(!written, "{ctx}: {out}: {text}");
+            }
+        }
+    }
+
+    let writers = option_writers(
+        &btrfs_state(PRESET_FLAT, 1, false, true),
+        "GRUB_CMDLINE_LINUX",
+    );
+    let ok = BootSandbox::new();
+    assert!(writers.iter().all(|c| ok.run(c, true, false)));
+    let grub = ok.read("etc/default/grub").unwrap();
+    assert!(grub.contains("rd.luks.name=LUKS-UUID=cryptroot"), "{grub}");
+    let failing = BootSandbox::new();
+    assert!(writers.iter().all(|c| !failing.run(c, true, true)));
+    assert_eq!(
+        failing.read("etc/default/grub").unwrap(),
+        "GRUB_CMDLINE_LINUX=\"\"\n"
+    );
+}
+
 /// Runs the generated EFISTUB startup.nsh writer and post hook writer in a sandbox:
 /// `arch-chroot`, `findmnt`, `blkid` and `cryptsetup` are stubs on a private PATH, and
 /// `/boot`, `/etc` and `/usr/local/sbin` are rewritten into a temp dir, so nothing on the

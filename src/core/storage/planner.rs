@@ -632,48 +632,54 @@ impl StoragePlanner {
     }
 
     fn compile_pre_mounted(state: &AppState) -> Result<StoragePlan, Vec<ValidationError>> {
-        let mut mounts = Vec::new();
-
-        // Detect mounts under /mnt via findmnt -J -R
-        let findmnt_result = std::process::Command::new("findmnt")
+        let findmnt = std::process::Command::new("findmnt")
             .args(["-J", "-R", "--target", "/mnt"])
-            .output();
-
-        match findmnt_result {
-            Ok(out) if out.status.success() => {
-                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
-                    && let Some(filesystems) = json.get("filesystems").and_then(|v| v.as_array())
-                {
-                    collect_findmnt_mounts(filesystems, &mut mounts);
-                }
-            }
-            _ => {
-                return Err(vec![ValidationError {
-                    message: "Failed to detect mounts under /mnt (findmnt failed). \
-                              Ensure filesystems are mounted at /mnt before selecting pre-mounted mode."
-                        .into(),
-                }]);
-            }
-        }
-
-        // Detect active swap devices
-        if let Ok(out) = std::process::Command::new("swapon")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| out.stdout);
+        let swapon = std::process::Command::new("swapon")
             .args(["--raw", "--noheadings"])
             .output()
-            && out.status.success()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default();
+        Self::pre_mounted_plan_from(state, findmnt.as_deref(), &swapon)
+    }
+
+    /// The pre-mounted plan from `findmnt -J -R --target /mnt` output (`None` when findmnt
+    /// failed) and `swapon --raw --noheadings` output; separate from the probes so tests can
+    /// feed real tool output.
+    pub(crate) fn pre_mounted_plan_from(
+        state: &AppState,
+        findmnt_json: Option<&[u8]>,
+        swapon: &str,
+    ) -> Result<StoragePlan, Vec<ValidationError>> {
+        let mut mounts = Vec::new();
+        let Some(findmnt_json) = findmnt_json else {
+            return Err(vec![ValidationError {
+                message: "Failed to detect mounts under /mnt (findmnt failed). \
+                          Ensure filesystems are mounted at /mnt before selecting pre-mounted mode."
+                    .into(),
+            }]);
+        };
+        if let Ok(json) = serde_json::from_slice::<serde_json::Value>(findmnt_json)
+            && let Some(filesystems) = json.get("filesystems").and_then(|v| v.as_array())
         {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                if let Some(device) = line.split_whitespace().next() {
-                    mounts.push(PlannedMount {
-                        source: device.to_string(),
-                        target: String::new(),
-                        fstype: "swap".into(),
-                        options: vec![],
-                        is_swap: true,
-                        subvolume: None,
-                    });
-                }
+            collect_findmnt_mounts(filesystems, &mut mounts);
+        }
+
+        for line in swapon.lines() {
+            if let Some(device) = line.split_whitespace().next() {
+                mounts.push(PlannedMount {
+                    source: device.to_string(),
+                    target: String::new(),
+                    fstype: "swap".into(),
+                    options: vec![],
+                    is_swap: true,
+                    subvolume: None,
+                });
             }
         }
 
@@ -687,14 +693,17 @@ impl StoragePlanner {
             });
         }
 
+        // UEFI firmware reads only FAT, and the bootloader steps take the ESP from the vfat
+        // mount (StoragePlan::esp_mount), so another filesystem there is not an ESP.
         let is_uefi = state.is_uefi();
         if is_uefi {
-            let has_boot = mounts
+            let has_esp = mounts
                 .iter()
-                .any(|m| m.target == "/mnt/boot" || m.target == "/mnt/efi");
-            if !has_boot {
+                .any(|m| (m.target == "/mnt/boot" || m.target == "/mnt/efi") && m.fstype == "vfat");
+            if !has_esp {
                 errors.push(ValidationError {
-                    message: "UEFI system detected but no ESP mounted at /mnt/boot or /mnt/efi"
+                    message: "UEFI system detected but no FAT (vfat) ESP mounted at /mnt/boot \
+                              or /mnt/efi"
                         .into(),
                 });
             }
@@ -1554,6 +1563,60 @@ mod tests {
     }
 
     // ── Manual mode tests ──
+
+    /// `findmnt -J -R --target /mnt` output in the tool's own shape: ext4 root, FAT ESP at
+    /// /mnt/boot, `efi_fstype` at /mnt/efi.
+    fn findmnt_json(efi_fstype: &str) -> String {
+        format!(
+            r#"{{"filesystems": [{{"target": "/mnt", "source": "/dev/vda3", "fstype": "ext4",
+                "options": "rw,relatime", "children": [
+                {{"target": "/mnt/boot", "source": "/dev/vda1", "fstype": "vfat",
+                  "options": "rw,relatime,fmask=0022"}},
+                {{"target": "/mnt/efi", "source": "/dev/vda2", "fstype": "{efi_fstype}",
+                  "options": "rw,relatime"}}]}}]}}"#
+        )
+    }
+
+    fn uefi_state() -> crate::core::state::AppState {
+        let mut state = crate::core::state::AppState::new(true);
+        state.firmware_uefi_override = Some(true);
+        state
+    }
+
+    #[test]
+    fn pre_mounted_plan_reads_findmnt_and_swapon_output() {
+        let mut state = uefi_state();
+        state.swap_enabled = true;
+        let plan = StoragePlanner::pre_mounted_plan_from(
+            &state,
+            Some(findmnt_json("ext4").as_bytes()),
+            "/dev/vda4 partition 2G 0B -2\n",
+        )
+        .expect("plan");
+        let targets: Vec<&str> = plan.mounts.iter().map(|m| m.target.as_str()).collect();
+        assert_eq!(targets, ["/mnt", "/mnt/boot", "/mnt/efi", ""]);
+        assert!(plan.mounts[3].is_swap && plan.mounts[3].source == "/dev/vda4");
+        // The ext4 partition at /efi is data; the FAT one at /boot is the ESP.
+        assert_eq!(plan.esp_chroot_mountpoint(), "/boot");
+        assert_eq!(plan.esp_device_path(), Some("/dev/vda1".into()));
+    }
+
+    #[test]
+    fn pre_mounted_plan_reports_a_failed_findmnt_and_a_missing_fat_esp() {
+        let state = uefi_state();
+        let err = StoragePlanner::pre_mounted_plan_from(&state, None, "").unwrap_err();
+        assert!(err[0].message.contains("findmnt failed"), "{err:?}");
+
+        let no_fat = r#"{"filesystems": [{"target": "/mnt", "source": "/dev/vda3",
+            "fstype": "ext4", "options": "rw", "children": [{"target": "/mnt/boot",
+            "source": "/dev/vda1", "fstype": "ext4", "options": "rw"}]}]}"#;
+        let err =
+            StoragePlanner::pre_mounted_plan_from(&state, Some(no_fat.as_bytes()), "").unwrap_err();
+        assert!(
+            err.iter().any(|e| e.message.contains("no FAT (vfat) ESP")),
+            "{err:?}"
+        );
+    }
 
     fn make_manual_state() -> crate::core::state::AppState {
         let mut state = crate::core::state::AppState::new(true);
