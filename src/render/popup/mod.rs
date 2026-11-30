@@ -203,12 +203,14 @@ pub fn draw_popup(frame: &mut Frame, app: &mut AppState) {
         .borders(Borders::ALL)
         .title(title_text)
         .border_style(Style::default().fg(t.highlight));
+    let content_rect = popup_block.inner(popup_rect);
     frame.render_widget(popup_block, popup_rect);
 
+    // Split inside the border so the search box does not cover the popup's title.
     let inner = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Min(3)])
-        .split(popup_rect);
+        .split(content_rect);
 
     // Hide search bar during all Manual Partitioning popups to allow entering '/'
     let hide_search = matches!(
@@ -248,5 +250,28 @@ pub fn draw_popup(frame: &mut Frame, app: &mut AppState) {
         Some(PopupKind::XorgTypeSelect) => xorg::draw(frame, app, inner[1]),
         Some(PopupKind::ConfigLoadSelect) => config_load::draw(frame, app, inner[1]),
         _ => general::draw(frame, app, inner[1]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::AppState;
+
+    #[test]
+    fn a_list_popup_title_stays_above_its_search_box() {
+        let mut state = AppState::new(false);
+        state.open_kernels_popup();
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|f| crate::render::draw(f, &mut state))
+            .expect("draw");
+        let buf = terminal.backend().buffer();
+        let text: String = (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].symbol().to_string())
+            .collect();
+        assert!(text.contains("Select Kernels (space to toggle)"), "{text}");
+        assert!(text.contains("Search"), "{text}");
     }
 }
