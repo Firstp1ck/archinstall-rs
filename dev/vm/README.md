@@ -9,6 +9,9 @@ cargo build --release --locked
 dev/vm/run-scenario baseline-ext4-sdboot --binary target/release/archinstall-rs
 ```
 
+On `fix/misc` @ `433584c` the baseline still fails at boot because of product finding 1
+(below); `ext4-grub-uefi` passes end to end.
+
 Exit status 0 means both phases passed. The last stdout line is
 `VMH_RESULT {...}` (JSON with `ok`, `error`, `timings`, `run_dir`); the same data, plus every
 assertion's output, is in `<run_dir>/result.json`.
@@ -118,9 +121,9 @@ task owns it and whether it has been validated.
 
 | Scenario | Covers | Owner | Status |
 | --- | --- | --- | --- |
-| `baseline-ext4-sdboot` | manual ESP at /boot + ext4, systemd-boot, Minimal | F00 | blocked by a product bug (see below) |
+| `baseline-ext4-sdboot` | manual ESP at /boot + ext4, systemd-boot, Minimal | F00 | install validated; boot blocked by product finding 1 |
 | `ext4-grub-uefi` | same layout with GRUB | F00 | validated |
-| `auto-btrfs-flat-sdboot` | Best-effort layout, btrfs flat, systemd-boot | F00 | install validated; boot blocked by the same bug |
+| `auto-btrfs-flat-sdboot` | Best-effort layout, btrfs flat, systemd-boot | F00 | install validated; boot blocked by product finding 1 |
 | `harness-selftest-wrong-fstype` | negative test: an assertion that must fail (`--boot-only`) | F00 | validated (fails as expected) |
 | `btrfs-std-sdboot` | F03 plain: `rootflags=subvol=@` | F03 | unvalidated |
 | `btrfs-std-luks-uki` | F03/F02: LUKS + subvolumes + UKI | F03 | unvalidated |
@@ -142,7 +145,7 @@ config = '''
 base = "other-scenario"   # optional: inherit everything, override tables shallowly
 description = "..."
 owner = "F0x"
-status = "unvalidated"    # or "validated"
+status = "unvalidated"    # "validated", "unvalidated" or "blocked" (informational)
 firmware = "uefi"         # or "bios" (SeaBIOS; no OVMF)
 disk_size = "20G"
 install_timeout = 2400

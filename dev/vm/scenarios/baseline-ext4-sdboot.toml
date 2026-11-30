@@ -9,7 +9,8 @@
 # Why manual partitioning: the Best-effort layout always formats the root as btrfs, so an ext4
 # root needs the Manual Partitioning popups (driven through the TUI, see guest/drive.py).
 #
-# Owner: F00. Status: validated by F00.
+# Owner: F00. Status: install phase validated by F00; the boot phase fails on current code
+# because of product finding 1 (README) and should pass once that is fixed.
 
 config = '''
 additional_packages = []
@@ -68,7 +69,7 @@ mode = "NetworkManager"
 [scenario]
 description = "Manual ESP + ext4 root, systemd-boot (no UKI), Minimal"
 owner = "F00"
-status = "validated"
+status = "blocked"
 firmware = "uefi"
 install_timeout = 2400
 boot_timeout = 240
