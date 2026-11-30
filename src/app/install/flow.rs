@@ -7,7 +7,6 @@ use crate::core::services::network::NetworkService;
 use crate::core::services::sysconfig::SysConfigService;
 use crate::core::services::system::SystemService;
 use crate::core::storage::planner::{StoragePlanner, luks_credentials_error};
-use std::process::Stdio;
 use std::thread;
 
 /// Outcome of the checks `start_install` runs before anything is installed.
@@ -1067,8 +1066,8 @@ pub(crate) fn run_install_thread(
                 dbg(&format!("spawn: '{red}'"));
                 // Force all output through our pipe using `script` to avoid /dev/tty writes.
                 // -q: quiet (no start/stop banner), -f: flush, -e: return child status, -c: command
-                let mut child = match cmd.spawn_script_pipeline(Stdio::piped()) {
-                    Ok(ch) => ch,
+                let (mut child, output) = match cmd.spawn_logged() {
+                    Ok(spawned) => spawned,
                     Err(e) => {
                         dbg(&format!("failed to spawn: {red} ({e})"));
                         return failed(format!("Failed to spawn: {red} ({e})"));
@@ -1085,42 +1084,38 @@ pub(crate) fn run_install_thread(
                 }
                 let thin_pacstrap = cmd.is_thin_pacstrap();
                 let mut fmt = LogFormatter::new();
-                if let Some(stdout) = child.stdout.take() {
-                    let mut line_buf = String::new();
-                    let mut byte_buf = Vec::new();
-                    let mut scratch = [0u8; 4096];
-                    if let Err(e) = pump_install_stdout(
-                        stdout,
-                        &mut line_buf,
-                        &mut byte_buf,
-                        &mut scratch,
-                        |raw| {
-                            let clean = crate::common::utils::sanitize_terminal_output_line(raw);
-                            if clean.is_empty() {
+                let mut line_buf = String::new();
+                let mut byte_buf = Vec::new();
+                let mut scratch = [0u8; 4096];
+                if let Err(e) = pump_install_stdout(
+                    output,
+                    &mut line_buf,
+                    &mut byte_buf,
+                    &mut scratch,
+                    |raw| {
+                        let clean = crate::common::utils::sanitize_terminal_output_line(raw);
+                        if clean.is_empty() {
+                            return;
+                        }
+                        if thin_pacstrap {
+                            let mut sent = false;
+                            if fmt.handle_line(&clean, |msg| {
+                                sent = true;
+                                send(&tx, msg);
+                            }) {
                                 return;
                             }
-                            if thin_pacstrap {
-                                let mut sent = false;
-                                if fmt.handle_line(&clean, |msg| {
-                                    sent = true;
-                                    send(&tx, msg);
-                                }) {
-                                    return;
-                                }
-                                if sent {
-                                    return;
-                                }
+                            if sent {
+                                return;
                             }
-                            send(&tx, clean);
-                        },
-                        |clean| {
-                            let _ = tx.send(InstallLogMsg::ReplaceLastLine(clean.to_string()));
-                        },
-                    ) {
-                        dbg(&format!("error reading child stdout: {e}"));
-                    }
-                } else {
-                    dbg("stdout piping unavailable (child.stdout None)");
+                        }
+                        send(&tx, clean);
+                    },
+                    |clean| {
+                        let _ = tx.send(InstallLogMsg::ReplaceLastLine(clean.to_string()));
+                    },
+                ) {
+                    dbg(&format!("error reading step output: {e}"));
                 }
                 if thin_pacstrap {
                     fmt.flush(|msg| send(&tx, msg));

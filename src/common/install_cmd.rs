@@ -86,24 +86,27 @@ impl InstallCmd {
         }
     }
 
-    /// Shell steps run as `bash -lc 'script -qfec "inner" /dev/null 2>&1'` so output is
-    /// captured without `/dev/tty`. Secret-carrying steps spawn their program directly with a
-    /// piped stdin: wrapping them in `script` would give the program a PTY as stdin, so
-    /// `--key-file=-` / chpasswd would not receive the secret (e.g. "Error reading passphrase
-    /// from terminal"), and a shell would re-parse the secret.
+    /// Spawns the step with stdout and stderr on one pipe and returns the child with the read
+    /// end, so error messages (a busy LUKS device, a rejected password) reach the install log
+    /// instead of the terminal under the TUI.
+    ///
+    /// Shell steps run as `script -qfec "inner" /dev/null` so output is captured without
+    /// `/dev/tty`. Secret-carrying steps spawn their program directly with a piped stdin:
+    /// wrapping them in `script` would give the program a PTY as stdin, so `--key-file=-` /
+    /// chpasswd would not receive the secret (e.g. "Error reading passphrase from terminal"),
+    /// and a shell would re-parse the secret.
     ///
     /// For secret-carrying variants, [`Self::write_secret_to_stdin`] must be called after spawn.
-    pub fn spawn_script_pipeline(&self, stdout: Stdio) -> io::Result<std::process::Child> {
-        self.spawn_with_search_path(stdout, None)
+    pub fn spawn_logged(&self) -> io::Result<(std::process::Child, io::PipeReader)> {
+        self.spawn_with_search_path(None)
     }
 
     /// `search_path` replaces the child's `PATH` (used for program lookup too) so tests can
     /// run the real spawn path against stub programs without root or a global env change.
     fn spawn_with_search_path(
         &self,
-        stdout: Stdio,
         search_path: Option<&OsStr>,
-    ) -> io::Result<std::process::Child> {
+    ) -> io::Result<(std::process::Child, io::PipeReader)> {
         let mut cmd = match self {
             InstallCmd::CryptsetupLuksFormat { device, .. } => {
                 let mut cmd = Command::new("cryptsetup");
@@ -149,12 +152,17 @@ impl InstallCmd {
                 cmd
             }
         };
-        cmd.stdout(stdout);
+        let (output, output_writer) = io::pipe()?;
+        cmd.stdout(output_writer.try_clone()?).stderr(output_writer);
         configure_install_command(&mut cmd);
         if let Some(path) = search_path {
             cmd.env("PATH", path);
         }
-        cmd.spawn()
+        let child = cmd.spawn()?;
+        // `cmd` holds this process's copies of the write end; the reader sees EOF only after
+        // they are closed and the child exits.
+        drop(cmd);
+        Ok((child, output))
     }
 
     /// Writes the step's secret to the child's stdin and closes it (EOF). No-op for shell steps.
@@ -291,18 +299,19 @@ mod tests {
         assert!(chpasswd_payload(&[]).is_err());
     }
 
-    /// Acceptance check 2: the real spawn + stdin path, against a stub `arch-chroot`.
+    /// Writes an executable stub `name` into `dir` that records its arguments (one per line)
+    /// and its stdin, then runs `extra` (shell). Returns the two record files.
     #[cfg(unix)]
-    #[test]
-    fn chpasswd_spawn_path_sends_exact_bytes_to_stub_arch_chroot() {
-        use std::io::Write;
-
-        let dir = tempfile::tempdir().unwrap();
-        let args_file = dir.path().join("args");
-        let stdin_file = dir.path().join("stdin");
-        let stub = dir.path().join("arch-chroot");
+    fn write_stub(
+        dir: &std::path::Path,
+        name: &str,
+        extra: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let args_file = dir.join(format!("{name}.args"));
+        let stdin_file = dir.join(format!("{name}.stdin"));
+        let stub = dir.join(name);
         let body = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\n{extra}\n",
             args_file.display(),
             stdin_file.display()
         );
@@ -321,15 +330,41 @@ mod tests {
             .write_all(body.as_bytes())
             .unwrap();
         assert!(writer.wait().unwrap().success());
+        (args_file, stdin_file)
+    }
 
-        // The stub's own `cat` and `printf` resolve through this PATH as well.
-        let search_path = format!("{}:/usr/bin:/bin", dir.path().display());
-        let cmd = chpasswd(&[("root", SPECIAL), ("eve", "p:w")]);
-        let mut child = cmd
-            .spawn_with_search_path(Stdio::null(), Some(OsStr::new(&search_path)))
+    #[cfg(unix)]
+    fn write_recording_stub(
+        dir: &std::path::Path,
+        name: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        write_stub(dir, name, "")
+    }
+
+    /// Runs `cmd` against the stubs in `dir` and returns its exit code and combined output.
+    #[cfg(unix)]
+    fn run_with_stubs(cmd: &InstallCmd, dir: &std::path::Path) -> (Option<i32>, String) {
+        use std::io::Read;
+        // The stubs' own `cat` and `printf` resolve through this PATH as well.
+        let search_path = format!("{}:/usr/bin:/bin", dir.display());
+        let (mut child, mut output) = cmd
+            .spawn_with_search_path(Some(OsStr::new(&search_path)))
             .unwrap();
         cmd.write_secret_to_stdin(&mut child).unwrap();
-        assert!(child.wait().unwrap().success());
+        let mut text = String::new();
+        output.read_to_string(&mut text).unwrap();
+        (child.wait().unwrap().code(), text)
+    }
+
+    /// Acceptance check 2: the real spawn + stdin path, against a stub `arch-chroot`.
+    #[cfg(unix)]
+    #[test]
+    fn chpasswd_spawn_path_sends_exact_bytes_to_stub_arch_chroot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (args_file, stdin_file) = write_recording_stub(dir.path(), "arch-chroot");
+
+        let cmd = chpasswd(&[("root", SPECIAL), ("eve", "p:w")]);
+        assert_eq!(run_with_stubs(&cmd, dir.path()).0, Some(0));
 
         assert_eq!(
             std::fs::read_to_string(&args_file).unwrap(),
@@ -341,11 +376,61 @@ mod tests {
         );
     }
 
+    /// `--key-file=-` reads to EOF, so the stdin bytes are the key: no newline may be added.
+    #[cfg(unix)]
+    #[test]
+    fn luks_steps_send_exactly_the_passphrase_to_stub_cryptsetup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (args_file, stdin_file) = write_recording_stub(dir.path(), "cryptsetup");
+
+        let format = InstallCmd::CryptsetupLuksFormat {
+            device: "/dev/vdz2".into(),
+            passphrase: SPECIAL.into(),
+        };
+        assert_eq!(run_with_stubs(&format, dir.path()).0, Some(0));
+        assert_eq!(
+            std::fs::read_to_string(&args_file).unwrap(),
+            "luksFormat\n--type\nluks2\n-q\n--key-file=-\n/dev/vdz2\n"
+        );
+        assert_eq!(std::fs::read(&stdin_file).unwrap(), SPECIAL.as_bytes());
+
+        let open = InstallCmd::CryptsetupOpen {
+            device: "/dev/vdz2".into(),
+            mapper: "cryptroot".into(),
+            passphrase: "p w\\".into(),
+        };
+        assert_eq!(run_with_stubs(&open, dir.path()).0, Some(0));
+        assert_eq!(
+            std::fs::read_to_string(&args_file).unwrap(),
+            "open\n--type\nluks\n--key-file=-\n/dev/vdz2\ncryptroot\n"
+        );
+        assert_eq!(std::fs::read(&stdin_file).unwrap(), b"p w\\");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_step_error_message_reaches_the_install_output() {
+        let dir = tempfile::tempdir().unwrap();
+        write_stub(
+            dir.path(),
+            "cryptsetup",
+            "echo 'Device /dev/vdz2 is in use.' >&2; exit 5",
+        );
+        let cmd = InstallCmd::CryptsetupOpen {
+            device: "/dev/vdz2".into(),
+            mapper: "cryptroot".into(),
+            passphrase: "secret".into(),
+        };
+        let (code, output) = run_with_stubs(&cmd, dir.path());
+        assert_eq!(code, Some(5));
+        assert_eq!(output, "Device /dev/vdz2 is in use.\n");
+    }
+
     #[test]
     fn chpasswd_with_invalid_entry_is_not_spawned() {
         let cmd = chpasswd(&[("root", "x\nevil:y")]);
         let err = cmd
-            .spawn_with_search_path(Stdio::null(), Some(OsStr::new("/nonexistent")))
+            .spawn_with_search_path(Some(OsStr::new("/nonexistent")))
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
