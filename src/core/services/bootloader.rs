@@ -2,6 +2,10 @@ use crate::core::state::AppState;
 use crate::core::storage::{StoragePlan, ValidationError};
 use std::process::Command;
 
+/// Target-side script that copies EFISTUB kernels to the ESP and rewrites `startup.nsh`;
+/// run once at install time and by the `99-efistub-direct` pacman hook.
+pub const EFISTUB_REFRESH_HELPER: &str = "/usr/local/sbin/archinstall-efistub-refresh";
+
 #[derive(Clone, Debug)]
 pub struct BootloaderPlan {
     pub commands: Vec<String>,
@@ -642,27 +646,43 @@ HOOK_EOF",
                         let ucode_nsh = ucode
                             .map(|u| format!(" initrd=%d:\\EFI\\Linux\\{u}"))
                             .unwrap_or_default();
+                        // startup.nsh and its kernel-upgrade refresh share one helper on the
+                        // target. The options are expanded once here (the root UUID and
+                        // subvolume do not change on upgrade) and baked into the helper, so the
+                        // hook needs no shell quoting through pacman's Exec parser.
                         cmds.push(chroot_cmd(&format!(
-                            "OPTS=$({boot_options_script}) || exit 1; cat > {esp}/startup.nsh <<'NSHEOF'\n\
+                            "set -e; OPTS=$({boot_options_script}) || exit 1; \
+install -d -m 0755 /usr/local/sbin; \
+{{ echo \"#!/bin/sh\"; echo \"# Written by archinstall-rs: copies EFISTUB files to the ESP and rewrites startup.nsh.\"; \
+echo \"set -eu\"; echo \"OPTS='$OPTS'\"; cat <<'HELPER_EOF'\n\
+install -d -m 0755 {esp}/EFI/Linux\n\
+for f in /boot/vmlinuz-* /boot/initramfs-*.img /boot/*-ucode.img; do\n\
+  if [ -f \"$f\" ]; then install -m 0644 \"$f\" {esp}/EFI/Linux/\"${{f##*/}}\"; fi\n\
+done\n\
+cat > {esp}/startup.nsh <<NSHEOF\n\
 @echo -off\n\
 for %d in FS0 FS1 FS2 FS3 FS4 FS5 FS6 FS7 FS8 FS9\n\
   if exist %d:\\EFI\\Linux\\{vmlinuz} then\n\
     %d:\\EFI\\Linux\\{vmlinuz} $OPTS{ucode_nsh} initrd=%d:\\EFI\\Linux\\{initramfs}\n\
   endif\n\
 endfor\n\
-NSHEOF\nchmod 0644 {esp}/startup.nsh",
+NSHEOF\n\
+chmod 0644 {esp}/startup.nsh\n\
+HELPER_EOF\n\
+}} > {helper}; chmod 0755 {helper}; {helper}",
+                            helper = EFISTUB_REFRESH_HELPER,
                             vmlinuz = first_ka.vmlinuz,
                             initramfs = first_ka.initramfs,
                         )));
 
-                        // Pacman hook: regenerate startup.nsh on kernel upgrade
+                        // Pacman hook: rerun the helper after kernel upgrades
                         let hook_targets: String = state
                             .selected_kernels
                             .iter()
                             .map(|k| format!("Target = {k}\n"))
                             .collect();
                         cmds.push(chroot_cmd(&format!(
-                            "install -d -m 0755 /etc/pacman.d/hooks && cat > /etc/pacman.d/hooks/99-efistub-direct.hook <<HOOK_EOF\n\
+                            "install -d -m 0755 /etc/pacman.d/hooks && cat > /etc/pacman.d/hooks/99-efistub-direct.hook <<'HOOK_EOF'\n\
 [Trigger]\n\
 Operation = Install\n\
 Operation = Upgrade\n\
@@ -672,13 +692,9 @@ Type = Package\n\
 [Action]\n\
 Description = Refresh EFISTUB startup.nsh after kernel upgrade\n\
 When = PostTransaction\n\
-Exec = /bin/sh -c \"install -d -m 0755 {esp}/EFI/Linux; for f in /boot/vmlinuz-* /boot/initramfs-*.img /boot/*-ucode.img; do [ -f \\\"\\$f\\\" ] && /usr/bin/install -Dm 0644 \\\"\\$f\\\" {esp}/EFI/Linux/\\$(basename \\\"\\$f\\\"); done; OPTS=$({boot_options_script}); cat > {esp}/startup.nsh <<NSH_INNER\\n@echo -off\\nfor %%d in FS0 FS1 FS2 FS3 FS4 FS5 FS6 FS7 FS8 FS9\\n  if exist %%d:\\\\EFI\\\\Linux\\\\{vmlinuz} then\\n    %%d:\\\\EFI\\\\Linux\\\\{vmlinuz} \\$OPTS{ucode_hook} initrd=%%d:\\\\EFI\\\\Linux\\\\{initramfs}\\n  endif\\nendfor\\nNSH_INNER\"\n\
+Exec = {helper}\n\
 HOOK_EOF",
-                            vmlinuz = first_ka.vmlinuz,
-                            initramfs = first_ka.initramfs,
-                            ucode_hook = ucode
-                                .map(|u| format!(" initrd=%%d:\\\\EFI\\\\Linux\\\\{u}"))
-                                .unwrap_or_default(),
+                            helper = EFISTUB_REFRESH_HELPER,
                         )));
 
                         // efibootmgr: drop only our EFISTUB labels on this ESP, then register each kernel

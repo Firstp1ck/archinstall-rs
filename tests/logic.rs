@@ -1491,17 +1491,163 @@ fn btrfs_subvol_limine_non_uki_cmdline_carries_rootflags() {
 }
 
 #[test]
-fn btrfs_subvol_efistub_non_uki_cmdline_carries_rootflags() {
+fn btrfs_subvol_efistub_non_uki_nvram_cmdline_carries_rootflags() {
     for preset in [PRESET_STANDARD, PRESET_EXTENDED] {
         for luks in [false, true] {
             let joined = bootloader_cmds(&btrfs_state(preset, 2, false, luks));
             let ctx = format!("efistub preset={preset} luks={luks}");
             assert!(joined.contains("efibootmgr --create"), "{ctx}: {joined}");
-            assert!(joined.contains("startup.nsh"), "{ctx}: {joined}");
-            assert!(joined.contains("99-efistub-direct.hook"), "{ctx}: {joined}");
             assert_rootflags_on_every_cmdline(&joined, &ctx);
         }
     }
+}
+
+/// Runs the generated EFISTUB startup.nsh writer and pacman hook writer in a sandbox:
+/// `arch-chroot`, `findmnt`, `blkid` and `cryptsetup` are stubs on a private PATH, and
+/// `/boot`, `/etc` and `/usr/local/sbin` are rewritten into a temp dir, so nothing on the
+/// host is read or written. Returns (startup.nsh kernel line, hook text, helper path, sandbox).
+#[cfg(unix)]
+fn run_efistub_writers(preset: usize, luks: bool) -> (String, String, String, tempfile::TempDir) {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().to_str().expect("utf-8 temp path").to_string();
+    let bin = tmp.path().join("bin");
+    for dir in ["bin", "boot", "etc", "sbin"] {
+        std::fs::create_dir_all(tmp.path().join(dir)).expect("mkdir");
+    }
+    let stub = |name: &str, body: &str| {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/bash\n{body}\n")).expect("write stub");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    };
+    // arch-chroot /mnt bash -lc '<script>': run the script without login profiles.
+    stub("arch-chroot", "exec bash --norc --noprofile -c \"$4\"");
+    stub(
+        "findmnt",
+        "if [ \"$ENC\" = 1 ]; then echo '/dev/mapper/cryptroot[/@]'; else echo '/dev/sda2[/@]'; fi",
+    );
+    stub(
+        "blkid",
+        "if [ \"$ENC\" = 1 ] && [ \"${!#}\" = /dev/sda2 ]; then echo LUKS-UUID; else echo FS-UUID; fi",
+    );
+    stub(
+        "cryptsetup",
+        "[ \"$ENC\" = 1 ] || exit 1; echo '  device:  /dev/sda2'",
+    );
+    std::fs::write(
+        tmp.path().join("etc/mkinitcpio.conf"),
+        "HOOKS=(base systemd autodetect modconf block sd-encrypt filesystems fsck)\n",
+    )
+    .expect("mkinitcpio.conf");
+    for f in ["vmlinuz-linux", "initramfs-linux.img"] {
+        std::fs::write(tmp.path().join("boot").join(f), f).expect("kernel artifact");
+    }
+
+    let helper = ai::core::services::bootloader::EFISTUB_REFRESH_HELPER;
+    let sandboxed = |cmd: &str| {
+        cmd.replace(helper, &format!("{root}/sbin/archinstall-efistub-refresh"))
+            .replace("/usr/local/sbin", &format!("{root}/sbin"))
+            .replace("/etc/", &format!("{root}/etc/"))
+            .replace("/boot", &format!("{root}/boot"))
+    };
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = |cmd: &str| {
+        let out = std::process::Command::new("bash")
+            .args(["--norc", "--noprofile", "-c", cmd])
+            .env("PATH", &path)
+            .env("ENC", if luks { "1" } else { "0" })
+            .output()
+            .expect("run bash");
+        assert!(
+            out.status.success(),
+            "{cmd}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let state = btrfs_state(preset, 2, false, luks);
+    let storage_plan =
+        ai::core::storage::planner::StoragePlanner::compile(&state).expect("plan should compile");
+    let cmds = ai::core::services::bootloader::BootloaderService::build_plan(
+        &state,
+        "/dev/sda",
+        &storage_plan,
+    )
+    .commands;
+    let writers: Vec<&String> = cmds.iter().filter(|c| c.contains(helper)).collect();
+    assert_eq!(writers.len(), 2, "helper writer and hook writer: {cmds:#?}");
+    for cmd in writers {
+        run(&sandboxed(cmd));
+    }
+
+    let nsh = std::fs::read_to_string(tmp.path().join("boot/startup.nsh")).expect("startup.nsh");
+    let kernel_line = nsh
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("%d:"))
+        .unwrap_or_else(|| panic!("no kernel line in startup.nsh:\n{nsh}"))
+        .to_string();
+    let hook =
+        std::fs::read_to_string(tmp.path().join("etc/pacman.d/hooks/99-efistub-direct.hook"))
+            .expect("hook");
+    let helper_path = format!("{root}/sbin/archinstall-efistub-refresh");
+    (kernel_line, hook, helper_path, tmp)
+}
+
+#[cfg(unix)]
+#[test]
+fn btrfs_subvol_efistub_startup_nsh_and_hook_carry_rootflags() {
+    for luks in [false, true] {
+        let (line, hook, helper, tmp) = run_efistub_writers(PRESET_STANDARD, luks);
+        let ctx = format!("luks={luks}: {line}");
+        assert!(!line.contains('$'), "{ctx}");
+        assert_eq!(line.matches("rootflags=subvol=@").count(), 1, "{ctx}");
+        let root = if luks {
+            " rd.luks.name=LUKS-UUID=cryptroot root=/dev/mapper/cryptroot rw rootflags=subvol=@ "
+        } else {
+            " root=UUID=FS-UUID rw rootflags=subvol=@ "
+        };
+        assert!(line.contains(root), "{ctx}");
+        assert!(
+            line.contains("initrd=%d:\\EFI\\Linux\\initramfs-linux.img"),
+            "{ctx}"
+        );
+
+        // pacman runs Exec without a shell: the hook must name the helper and nothing else.
+        let exec: Vec<&str> = hook.lines().filter(|l| l.starts_with("Exec")).collect();
+        assert_eq!(exec, vec![format!("Exec = {helper}").as_str()], "{hook}");
+        assert!(hook.contains("Target = linux\n"), "{hook}");
+
+        // What the hook does on a kernel upgrade: rerun the helper with no install-time state.
+        let nsh = tmp.path().join("boot/startup.nsh");
+        let before = std::fs::read_to_string(&nsh).expect("startup.nsh");
+        std::fs::remove_file(&nsh).expect("rm startup.nsh");
+        let out = std::process::Command::new(&helper)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .expect("run helper");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(&nsh).expect("refreshed"), before);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn flat_efistub_startup_nsh_has_root_but_no_rootflags() {
+    let (line, _, _, _tmp) = run_efistub_writers(PRESET_FLAT, false);
+    assert!(line.contains(" root=UUID=FS-UUID rw "), "{line}");
+    assert!(!line.contains("rootflags"), "{line}");
+    assert!(!line.contains('$'), "{line}");
 }
 
 #[test]
