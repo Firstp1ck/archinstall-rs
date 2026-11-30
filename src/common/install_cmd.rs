@@ -90,8 +90,8 @@ impl InstallCmd {
     /// end, so error messages (a busy LUKS device, a rejected password) reach the install log
     /// instead of the terminal under the TUI.
     ///
-    /// Shell steps run as `script -qfec "inner" /dev/null` so output is captured without
-    /// `/dev/tty`. Secret-carrying steps spawn their program directly with a piped stdin:
+    /// Shell steps run as `env --ignore-signal=HUP script -qfec "inner" /dev/null` so output
+    /// is captured without `/dev/tty`. Secret-carrying steps spawn their program directly with a piped stdin:
     /// wrapping them in `script` would give the program a PTY as stdin, so `--key-file=-` /
     /// chpasswd would not receive the secret (e.g. "Error reading passphrase from terminal"),
     /// and a shell would re-parse the secret.
@@ -146,9 +146,20 @@ impl InstallCmd {
                 cmd
             }
             InstallCmd::Shell(c) => {
-                let mut cmd = Command::new("script");
-                cmd.args(["-qfe", "-c", c.as_str(), "/dev/null"])
-                    .stdin(Stdio::null());
+                // A stop kills the step's shell, which leads its session, so the kernel hangs
+                // up the rest of the step. Ignoring SIGHUP lets cleanup traps that run after
+                // their own SIGTERM finish (pacstrap unmounts /mnt/proc and friends in one);
+                // `InstallControl::wait_for_stopped_steps` still kills what outlives the grace.
+                let mut cmd = Command::new("env");
+                cmd.args([
+                    "--ignore-signal=HUP",
+                    "script",
+                    "-qfe",
+                    "-c",
+                    c.as_str(),
+                    "/dev/null",
+                ])
+                .stdin(Stdio::null());
                 cmd
             }
         };

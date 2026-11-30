@@ -140,6 +140,45 @@ mod tests {
         assert!(control.cancel_requested());
     }
 
+    /// pacstrap unmounts /mnt/proc and the other API filesystems in an EXIT trap. The stop
+    /// kills the step's shell, so the kernel hangs up the rest of the step; that hangup must
+    /// not cut the trap short (audit F38, `install-stop-during-pacstrap` left /mnt/proc mounted).
+    #[test]
+    fn a_stopped_shell_step_finishes_its_exit_trap() {
+        use crate::common::install_cmd::InstallCmd;
+        use std::io::Read;
+
+        let dir =
+            std::env::temp_dir().join(format!("archinstall-rs-stop-trap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let marker = dir.join("teardown-done");
+        let _ = std::fs::remove_file(&marker);
+        // Shaped like the pacstrap step (`pacstrap … || (retry)`): the `||` keeps the step's
+        // shell from exec-ing into the trapping script, so the script is not the session leader.
+        let step = InstallCmd::Shell(format!(
+            "bash -c 'trap \"sleep 0.5; echo done > {}\" EXIT; sleep 30' || true",
+            marker.display()
+        ));
+
+        let control = InstallControl::default();
+        let (mut child, mut output) = step.spawn_logged().expect("spawn script");
+        control.track(child.id());
+        std::thread::sleep(Duration::from_millis(500));
+        control.request_cancel();
+        let _ = output.read_to_end(&mut Vec::new());
+        control.untrack();
+        let _ = child.wait();
+        control.wait_for_stopped_steps(Duration::from_secs(5));
+
+        let teardown = std::fs::read_to_string(&marker).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            teardown.trim(),
+            "done",
+            "the EXIT trap of the stopped step was cut short"
+        );
+    }
+
     #[test]
     fn a_step_spawned_after_the_cancel_is_stopped_when_tracked() {
         let control = InstallControl::default();
