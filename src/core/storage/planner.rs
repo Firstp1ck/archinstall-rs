@@ -77,35 +77,45 @@ impl StoragePlanner {
         };
         let align = state.disks_align.clone().unwrap_or_else(|| "1MiB".into());
         let is_uefi = state.is_uefi();
+        // Limine reads its stage 3, limine.conf and the kernels only from FAT, so on BIOS it
+        // gets a FAT /boot partition after the BIOS boot partition, which `limine
+        // bios-install` needs on GPT for its stage 2 just as GRUB does for its core image.
+        let limine_bios = !is_uefi && state.bootloader_index == 3;
         let luks = state.disk_encryption_type_index == 1;
 
         let mut partitions = Vec::new();
         let mut mounts = Vec::new();
         let mut part_num: u32 = 1;
 
+        let fat_boot_partition = |number: u32, start: String, end: &str| PlannedPartition {
+            number,
+            role: PartitionRole::Esp,
+            start,
+            end: end.into(),
+            filesystem: FilesystemSpec {
+                fstype: "fat32".into(),
+                mkfs_options: vec![],
+            },
+            flags: if is_uefi {
+                vec![PartitionFlag::Esp]
+            } else {
+                vec![]
+            },
+            encryption: None,
+            subvolumes: vec![],
+        };
+        let fat_boot_mount = |number: u32| PlannedMount {
+            source: StoragePlan::partition_path(&device_path, number),
+            target: "/mnt/boot".into(),
+            fstype: "vfat".into(),
+            options: vec![],
+            is_swap: false,
+            subvolume: None,
+        };
+
         if is_uefi {
-            partitions.push(PlannedPartition {
-                number: part_num,
-                role: PartitionRole::Esp,
-                start: align.clone(),
-                end: "1025MiB".into(),
-                filesystem: FilesystemSpec {
-                    fstype: "fat32".into(),
-                    mkfs_options: vec![],
-                },
-                flags: vec![PartitionFlag::Esp],
-                encryption: None,
-                subvolumes: vec![],
-            });
-            let esp_path = StoragePlan::partition_path(&device_path, part_num);
-            mounts.push(PlannedMount {
-                source: esp_path,
-                target: "/mnt/boot".into(),
-                fstype: "vfat".into(),
-                options: vec![],
-                is_swap: false,
-                subvolume: None,
-            });
+            partitions.push(fat_boot_partition(part_num, align.clone(), "1025MiB"));
+            mounts.push(fat_boot_mount(part_num));
             part_num += 1;
         } else {
             partitions.push(PlannedPartition {
@@ -122,9 +132,18 @@ impl StoragePlanner {
                 subvolumes: vec![],
             });
             part_num += 1;
+            if limine_bios {
+                partitions.push(fat_boot_partition(part_num, "2MiB".into(), "1026MiB"));
+                mounts.push(fat_boot_mount(part_num));
+                part_num += 1;
+            }
         }
 
-        let swap_start_mib: u64 = if is_uefi { 1025 } else { 2 };
+        let swap_start_mib: u64 = match (is_uefi, limine_bios) {
+            (true, _) => 1025,
+            (false, true) => 1026,
+            (false, false) => 2,
+        };
         let swap_end_mib = swap_start_mib + state.swap_size_mib;
 
         if state.swap_enabled {
@@ -807,11 +826,27 @@ pub fn luks_requested(state: &AppState) -> bool {
 /// mounted at `/efi` leaves their entries pointing at missing files; no XBOOTLDR partition or
 /// kernel-copy hook is set up. EFISTUB without UKI copies kernels to the ESP only when it is
 /// at `/boot`. On BIOS the install gate switches systemd-boot and EFISTUB to GRUB, and UKI is
-/// not offered as a remedy because Limine's UKI entries use the EFI protocol. Install refuses
+/// not offered as a remedy because Limine's UKI entries use the EFI protocol. Limine on BIOS
+/// also needs `/boot` on FAT, the only filesystem (besides ISO9660) it reads. Install refuses
 /// these through `compile`; the Disks screen shows them as a notice
 /// (`compile_with_boot_notice`).
 pub fn boot_layout_error(state: &AppState, plan: &StoragePlan) -> Option<ValidationError> {
     if plan.esp_chroot_mountpoint() != "/efi" {
+        // Limine reads limine-bios.sys, limine.conf and the kernels only from FAT; on any
+        // other filesystem the installed disk stops at "Stage 3 file not found". The ESP
+        // test above already resolves /boot to a vfat mount when there is one.
+        let fat_boot = plan
+            .mounts
+            .iter()
+            .any(|m| m.target == "/mnt/boot" && !m.is_swap && m.fstype == "vfat");
+        if state.bootloader_index == 3 && !state.is_uefi() && !fat_boot {
+            return Some(ValidationError {
+                message: "Limine on BIOS reads its files and the kernels only from a FAT \
+                          partition, but /boot is not on one. Mount a FAT32 partition at \
+                          /boot, or choose GRUB."
+                    .into(),
+            });
+        }
         return None;
     }
     let message = match (state.bootloader_index, state.is_uefi(), state.uki_enabled) {

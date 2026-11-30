@@ -1161,6 +1161,7 @@ pub(crate) fn run_install_thread(
 #[cfg(test)]
 mod tests {
     use crate::app::AppState;
+    use crate::core::storage::PartitionRole;
     use crate::core::storage::planner::StoragePlanner;
 
     /// Markers taken from a shell-hostile password; none may appear in a shell step.
@@ -1389,6 +1390,81 @@ mod tests {
         }
         let at_boot = manual_state_with_esp_at("/boot", 3, false, false);
         assert!(StoragePlanner::compile(&at_boot).is_ok());
+    }
+
+    /// Limine reads only FAT. Best-effort on BIOS used to give every bootloader GRUB's layout
+    /// (BIOS boot partition + btrfs root), so a Limine install "succeeded" and the disk then
+    /// stopped at "Stage 3 file not found"; with LUKS the files were also encrypted. The
+    /// BIOS boot partition stays: Limine 12 needs it on GPT.
+    #[test]
+    fn limine_on_bios_gets_a_fat_boot_partition_in_the_automatic_layout() {
+        for luks in [false, true] {
+            let mut state = AppState::new(true);
+            state.disks_selected_device = Some("/dev/sda".into());
+            state.firmware_uefi_override = Some(false);
+            state.bootloader_index = 3;
+            if luks {
+                state.disk_encryption_type_index = 1;
+                state.disk_encryption_password = "pw".into();
+                state.disk_encryption_password_confirm = "pw".into();
+            }
+            let plan =
+                StoragePlanner::compile(&state).unwrap_or_else(|e| panic!("luks={luks}: {:?}", e));
+            let parts = &plan.devices[0].partitions;
+            // `limine bios-install` refuses a GPT disk without a BIOS boot partition.
+            assert_eq!(parts[0].role, PartitionRole::BiosBoot, "luks={luks}");
+            assert_eq!(parts[1].role, PartitionRole::Esp, "luks={luks}");
+            assert_eq!(parts[1].filesystem.fstype, "fat32");
+            assert_eq!(
+                (parts[1].start.as_str(), parts[1].end.as_str()),
+                ("2MiB", "1026MiB")
+            );
+            assert!(
+                parts[1].flags.is_empty(),
+                "no ESP type on BIOS: {:?}",
+                parts[1].flags
+            );
+            assert_eq!(parts[2].start, "1026MiB", "swap or root follows /boot");
+            let root = parts
+                .iter()
+                .find(|p| p.role == PartitionRole::Root)
+                .expect("root");
+            assert_eq!(root.encryption.is_some(), luks);
+            assert!(
+                plan.mounts.iter().any(|m| m.target == "/mnt/boot"
+                    && m.fstype == "vfat"
+                    && m.source == "/dev/sda2")
+            );
+            assert!(!plan.boot_dir_encrypted(), "luks={luks}");
+
+            // GRUB keeps its BIOS boot partition and /boot on the root.
+            state.bootloader_index = 1;
+            let grub = StoragePlanner::compile(&state).expect("GRUB BIOS plan");
+            assert_eq!(grub.devices[0].partitions[0].role, PartitionRole::BiosBoot);
+            assert!(!grub.mounts.iter().any(|m| m.target == "/mnt/boot"));
+            assert_eq!(grub.boot_dir_encrypted(), luks);
+        }
+    }
+
+    #[test]
+    fn limine_on_bios_without_a_fat_boot_is_refused() {
+        let mut state = manual_state_with_esp_at("/boot", 3, false, false);
+        state.disks_partitions[0].role = Some("BIOS_BOOT".into());
+        state.disks_partitions[0].fs = None;
+        state.disks_partitions[0].mountpoint = None;
+        state.disks_partitions[0].size = Some("1048576".into());
+        let errors = StoragePlanner::compile(&state).expect_err("Limine BIOS without FAT /boot");
+        let msg = &errors.last().expect("boot layout error").message;
+        assert!(msg.starts_with("Limine on BIOS reads its files"), "{msg}");
+        assert!(msg.contains("FAT32 partition at /boot"), "{msg}");
+        // The Disks screen shows it as a notice, since the bootloader is chosen later.
+        let (_, notice) = StoragePlanner::compile_with_boot_notice(&state).expect("layout ok");
+        assert_eq!(notice.map(|n| n.message), Some(msg.clone()));
+        state.bootloader_index = 1;
+        assert!(
+            StoragePlanner::compile(&state).is_ok(),
+            "GRUB needs no FAT /boot"
+        );
     }
 
     #[test]

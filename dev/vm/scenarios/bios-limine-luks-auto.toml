@@ -1,0 +1,119 @@
+# Limine on BIOS with Best-effort partitioning and LUKS.
+#
+# Limine reads its config, kernels and initramfs only from FAT (or ISO9660). Best-effort on
+# BIOS used to create a BIOS boot partition and a LUKS2 btrfs root and nothing else, so
+# /boot, limine.conf and limine-bios.sys lay inside the encrypted btrfs root: the install
+# reported success and the disk stopped at "Stage 3 file not found". The layout now adds a
+# FAT32 /boot after the BIOS boot partition (Limine 12 needs that one on GPT). The boot
+# phase types the LUKS passphrase on the VGA keyboard (QEMU sendkey) for the initramfs
+# prompt, so it stays [a-z0-9].
+#
+# Owner: fix/misc follow-ups. Status: see the README table.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Best-effort partition layout"
+btrfs_subvolume_preset = "standard"
+
+[disk_encryption]
+encryption_type = "LUKS"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "limine"
+
+[system]
+hostname = "vmhlimluks"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+description = "BIOS, Best-effort layout, LUKS2 btrfs root, Limine"
+owner = "fix/misc"
+status = "validated"
+firmware = "bios"
+install_timeout = 2700
+boot_timeout = 300
+
+[credentials]
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+luks_passphrase = "lukspass42"
+
+[install]
+disk_mode = "auto"
+target_disk = "/dev/vda"
+
+[[assert]]
+name = "root is backed by a dm-crypt device"
+cmd = "lsblk -nso TYPE \"$(findmnt -nvo SOURCE /)\""
+contains = "crypt"
+
+[[assert]]
+name = "/boot is a FAT partition outside the encrypted root"
+cmd = "sh -c 'findmnt -no SOURCE,FSTYPE /boot; lsblk -nso TYPE \"$(findmnt -nvo SOURCE /boot)\" | grep -c crypt || true'"
+equals = "/dev/vda2 vfat\n0"
+
+[[assert]]
+name = "partition 1 is the BIOS boot partition limine bios-install needs on GPT"
+cmd = "lsblk -no PARTTYPE /dev/vda1"
+equals = "21686148-6449-6e6f-744e-656564454649"
+
+[[assert]]
+name = "Limine's stage 3 and config are on the FAT /boot"
+cmd = "sh -c 'test -s /boot/limine/limine-bios.sys && test -s /boot/limine.conf && echo ok'"
+equals = "ok"
+
+[[assert]]
+# Boot protocol: type_of_loader at 0x210 of the setup header; GRUB writes 0x72.
+name = "the kernel was loaded by Limine, not GRUB"
+cmd = "sh -c 'pacman -Q grub >/dev/null 2>&1 && echo grub-installed; od -An -tx1 -j 528 -N1 /sys/kernel/boot_params/data'"
+equals = "ff"
+
+[[assert]]
+name = "kernel command line names the LUKS container"
+cmd = "grep -oE '(cryptdevice|rd.luks.name)=[^ ]+' /proc/cmdline"
+contains = "cryptroot"
+
+[[assert]]
+name = "hostname from config"
+cmd = "cat /etc/hostname"
+equals = "vmhlimluks"
