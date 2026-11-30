@@ -137,6 +137,8 @@ task owns it and whether it has been validated.
 | `baseline-ext4-sdboot` | manual ESP at /boot + ext4, systemd-boot, Minimal | F00 | validated |
 | `ext4-grub-uefi` | same layout with GRUB | F00 | validated |
 | `auto-btrfs-flat-sdboot` | Best-effort layout, btrfs flat, systemd-boot | F00 | validated |
+| `auto-ext4-luks-swap-sdboot` | Best-effort layout with `root_filesystem = "ext4"`: ESP, swap, ext4 inside LUKS, systemd-boot; the btrfs "standard" preset in the same config adds no subvolumes and no `rootflags`; e2fsprogs installed, no failed units | feat/auto-layout-filesystems | validated; pre-feature binaries install btrfs |
+| `auto-xfs-grub-bios` | Best-effort layout on BIOS with `root_filesystem = "xfs"`: BIOS boot partition + xfs root, GRUB loads the kernel from `/boot` on xfs; xfsprogs installed, no failed units | feat/auto-layout-filesystems | validated; pre-feature binaries install btrfs |
 | `harness-selftest-wrong-fstype` | negative test: an assertion that must fail (`--boot-only`) | F00 | validated (fails as expected) |
 | `btrfs-std-sdboot` | F03 plain: `rootflags=subvol=@` | F03 | unvalidated |
 | `btrfs-std-luks-uki` | F03/F02: LUKS + subvolumes + UKI | F03 | install validated; boot unvalidated |
@@ -298,8 +300,10 @@ Found while bringing the harness up on `fix/misc` (F00 changes no product code):
    `arch-chroot /mnt bash -lc '... rm -f /etc/resolv.conf && ln -s ...'` fails with
    `rm: cannot remove '/etc/resolv.conf': Device or resource busy`, because `arch-chroot`
    bind-mounts the host's resolv.conf over it. Scenarios use `NetworkManager` instead.
-3. **Best-effort layout is btrfs-only.** An ext4 root needs manual partitioning, which is why
-   the baseline uses it.
+3. **(Fixed on feat/auto-layout-filesystems.) Best-effort layout was btrfs-only.** An ext4
+   root needed manual partitioning, which is why the baseline uses it. The layout now takes a
+   btrfs, ext4 or xfs root (`[disks] root_filesystem`); `auto-ext4-luks-swap-sdboot` and
+   `auto-xfs-grub-bios` cover the new choices.
 4. **(Fixed on fix/misc, F12.) Manual partitioning's default "rest of disk" size ended outside the device.** On a 20 GiB
    disk, ROOT after a 1 GiB ESP runs `parted -s /dev/vda mkpart root ext4 1024MiB 20480MiB`,
    which fails with `The location 20480MiB is outside of the device /dev/vda`. Scenarios set
