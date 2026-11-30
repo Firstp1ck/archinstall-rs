@@ -8,25 +8,43 @@ impl StoragePlanner {
         // Checked up front but reported together with layout errors, so a missing
         // passphrase does not hide other problems on screens that show this result.
         let credentials_error = luks_credentials_error(state);
-        let compiled = match state.disks_mode_index {
-            0 => Self::compile_automatic(state),
-            1 => Self::compile_manual(state),
-            _ => Self::compile_pre_mounted(state),
-        };
-
-        let (plan, mut errors) = match compiled {
-            Ok(plan) => {
-                let errors = plan.validate();
-                (Some(plan), errors)
-            }
-            Err(errors) => (None, errors),
-        };
+        let (plan, mut errors) = Self::compile_layout(state);
         if let Some(e) = credentials_error {
             errors.insert(0, e);
         }
         match plan {
             Some(plan) if errors.is_empty() => Ok(plan),
             _ => Err(errors),
+        }
+    }
+
+    /// Chroot mountpoint of the ESP for the selected layout, ignoring LUKS credentials.
+    ///
+    /// Bootloader checks need the layout even while the passphrase is still missing, so
+    /// their errors are reported together with the credential error. Returns only the
+    /// mountpoint, never the plan: a plan compiled without credentials must not reach
+    /// command generation.
+    pub fn layout_esp_chroot_mountpoint(state: &AppState) -> Option<String> {
+        match Self::compile_layout(state) {
+            (Some(plan), errors) if errors.is_empty() => {
+                Some(plan.esp_chroot_mountpoint().to_string())
+            }
+            _ => None,
+        }
+    }
+
+    fn compile_layout(state: &AppState) -> (Option<StoragePlan>, Vec<ValidationError>) {
+        let compiled = match state.disks_mode_index {
+            0 => Self::compile_automatic(state),
+            1 => Self::compile_manual(state),
+            _ => Self::compile_pre_mounted(state),
+        };
+        match compiled {
+            Ok(plan) => {
+                let errors = plan.validate();
+                (Some(plan), errors)
+            }
+            Err(errors) => (None, errors),
         }
     }
 
@@ -755,9 +773,11 @@ pub fn luks_credentials_error(state: &AppState) -> Option<ValidationError> {
     if !luks_requested(state) {
         return None;
     }
+    let confirmed = !state.disk_encryption_password.is_empty()
+        && state.disk_encryption_password == state.disk_encryption_password_confirm;
     // The Disk Encryption screen only accepts input in automatic mode, so pointing a
     // manual-mode user there would send them to a screen they cannot use.
-    let message = if state.disks_mode_index == 1 && state.disk_encryption_password.is_empty() {
+    let message = if state.disks_mode_index == 1 && !confirmed {
         "Manual partitions marked for encryption need a LUKS passphrase, but manual mode \
          cannot set one yet. Remove the encrypt flag or use automatic partitioning."
     } else if state.disk_encryption_password.is_empty() {

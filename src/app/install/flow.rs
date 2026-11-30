@@ -533,8 +533,7 @@ impl AppState {
         if self.bootloader_index == 2
             && self.is_uefi()
             && !self.uki_enabled
-            && let Ok(sp) = StoragePlanner::compile(self)
-            && sp.esp_chroot_mountpoint() == "/efi"
+            && StoragePlanner::layout_esp_chroot_mountpoint(self).as_deref() == Some("/efi")
         {
             issues.push(
                 "Efistub (experimental) without UKI requires the ESP mounted at /boot (kernel files must \
@@ -972,6 +971,66 @@ mod tests {
                 ..Default::default()
             });
         assert!(luks_issue(&state).is_some());
+    }
+
+    #[test]
+    fn validation_reports_efistub_layout_error_alongside_missing_passphrase() {
+        let mut state = AppState::new(true);
+        state.disks_mode_index = 1;
+        state.disks_selected_device = Some("/dev/sda".into());
+        state.firmware_uefi_override = Some(true);
+        state.bootloader_index = 2;
+        state.uki_enabled = false;
+        let part = |role: &str, fs: &str, start: &str, size: &str, mp: &str, encrypt| {
+            crate::core::types::DiskPartitionSpec {
+                name: Some("/dev/sda".into()),
+                role: Some(role.into()),
+                fs: Some(fs.into()),
+                start: Some(start.into()),
+                size: Some(size.into()),
+                mountpoint: Some(mp.into()),
+                encrypt: Some(encrypt),
+                ..Default::default()
+            }
+        };
+        state.disks_partitions = vec![
+            part("EFI", "fat32", "1048576", "1073741824", "/efi", false),
+            part("ROOT", "ext4", "1074790400", "100%", "/", true),
+        ];
+
+        let msg = state.validate_install_requirements().unwrap();
+        assert!(
+            msg.contains("requires the ESP mounted at /boot"),
+            "Efistub layout error must not be hidden by the credential error: {msg}"
+        );
+        assert_eq!(
+            msg.lines().filter(|l| l.contains("passphrase")).count(),
+            1,
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn start_install_without_passphrase_runs_no_section() {
+        let mut state = luks_state();
+        // Minimal mode skips the NetworkManager prompt that would answer before validation.
+        state.experience_mode_index = 1;
+        state.hostname_value = "host".into();
+        state.root_password = "pw".into();
+        state.root_password_confirm = "pw".into();
+        state.timezone_value = "UTC".into();
+        state.users.push(crate::core::types::UserAccount {
+            username: "user".into(),
+            password: "pw".into(),
+            password_hash: None,
+            is_sudo: false,
+        });
+        state.start_install();
+        assert!(!state.install_running);
+        assert!(state.install_section_titles.is_empty());
+        assert_eq!(state.popup_kind, Some(crate::core::types::PopupKind::Info));
+        let popup = state.popup_items.join("\n");
+        assert!(popup.contains("passphrase"), "{popup}");
     }
 
     #[test]

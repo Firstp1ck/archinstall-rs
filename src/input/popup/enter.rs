@@ -763,6 +763,14 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                 app.open_disk_encryption_password_confirm_input();
             }
         }
+        Some(PopupKind::DiskEncryptionPasswordConfirm)
+            if app.disk_encryption_password.is_empty() =>
+        {
+            // Confirming nothing would close the popup as a silent "match".
+            app.custom_input_buffer.clear();
+            app.diskenc_reopen_after_info = true;
+            app.open_info_popup("Disk encryption passphrase cannot be empty".into());
+        }
         Some(PopupKind::DiskEncryptionPasswordConfirm) => {
             app.disk_encryption_password_confirm = app.custom_input_buffer.clone();
             app.custom_input_buffer.clear();
@@ -913,6 +921,18 @@ mod tests {
             Some(PopupKind::DiskEncryptionPassword),
             "dismissing the info popup must re-prompt for the passphrase"
         );
+    }
+
+    #[test]
+    fn confirming_without_a_passphrase_is_rejected() {
+        let mut app = AppState::new(true);
+        app.disk_encryption_type_index = 1;
+        submit(&mut app, PopupKind::DiskEncryptionPasswordConfirm, "");
+        assert_eq!(app.popup_kind, Some(PopupKind::Info));
+        assert!(app.disk_encryption_selected_partition.is_none());
+
+        handle_enter(&mut app);
+        assert_eq!(app.popup_kind, Some(PopupKind::DiskEncryptionPassword));
     }
 
     #[test]
