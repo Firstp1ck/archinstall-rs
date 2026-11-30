@@ -151,6 +151,7 @@ task owns it and whether it has been validated.
 | `bios-grub-manual-no-biosboot-refused` | F12: the same with an ESP instead of BIOS_BOOT is refused before erasing | fix/misc | validated; pre-fix binaries ask to erase the disk |
 | `premounted-retry-fstab` | F13: pre-mounted root with a stale `/etc/fstab` and a pre-mounted swap partition; fstab is rewritten (one root entry), swap is active, no failed units | fix/misc | validated |
 | `efistub-uki-kernel-hook` | F17: EFISTUB + UKI boots through systemd-stub; after deleting `EFI/BOOT/BOOTX64.EFI`, reinstalling `linux` restores it from the UKI (the pacman hook keeps its `$f`) | fix/misc | validated |
+| `efistub-no-uki` | F20: EFISTUB without UKI; the firmware entry starts the kernel directly (no stub, no loader) with a non-empty root UUID | fix/misc | validated |
 | `credentials-special-chars` | F05: `$(…)`, `` ` ``, `\`, `"`, `'`, `:` in passwords, execution canary | F05 | validated (F05, 783b704) |
 
 ### Writing a scenario

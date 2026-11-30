@@ -98,7 +98,17 @@ impl BootloaderService {
                 return "echo 'archinstall-rs: unsafe btrfs root subvolume name; refusing to write kernel options' >&2; exit 1".into();
             }
         };
-        let strip_subvol = "rootdev=$(findmnt -n -o SOURCE /); rootdev=\"${rootdev%%\\[*}\"";
+        // Each lookup must produce a value: an empty one would write `root=UUID= rw`, a kernel
+        // line that cannot find its root, while the install reported success.
+        let strip_subvol = "rootdev=$(findmnt -n -o SOURCE /); rootdev=\"${rootdev%%\\[*}\"; \
+             [ -n \"$rootdev\" ] || { echo 'archinstall-rs: no device is mounted at /' >&2; exit 1; }";
+        let need_uuid = |var: &str, dev: &str| {
+            format!(
+                "[ -n \"${var}\" ] || {{ echo \"archinstall-rs: no UUID for {dev}\" >&2; exit 1; }}"
+            )
+        };
+        let need_root_uuid = need_uuid("rootuuid", "$rootdev");
+        let need_luks_uuid = need_uuid("luksuuid", "$underlying");
         if encrypted {
             format!(
                 "{strip_subvol}; \
@@ -106,6 +116,7 @@ impl BootloaderService {
                  if cryptsetup status \"$mapper\" >/dev/null 2>&1; then \
                    underlying=$(cryptsetup status \"$mapper\" | awk '/device:/{{print $2}}'); \
                    luksuuid=$(blkid -s UUID -o value \"$underlying\" || true); \
+                   {need_luks_uuid}; \
                    if grep -qP '^HOOKS=.*\\bsystemd\\b' /etc/mkinitcpio.conf; then \
                      echo \"rd.luks.name=$luksuuid=$mapper root=$rootdev rw{rootflags}\"; \
                    else \
@@ -113,6 +124,7 @@ impl BootloaderService {
                    fi; \
                  else \
                    rootuuid=$(blkid -s UUID -o value \"$rootdev\" || true); \
+                   {need_root_uuid}; \
                    echo \"root=UUID=$rootuuid rw{rootflags}\"; \
                  fi"
             )
@@ -120,6 +132,7 @@ impl BootloaderService {
             format!(
                 "{strip_subvol}; \
                  rootuuid=$(blkid -s UUID -o value \"$rootdev\" || true); \
+                 {need_root_uuid}; \
                  echo \"root=UUID=$rootuuid rw{rootflags}\""
             )
         }
@@ -531,7 +544,7 @@ HOOK_EOF"
                 // For LUKS, inject rd.luks.name / root= into GRUB_CMDLINE_LINUX before grub-mkconfig
                 if encrypted {
                     cmds.push(chroot_cmd(
-                        &format!("OPTS=$({grub_boot_options_script}); \
+                        &format!("OPTS=$({grub_boot_options_script}) || exit 1; \
                          sed -i \"s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\\\"$OPTS\\\"|\" /etc/default/grub")
                     ));
                 }
@@ -551,11 +564,12 @@ HOOK_EOF"
                     let first_ka = kernel_artifacts(&first_kernel);
 
                     if uki {
-                        // Copy primary UKI to UEFI standard fallback path
+                        // Copy the primary UKI to the removable-media path. With that copy the
+                        // disk boots even if registering a firmware entry fails below, so a
+                        // missing UKI is the one failure that leaves no boot path.
                         cmds.push(chroot_cmd(&format!(
-                            "install -d -m 0755 {esp}/EFI/BOOT && if [ -f {esp}/EFI/Linux/{uki_default} ]; then \
-                             install -m 0644 {esp}/EFI/Linux/{uki_default} {esp}/EFI/BOOT/BOOTX64.EFI; \
-                             else echo \"WARNING: {esp}/EFI/Linux/{uki_default} missing; UKI fallback copy skipped\"; fi",
+                            "[ -s {esp}/EFI/Linux/{uki_default} ] || {{ echo \"ERROR: {esp}/EFI/Linux/{uki_default} was not built; nothing can boot\" >&2; exit 1; }}; \
+                             install -D -m 0644 {esp}/EFI/Linux/{uki_default} {esp}/EFI/BOOT/BOOTX64.EFI",
                             uki_default = first_ka.uki_default,
                         )));
 
@@ -630,18 +644,21 @@ HOOK_EOF",
                         cmds.push(chroot_cmd(&efi_script));
                     } else {
                         // Non-UKI: startup.nsh with FS-scanning loop (primary kernel only)
-                        // Ensure firmware-loadable artifacts exist on the ESP for EFISTUB paths.
+                        // The kernel and its initramfs must reach the ESP, or the firmware entry
+                        // points at nothing; the fallback initramfs is optional.
                         for kernel in state.selected_kernels.iter() {
                             let ka = kernel_artifacts(kernel);
                             cmds.push(chroot_cmd(&format!(
                                 "install -d -m 0755 {esp}/EFI/Linux && \
-                                 for f in /boot/{vmlinuz} /boot/{initramfs} /boot/{initramfs_fb}; do \
-                                   if [ -f \"$f\" ]; then \
-                                     install -m 0644 \"$f\" {esp}/EFI/Linux/$(basename \"$f\"); \
-                                   else \
-                                     echo \"EFISTUB-DIAG: missing artifact $f; skipping ESP copy\"; \
-                                   fi; \
-                                 done",
+                                 for f in /boot/{vmlinuz} /boot/{initramfs}; do \
+                                   [ -s \"$f\" ] || {{ echo \"ERROR: $f is missing; the EFISTUB entry would not boot\" >&2; exit 1; }}; \
+                                   install -m 0644 \"$f\" {esp}/EFI/Linux/; \
+                                 done; \
+                                 if [ -f /boot/{initramfs_fb} ]; then \
+                                   install -m 0644 /boot/{initramfs_fb} {esp}/EFI/Linux/; \
+                                 else \
+                                   echo \"EFISTUB-DIAG: no /boot/{initramfs_fb}; the fallback entry will not boot\"; \
+                                 fi",
                                 vmlinuz = ka.vmlinuz,
                                 initramfs = ka.initramfs,
                                 initramfs_fb = ka.initramfs_fallback,
@@ -714,7 +731,7 @@ HOOK_EOF",
                             &Self::efistub_first_primary_label(&state.selected_kernels),
                         );
                         let mut efi_script = format!(
-                            "if mountpoint -q /sys/firmware/efi/efivars || mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null; then \
+                            "registered=; if mountpoint -q /sys/firmware/efi/efivars || mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null; then \
                              BOOTSRC=$(findmnt -n -o SOURCE {esp}); \
                              DISK=$(lsblk -no pkname \"$BOOTSRC\"); \
                              PART=$(lsblk -no PARTN \"$BOOTSRC\"); \
@@ -746,6 +763,7 @@ HOOK_EOF",
                                    fi; \
                                  done; \
                                  out=$(efibootmgr --create --disk \"/dev/$DISK\" --part \"$PART\" --label 'Arch Linux{label_suffix}' --loader '\\EFI\\Linux\\{vmlinuz}' --unicode \"$OPTS {ucode_efi}initrd=\\\\\\\\EFI\\\\\\\\Linux\\\\\\\\{initramfs}\" 2>&1); rc=$?; \
+                                 [ $rc -eq 0 ] && registered=1; \
                                  if [ $rc -ne 0 ]; then \
                                    echo \"WARNING: efibootmgr failed; ESP has {esp}/startup.nsh as fallback\"; \
                                    echo \"EFISTUB-DIAG: primary efibootmgr rc=$rc kernel={kernel}\"; \
@@ -778,7 +796,8 @@ HOOK_EOF",
                              echo 'EFISTUB-DIAG: /sys/firmware/efi state and mounts follow'; \
                              ls -ld /sys/firmware/efi /sys/firmware/efi/efivars 2>/dev/null || true; \
                              mount | grep -i efivarfs || true; \
-                             fi",
+                             fi; \
+                             [ -n \"$registered\" ] || { echo 'ERROR: no firmware boot entry was created for the kernel. Without Unified Kernel Images, EFISTUB needs one; the remaining startup.nsh only runs from a UEFI shell. Enable Unified Kernel Images or choose another bootloader.' >&2; exit 1; }",
                         );
                         cmds.push(chroot_cmd(&efi_script));
                     }
@@ -844,6 +863,45 @@ mod tests {
             let none = BootloaderService::boot_options_script(encrypted, &Ok(None));
             assert!(!none.contains("rootflags"), "{none}");
         }
+    }
+
+    #[test]
+    fn boot_options_refuse_empty_lookups() {
+        use std::os::unix::fs::PermissionsExt;
+        // Earlier releases printed `root=UUID= rw` and succeeded when blkid found nothing.
+        let base = std::env::temp_dir().join(format!("ai-bootopts-{}", std::process::id()));
+        let run = |name: &str, findmnt: &str, blkid: &str| {
+            let bin = base.join(name);
+            std::fs::create_dir_all(&bin).unwrap();
+            for (cmd, body) in [("findmnt", findmnt), ("blkid", blkid)] {
+                let path = bin.join(cmd);
+                std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let script = BootloaderService::boot_options_script(false, &Ok(None));
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-c", &format!("OPTS=$({script}) || exit 1; echo \"$OPTS\"")])
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned()
+                    + &String::from_utf8_lossy(&out.stderr),
+            )
+        };
+        let (ok, out) = run("nomount", "exit 1", "echo u");
+        assert!(!ok && out.contains("no device is mounted at /"), "{out}");
+        let (ok, out) = run("nouuid", "echo '/dev/vda2[/@]'", "exit 2");
+        assert!(!ok && out.contains("no UUID for /dev/vda2"), "{out}");
+        let (ok, out) = run("ok", "echo '/dev/vda2[/@]'", "echo 1234");
+        assert!(ok && out.trim() == "root=UUID=1234 rw", "{out}");
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]

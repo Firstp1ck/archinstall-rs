@@ -1905,3 +1905,89 @@ fn efistub_uki_fallback_hook_keeps_its_loop_variable() {
     assert_eq!(copied, b"uki");
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// A directory of stub commands (`name` → shell body) to put first on PATH.
+fn stub_bin(dir: &std::path::Path, stubs: &[(&str, &str)]) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).unwrap();
+    for (name, body) in stubs {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// Runs the inner script of an `arch-chroot /mnt bash -lc '…'` command with `bin` first on PATH.
+fn run_chroot_inner(cmd: &str, bin: &std::path::Path) -> (bool, String) {
+    let inner = cmd
+        .strip_prefix("arch-chroot /mnt bash -lc '")
+        .and_then(|c| c.strip_suffix('\''))
+        .expect("chroot command")
+        .replace("'\\''", "'");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = std::process::Command::new("bash")
+        .args(["-c", &inner])
+        .env("PATH", path)
+        .output()
+        .expect("bash");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr),
+    )
+}
+
+#[test]
+fn efistub_without_uki_fails_when_no_firmware_entry_is_created() {
+    // Earlier releases warned and completed; the only remaining path, startup.nsh, needs a
+    // UEFI shell, so the installed system did not boot.
+    let mut state = make_state(); // UEFI
+    state.disks_selected_device = Some("/dev/sda".into());
+    state.bootloader_index = 2;
+    let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state).unwrap();
+    let plan = ai::core::services::bootloader::BootloaderService::build_plan(
+        &state,
+        "/dev/sda",
+        &storage_plan,
+    );
+    let register = plan
+        .commands
+        .iter()
+        .find(|c| c.contains("efibootmgr --create") && c.contains("registered="))
+        .expect("registration command");
+
+    let base = std::env::temp_dir().join(format!("ai-efistub-reg-{}", std::process::id()));
+    let common: [(&str, &str); 4] = [
+        ("mountpoint", "exit 0"),
+        ("findmnt", "echo /dev/vda2"),
+        (
+            "lsblk",
+            "case \"$*\" in *pkname*) echo vda;; *PARTN*) echo 1;; *) echo x;; esac",
+        ),
+        ("blkid", "echo 1234-abcd"),
+    ];
+    let failing = base.join("failing");
+    stub_bin(&failing, &common);
+    stub_bin(
+        &failing,
+        &[(
+            "efibootmgr",
+            "case \"$*\" in *--create*) exit 5;; esac; exit 0",
+        )],
+    );
+    let (ok, out) = run_chroot_inner(register, &failing);
+    assert!(
+        !ok && out.contains("no firmware boot entry was created"),
+        "{out}"
+    );
+
+    let working = base.join("working");
+    stub_bin(&working, &common);
+    stub_bin(&working, &[("efibootmgr", "exit 0")]);
+    let (ok, out) = run_chroot_inner(register, &working);
+    assert!(ok, "{out}");
+    std::fs::remove_dir_all(&base).ok();
+}
