@@ -1063,7 +1063,9 @@ fn select_sshd_server(state: &mut ai::app::AppState) {
     );
 }
 
-/// Mirrors what choosing Minimal (with or without the confirm popup) clears.
+/// Mirrors the desktop state that choosing Minimal clears. Graphics drivers are
+/// deliberately kept (the real switch clears them too), so tests prove the active
+/// profile itself drops drivers in Minimal rather than relying on empty state.
 fn switch_to_minimal(state: &mut ai::app::AppState) {
     state.experience_mode_index = 1;
     state.selected_desktop_envs.clear();
@@ -1162,6 +1164,11 @@ fn profile_server_sshd_to_minimal_drops_openssh_and_sshd() {
     let pkgs = pacstrap_packages(&state);
     let services = enabled_services(&state);
 
+    assert!(pkgs.contains("base"), "{pkgs:?}");
+    assert!(
+        services.contains(&"NetworkManager".to_string()),
+        "service list must still be parsed: {services:?}"
+    );
     assert!(!pkgs.contains("openssh"), "{pkgs:?}");
     assert!(
         !pkgs.contains("mesa"),
@@ -1186,10 +1193,13 @@ fn profile_xorg_to_server_drops_xorg_packages() {
     select_sshd_server(&mut state);
 
     let pkgs = pacstrap_packages(&state);
+    let services = enabled_services(&state);
 
     assert!(pkgs.contains("openssh"), "{pkgs:?}");
     assert!(!pkgs.contains("xorg-server"), "{pkgs:?}");
     assert!(!pkgs.contains("xorg-apps"), "{pkgs:?}");
+    assert!(services.contains(&"sshd".to_string()), "{services:?}");
+    assert!(!services.contains(&"sddm".to_string()), "{services:?}");
 }
 
 #[test]
@@ -1242,4 +1252,33 @@ fn profile_additional_package_conflicts_ignore_inactive_selections() {
 
     switch_to_minimal(&mut state);
     assert!(state.check_additional_pkg_conflicts("openssh").is_none());
+}
+
+#[test]
+fn minimal_confirm_popup_shows_every_cleared_item() {
+    use ratatui::{Terminal, backend::TestBackend};
+    for (w, h) in [(80u16, 24u16), (60, 20)] {
+        let mut state = ai::app::AppState::new(true);
+        state.popup_kind = Some(ai::core::types::PopupKind::MinimalClearConfirm);
+        state.popup_open = true;
+        state.popup_items = vec!["Yes".into(), "No".into()];
+        state.popup_visible_indices = vec![0, 1];
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| ai::render::draw(f, &mut state)).unwrap();
+        let buf = terminal.backend().buffer();
+        let screen: String = (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect();
+        for line in [
+            "Clear Desktop/WM, packages, and Login Manager",
+            "Clear the graphics driver selection",
+        ] {
+            assert!(screen.contains(line), "{w}x{h} missing {line:?}:\n{screen}");
+        }
+    }
 }
