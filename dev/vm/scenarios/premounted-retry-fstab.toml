@@ -1,0 +1,58 @@
+# Pre-mounted install onto a root that still has /etc/fstab from an earlier attempt, with a
+# pre-mounted swap partition.
+#
+# Audit F13: the fstab step appended `genfstab` output, so a retry or a reused root kept the
+# stale entries (here a root with a UUID that does not exist) next to the new ones, and the
+# mount and swap checks only printed errors (the swap check accepted any active swap). Now
+# fstab is written fresh and every check fails the install.
+#
+# Owner: fix/misc follow-ups (F13). Status: see the README table.
+
+[scenario]
+base = "sdboot-uki-at-efi-premounted"
+description = "Pre-mounted root with a stale /etc/fstab and a swap partition"
+owner = "fix/misc"
+status = "validated"
+
+[install]
+disk_mode = "premounted"
+target_disk = "/dev/vda"
+pre_install = '''
+parted -s /dev/vda mklabel gpt \
+  mkpart ESP fat32 1MiB 1025MiB set 1 esp on \
+  mkpart swap linux-swap 1025MiB 2049MiB \
+  mkpart root ext4 2049MiB 100%
+udevadm settle
+mkfs.fat -F 32 /dev/vda1
+mkswap -q /dev/vda2
+mkfs.ext4 -F -q /dev/vda3
+mount /dev/vda3 /mnt
+mount --mkdir /dev/vda1 /mnt/efi
+swapon /dev/vda2
+mkdir -p /mnt/etc
+printf 'UUID=0badc0de-0000-4000-8000-000000000000 / ext4 rw,relatime 0 1\n' > /mnt/etc/fstab
+'''
+post_install_check = '''
+! grep -q 0badc0de /mnt/etc/fstab
+[ "$(grep -c '^UUID=[^ ]*[[:space:]]/[[:space:]]' /mnt/etc/fstab)" = 1 ]
+'''
+
+[[assert]]
+name = "fstab has exactly one root entry and no stale one"
+cmd = "sh -c 'echo $(grep -c \"^UUID=[^ ]*[[:space:]]/[[:space:]]\" /etc/fstab) $(grep -c 0badc0de /etc/fstab)'"
+equals = "1 0"
+
+[[assert]]
+name = "swap partition from fstab is active"
+cmd = "swapon --show=NAME --noheadings"
+equals = "/dev/vda2"
+
+[[assert]]
+name = "the vfat ESP is mounted at /efi"
+cmd = "findmnt -no TARGET -t vfat"
+equals = "/efi"
+
+[[assert]]
+name = "no failed units"
+cmd = "systemctl --failed --no-legend --plain | wc -l"
+equals = "0"

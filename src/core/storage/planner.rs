@@ -1379,26 +1379,97 @@ mod tests {
     fn test_fstab_cmds_uefi_swap_no_luks() {
         let plan = compile_auto_uefi(true, false);
         let cmds = plan.fstab_check_commands();
-
-        assert!(cmds.iter().any(|c| c.contains("ESP not detected")));
-        assert!(cmds.iter().any(|c| c.contains("swap not found")));
-        assert!(cmds.iter().any(|c| c.contains("btrfs")));
-        assert!(cmds.iter().any(|c| c.contains("mountpoint -q /mnt")));
-        assert!(cmds.iter().any(|c| c.contains("mountpoint -q /mnt/boot")));
-        assert!(cmds.iter().any(|c| c.contains("swap not active")));
-        assert!(cmds.last().unwrap().contains("genfstab"));
+        for mount in &plan.mounts {
+            let check = if mount.is_swap {
+                swap_active_check(&mount.source)
+            } else {
+                mounted_from_check(&mount.target, &mount.source)
+            };
+            assert!(cmds.contains(&check), "{}: {cmds:#?}", mount.source);
+            assert!(cmds.contains(&filesystem_type_check(&mount.source, &mount.fstype)));
+        }
+        assert!(
+            !cmds.iter().any(|c| c.contains("WARN") || c.contains(">>")),
+            "{cmds:#?}"
+        );
+        assert_eq!(
+            cmds.last().unwrap(),
+            "genfstab -U /mnt > /mnt/etc/fstab.archinstall-rs && mv /mnt/etc/fstab.archinstall-rs /mnt/etc/fstab"
+        );
     }
 
     #[test]
     fn test_fstab_cmds_uefi_swap_luks() {
         let plan = compile_auto_uefi(true, true);
         let cmds = plan.fstab_check_commands();
-
         assert!(
-            cmds.iter()
-                .any(|c| c.contains("/dev/mapper/cryptroot") && c.contains("btrfs"))
+            cmds.contains(&filesystem_type_check("/dev/mapper/cryptroot", "btrfs")),
+            "{cmds:#?}"
         );
         assert!(cmds.last().unwrap().contains("genfstab"));
+    }
+
+    fn run_check(cmd: &str) -> (bool, String) {
+        let out = std::process::Command::new("bash")
+            .args(["-c", cmd])
+            .output()
+            .expect("bash");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    #[test]
+    fn mount_checks_fail_the_install_on_a_mismatch() {
+        // Earlier releases printed "ERROR: ... is not mounted" and carried on.
+        let Ok(root) = std::process::Command::new("findmnt")
+            .args(["-rn", "-o", "SOURCE", "--mountpoint", "/"])
+            .output()
+        else {
+            return; // no findmnt on this machine
+        };
+        let root = String::from_utf8_lossy(&root.stdout)
+            .lines()
+            .last()
+            .unwrap_or("")
+            .to_string();
+        assert!(run_check(&mounted_from_check("/", &root)).0, "root={root}");
+        let (ok, err) = run_check(&mounted_from_check("/", "/dev/archinstall-rs-none"));
+        assert!(!ok && err.contains("is not mounted from"), "{err}");
+        let (ok, err) = run_check(&mounted_from_check(
+            "/archinstall-rs-not-a-mountpoint",
+            &root,
+        ));
+        assert!(!ok && err.contains("found: nothing"), "{err}");
+        // Some swap being active is not enough: it must be on the planned device.
+        let (ok, err) = run_check(&swap_active_check("/dev/archinstall-rs-none"));
+        assert!(
+            !ok && err.contains("swap on '/dev/archinstall-rs-none' is not active"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn filesystem_type_check_compares_the_created_type() {
+        let dir = std::env::temp_dir().join(format!("ai-fstype-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("swap.img");
+        std::fs::write(&img, vec![0u8; 1024 * 1024]).unwrap();
+        let made = std::process::Command::new("mkswap")
+            .arg(&img)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if made {
+            let img = img.to_str().unwrap();
+            assert!(run_check(&filesystem_type_check(img, "swap")).0);
+            let (ok, err) = run_check(&filesystem_type_check(img, "ext4"));
+            assert!(
+                !ok && err.contains("holds 'swap', expected 'ext4'"),
+                "{err}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     // ── Validation tests ──
@@ -2211,9 +2282,12 @@ mod tests {
         let joined = fstab_cmds.join("\n");
 
         // Should check each subvolume mountpoint
-        assert!(joined.contains("mountpoint -q /mnt"), "{joined}");
-        assert!(joined.contains("mountpoint -q /mnt/home"), "{joined}");
-        assert!(joined.contains("mountpoint -q /mnt/.snapshots"), "{joined}");
+        assert!(joined.contains("--mountpoint \'/mnt\' "), "{joined}");
+        assert!(joined.contains("--mountpoint \'/mnt/home\' "), "{joined}");
+        assert!(
+            joined.contains("--mountpoint \'/mnt/.snapshots\' "),
+            "{joined}"
+        );
         assert!(joined.contains("genfstab"), "{joined}");
     }
 
@@ -2377,8 +2451,8 @@ mod tests {
         let joined = cmds.join("\n");
 
         // Should check mountpoints
-        assert!(joined.contains("mountpoint -q /mnt"), "{joined}");
-        assert!(joined.contains("mountpoint -q /mnt/boot"), "{joined}");
+        assert!(joined.contains("--mountpoint \'/mnt\' "), "{joined}");
+        assert!(joined.contains("--mountpoint \'/mnt/boot\' "), "{joined}");
         // Should NOT contain blkid checks (pre-mounted skips format verification)
         assert!(!joined.contains("blkid"), "{joined}");
         // Should still generate fstab
@@ -2408,8 +2482,11 @@ mod tests {
         let cmds = plan.fstab_check_commands();
         let joined = cmds.join("\n");
 
-        assert!(joined.contains("mountpoint -q /mnt"), "{joined}");
-        assert!(joined.contains("swap not active"), "{joined}");
+        assert!(joined.contains("--mountpoint \'/mnt\' "), "{joined}");
+        assert!(
+            joined.contains("swap on '/dev/sda3' is not active"),
+            "{joined}"
+        );
         assert!(joined.contains("genfstab"), "{joined}");
     }
 
@@ -2483,9 +2560,9 @@ mod tests {
 
         let fstab_cmds = plan.fstab_check_commands();
         let joined = fstab_cmds.join("\n");
-        assert!(joined.contains("mountpoint -q /mnt"), "{joined}");
-        assert!(joined.contains("mountpoint -q /mnt/home"), "{joined}");
-        assert!(joined.contains("mountpoint -q /mnt/boot"), "{joined}");
+        assert!(joined.contains("--mountpoint \'/mnt\' "), "{joined}");
+        assert!(joined.contains("--mountpoint \'/mnt/home\' "), "{joined}");
+        assert!(joined.contains("--mountpoint \'/mnt/boot\' "), "{joined}");
         assert!(joined.contains("genfstab"), "{joined}");
     }
 

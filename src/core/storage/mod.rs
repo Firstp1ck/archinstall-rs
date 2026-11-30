@@ -605,88 +605,31 @@ impl StoragePlan {
         cmds
     }
 
+    /// Checks that every planned mount and swap is active from its planned device, then writes
+    /// `/etc/fstab` from the live mounts. Each check fails the install instead of printing a
+    /// warning; the fstab is replaced, so a retried install does not list mounts twice.
     pub fn fstab_check_commands(&self) -> Vec<String> {
         let mut cmds = Vec::new();
-
-        if self.mode == StorageMode::PreMounted {
-            // Pre-mounted: skip blkid/format checks — we didn't create these filesystems.
-            // Validate that expected mountpoints are still active and generate fstab.
-            for mount in &self.mounts {
-                if mount.is_swap {
-                    continue;
-                }
-                cmds.push(format!(
-                    "mountpoint -q {} || echo 'ERROR: {} is not mounted'",
-                    mount.target, mount.target
-                ));
-            }
-            for mount in &self.mounts {
-                if mount.is_swap {
-                    cmds.push(
-                        "swapon --noheadings --raw | grep -q '^' || echo 'ERROR: swap not active'"
-                            .into(),
-                    );
-                }
-            }
-            cmds.push("genfstab -U /mnt >> /mnt/etc/fstab".into());
-            return cmds;
-        }
+        let created = self.mode != StorageMode::PreMounted;
 
         for mount in &self.mounts {
-            if mount.is_swap {
-                continue;
+            // Pre-mounted filesystems were not created here, so their type is whatever the
+            // user chose; only that they are still mounted from the same device matters.
+            if created {
+                cmds.push(filesystem_type_check(&mount.source, &mount.fstype));
             }
-            if mount.fstype == "vfat" || mount.fstype == "fat32" {
-                cmds.push(format!(
-                    "blkid -o export {} | grep -Eq 'PARTLABEL=ESP|PARTLABEL=EFI System Partition|PARTTYPE=EF00|PARTUUID=' || echo 'WARN: ESP not detected on {}'",
-                    mount.source, mount.source
-                ));
-            }
+            cmds.push(if mount.is_swap {
+                swap_active_check(&mount.source)
+            } else {
+                mounted_from_check(&mount.target, &mount.source)
+            });
         }
 
-        for mount in &self.mounts {
-            if mount.is_swap {
-                cmds.push(format!(
-                    "blkid {} | grep -q 'TYPE=\"swap\"' || echo 'WARN: swap not found on {}'",
-                    mount.source, mount.source
-                ));
-            }
-        }
-
-        for mount in &self.mounts {
-            if mount.is_swap {
-                continue;
-            }
-            if mount.fstype == "vfat" || mount.fstype == "fat32" {
-                continue;
-            }
-            cmds.push(format!(
-                "blkid {} | grep -q 'TYPE=\"{}\"' || echo 'WARN: {} not found on {}'",
-                mount.source, mount.fstype, mount.fstype, mount.source
-            ));
-        }
-
-        for mount in &self.mounts {
-            if mount.is_swap {
-                continue;
-            }
-            cmds.push(format!(
-                "mountpoint -q {} || echo 'ERROR: {} is not mounted'",
-                mount.target, mount.target
-            ));
-        }
-
-        for mount in &self.mounts {
-            if mount.is_swap {
-                cmds.push(
-                    "swapon --noheadings --raw | grep -q '^' || echo 'ERROR: swap not active'"
-                        .into(),
-                );
-            }
-        }
-
-        cmds.push("genfstab -U /mnt >> /mnt/etc/fstab".into());
-
+        cmds.push(
+            "genfstab -U /mnt > /mnt/etc/fstab.archinstall-rs && \
+             mv /mnt/etc/fstab.archinstall-rs /mnt/etc/fstab"
+                .into(),
+        );
         cmds
     }
 
@@ -883,6 +826,51 @@ impl StoragePlan {
 pub(crate) fn spec_size_is_byte_length(size: &str) -> bool {
     let s = size.trim();
     !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// A btrfs source as findmnt prints it carries the subvolume: `/dev/vda2[/@]`.
+fn source_device(source: &str) -> &str {
+    source.split('[').next().unwrap_or(source)
+}
+
+/// Fails unless `target` is a mountpoint whose (top) mount comes from `source`. Both sides are
+/// resolved with `realpath`, so `/dev/mapper/<name>` and `/dev/dm-<n>` compare equal.
+pub(crate) fn mounted_from_check(target: &str, source: &str) -> String {
+    let target = shell_quote(target);
+    let want = shell_quote(source_device(source));
+    format!(
+        "src=$(findmnt -rn -o SOURCE --mountpoint {target} | tail -n 1 | sed 's/\\[.*//'); \
+         [ -n \"$src\" ] && [ \"$(realpath -- \"$src\")\" = \"$(realpath -- {want})\" ] || \
+         {{ echo \"ERROR: {target} is not mounted from {want} (found: ${{src:-nothing}})\" >&2; exit 1; }}"
+    )
+}
+
+/// Fails unless swap is active on `source` itself (not merely on some device).
+pub(crate) fn swap_active_check(source: &str) -> String {
+    let want = shell_quote(source);
+    format!(
+        "swapon --show=NAME --noheadings --raw | while read -r d; do realpath -- \"$d\"; done \
+         | grep -qxF -- \"$(realpath -- {want})\" || \
+         {{ echo \"ERROR: swap on {want} is not active\" >&2; exit 1; }}"
+    )
+}
+
+/// Fails unless `source` holds the filesystem type the plan created (`swap` for swap).
+pub(crate) fn filesystem_type_check(source: &str, fstype: &str) -> String {
+    let want = match fstype {
+        "fat32" | "fat16" | "fat12" => "vfat",
+        other => other,
+    };
+    let dev = shell_quote(source_device(source));
+    format!(
+        "t=$(blkid -s TYPE -o value {dev}); [ \"$t\" = {want} ] || \
+         {{ echo \"ERROR: {dev} holds '${{t:-no filesystem}}', expected {want}\" >&2; exit 1; }}",
+        want = shell_quote(want)
+    )
 }
 
 /// Partitions start on 1 MiB boundaries. The first MiB holds the partition table (and the gap
