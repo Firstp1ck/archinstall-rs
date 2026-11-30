@@ -851,8 +851,15 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
         }
         Some(PopupKind::AbortConfirm) => {
             if let Some(&global_idx) = app.popup_visible_indices.get(app.popup_selected_visible) {
-                if global_idx == 0 {
-                    app.save_config();
+                if global_idx == 0
+                    && let Err(e) = app.save_config()
+                {
+                    // Exiting now would drop the choices the user asked to keep.
+                    app.close_popup();
+                    app.open_info_popup(format!(
+                        "Configuration not saved: {e}. Abort again and choose No to exit without saving."
+                    ));
+                    return false;
                 }
                 app.close_popup();
                 return true;

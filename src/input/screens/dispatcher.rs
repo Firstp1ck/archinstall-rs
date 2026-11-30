@@ -190,21 +190,6 @@ pub(crate) fn handle_enter(app: &mut AppState) {
     }
 }
 
-// Deprecated local handlers now delegated to modules; keep only wrappers if needed
-fn handle_enter_config(app: &mut AppState) {
-    match app.config_focus_index {
-        0 => {
-            app.save_config();
-            app.open_info_popup("Configuration saved.".into());
-        }
-        1 => {
-            app.open_config_load_popup();
-        }
-        2 => advance(app),
-        _ => {}
-    }
-}
-
 fn handle_enter_locales(app: &mut AppState) {
     locales::handle_enter_locales(app);
 }

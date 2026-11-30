@@ -305,9 +305,18 @@ impl AppState {
         }
     }
 
-    pub fn save_config(&self) {
-        let cfg = self.build_config();
+    /// Writes the configuration to `archinstall-rs.config.toml` in the working directory.
+    ///
+    /// Returns the written path, or a message naming the path and the failure. The file is
+    /// replaced through a temporary file and a rename, so a failed write keeps the old one.
+    pub fn save_config(&self) -> Result<PathBuf, String> {
         let path = Self::config_path();
+        self.save_config_to(&path)?;
+        Ok(path)
+    }
+
+    pub(crate) fn save_config_to(&self, path: &std::path::Path) -> Result<(), String> {
+        let cfg = self.build_config();
         // Summary without secrets
         let regions_count = self.mirrors_regions_selected.len();
         let repos_count = self.optional_repos_selected.len();
@@ -350,12 +359,20 @@ impl AppState {
             has_root_hash,
             has_diskenc_hash
         ));
-        if let Ok(toml) = toml::to_string_pretty(&cfg) {
-            let _ = fs::write(&path, toml);
-            self.debug_log(&format!("save_config: wrote config to {}", path.display()));
-        } else {
-            self.debug_log("save_config: failed to serialize config to TOML");
+        let toml = toml::to_string_pretty(&cfg)
+            .map_err(|e| format!("could not serialize the configuration: {e}"))?;
+        let tmp = path.with_extension(format!("toml.tmp-{}", std::process::id()));
+        let written = fs::write(&tmp, toml).and_then(|()| fs::rename(&tmp, path));
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            self.debug_log(&format!(
+                "save_config: write failed for {}: {e}",
+                path.display()
+            ));
+            return Err(format!("could not write {}: {e}", path.display()));
         }
+        self.debug_log(&format!("save_config: wrote config to {}", path.display()));
+        Ok(())
     }
 
     pub fn load_config(&mut self) -> Result<(), ConfigLoadError> {
@@ -771,6 +788,37 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use crate::app::AppState;
+
+    #[test]
+    fn save_reports_a_write_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir
+            .path()
+            .join("missing-dir")
+            .join("archinstall-rs.config.toml");
+        let err = AppState::new(true)
+            .save_config_to(&path)
+            .expect_err("writing into a missing directory must fail");
+        assert!(err.contains(&path.display().to_string()), "{err}");
+    }
+
+    #[test]
+    fn save_replaces_the_file_and_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("archinstall-rs.config.toml");
+        std::fs::write(&path, "old").expect("seed");
+        AppState::new(true).save_config_to(&path).expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.contains("[bootloader]"), "{text}");
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("list")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from("archinstall-rs.config.toml")]
+        );
+    }
 
     fn load_toml(text: &str) -> (AppState, String) {
         let dir = tempfile::tempdir().expect("tempdir");
