@@ -37,7 +37,7 @@ fn ready_state(uefi: bool, bootloader: usize, secure_boot: SecureBootState) -> A
     state.bootloader_index = bootloader;
     state.disks_selected_device = Some("/dev/archinstall-rs-test-disk".into());
     state.target_lsblk_override = Some(
-        r#"{"blockdevices":[{"name":"archinstall-rs-test-disk","path":"/dev/archinstall-rs-test-disk","mountpoints":[null],"children":[]}]}"#
+        r#"{"blockdevices":[{"name":"archinstall-rs-test-disk","path":"/dev/archinstall-rs-test-disk","type":"disk","mountpoints":[null],"children":[]}]}"#
             .into(),
     );
     state.mnt_findmnt_override = Some(String::new());

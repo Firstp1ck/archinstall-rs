@@ -54,24 +54,44 @@ fn wipe_confirm_message(dev: &str, existing: usize) -> String {
     )
 }
 
-/// The target disk's block tree from `lsblk -J -o NAME,PATH,MOUNTPOINTS <disk>`.
+/// A device-mapper, RAID or other layer open on top of the target disk or its partitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenHolder {
+    name: String,
+    path: String,
+    /// lsblk `TYPE`: `crypt`, `lvm`, `raid1`, `dm`, ...
+    kind: String,
+}
+
+/// The target disk's block tree from `lsblk -J -o NAME,PATH,TYPE,MOUNTPOINTS <disk>`.
 struct TargetTree {
     /// Mounts that the Pre-cleanup section does not remove, as `"<path> at <mountpoint>"`.
     /// Swap and mounts at or below `/mnt` are excluded.
     foreign: Vec<String>,
     /// Every device path in the tree (disk, partitions, LUKS/LVM/RAID layers).
     paths: Vec<String>,
+    /// Every layer below the disk that is not a partition. Each keeps the disk busy, so
+    /// wiping and repartitioning fail unless Pre-cleanup closes it.
+    holders: Vec<OpenHolder>,
 }
 
 fn target_tree(lsblk_json: &[u8]) -> Result<TargetTree, String> {
-    fn walk(node: &serde_json::Value, out: &mut Vec<String>, paths: &mut Vec<String>) {
+    fn walk(node: &serde_json::Value, depth: usize, tree: &mut TargetTree) {
+        let text = |key: &str| node.get(key).and_then(|v| v.as_str()).unwrap_or("");
         let path = node.get("path").and_then(|v| v.as_str()).unwrap_or("?");
-        paths.push(path.to_string());
+        tree.paths.push(path.to_string());
+        if depth > 0 && text("type") != "part" {
+            tree.holders.push(OpenHolder {
+                name: text("name").to_string(),
+                path: path.to_string(),
+                kind: text("type").to_string(),
+            });
+        }
         let mountpoints = node.get("mountpoints").and_then(|v| v.as_array());
         for mp in mountpoints.into_iter().flatten().filter_map(|v| v.as_str()) {
             let cleaned_up = mp == "[SWAP]" || mp == "/mnt" || mp.starts_with("/mnt/");
             if !cleaned_up {
-                out.push(format!("{path} at {mp}"));
+                tree.foreign.push(format!("{path} at {mp}"));
             }
         }
         for child in node
@@ -80,7 +100,7 @@ fn target_tree(lsblk_json: &[u8]) -> Result<TargetTree, String> {
             .into_iter()
             .flatten()
         {
-            walk(child, out, paths);
+            walk(child, depth + 1, tree);
         }
     }
     let json: serde_json::Value =
@@ -95,14 +115,66 @@ fn target_tree(lsblk_json: &[u8]) -> Result<TargetTree, String> {
     if devices.iter().any(|d| d.get("mountpoints").is_none()) {
         return Err("no MOUNTPOINTS column (util-linux too old?)".into());
     }
+    if devices.iter().any(|d| d.get("type").is_none()) {
+        return Err("no TYPE column".into());
+    }
     let mut tree = TargetTree {
         foreign: Vec::new(),
         paths: Vec::new(),
+        holders: Vec::new(),
     };
     for d in devices {
-        walk(d, &mut tree.foreign, &mut tree.paths);
+        walk(d, 0, &mut tree);
     }
     Ok(tree)
+}
+
+/// Layers open on the target that Pre-cleanup does not close: it closes only the planned
+/// LUKS mapper names (`/dev/mapper/<name>`), so a leftover of an earlier attempt under
+/// another name, or anyone else's mapping, would keep the disk busy after it was wiped.
+fn unplanned_holders<'a>(holders: &'a [OpenHolder], planned: &[String]) -> Vec<&'a OpenHolder> {
+    holders
+        .iter()
+        .filter(|h| {
+            !(h.kind == "crypt"
+                && planned
+                    .iter()
+                    .any(|name| h.path == format!("/dev/mapper/{name}")))
+        })
+        .collect()
+}
+
+/// The refusal for [`unplanned_holders`], naming each layer and how to close it.
+fn unplanned_holders_message(dev: &str, holders: &[&OpenHolder]) -> String {
+    let each: Vec<String> = holders
+        .iter()
+        .map(|h| match h.kind.as_str() {
+            "crypt" => format!(
+                "the encrypted volume {} ({}; close it with: cryptsetup close {})",
+                h.name, h.path, h.name
+            ),
+            "lvm" => format!(
+                "the LVM volume {} ({}; deactivate its volume group with vgchange -an)",
+                h.name, h.path
+            ),
+            kind if kind.starts_with("raid") || kind == "linear" => format!(
+                "the RAID array {} ({}; stop it with: mdadm --stop {})",
+                h.name, h.path, h.path
+            ),
+            kind => format!(
+                "the {} device {} ({}; remove it with: dmsetup remove {})",
+                if kind.is_empty() { "unknown" } else { kind },
+                h.name,
+                h.path,
+                h.name
+            ),
+        })
+        .collect();
+    format!(
+        "{dev} is in use by {}. The install would erase the disk under it and then fail \
+         because the disk is busy; close it first.",
+        each.join(", ")
+    )
 }
 
 /// Mounts at or below `/mnt` whose source is not in `target_paths`, from
@@ -143,6 +215,32 @@ fn stale_mapper_close_cmd(target: &str, mapper: &str) -> String {
         path = quote(&format!("/dev/mapper/{mapper}")),
         mapper = quote(mapper),
     )
+}
+
+/// Why the BIOS boot loader must not be installed to `disk` in pre-mounted mode: the disk
+/// itself (no partition table) backs a LUKS volume or holds a mounted filesystem. grub-install
+/// and `limine bios-install` write the first sectors of the disk, which would destroy the LUKS
+/// header or the filesystem after the install had already written the new system.
+fn bios_disk_in_use_whole(disk: &str, plan: &crate::core::storage::StoragePlan) -> Option<String> {
+    if let Some(vol) = plan.existing_luks.iter().find(|v| v.backing_device == disk) {
+        return Some(format!(
+            "Bootloader: {disk} is used whole by the LUKS volume {} (no partition table), so \
+             the BIOS boot loader cannot be installed to it without destroying the LUKS \
+             header. Pick another disk on the Disks screen, or put the volume on a partition.",
+            vol.mapper_name
+        ));
+    }
+    plan.mounts
+        .iter()
+        .find(|m| crate::core::storage::source_device(&m.source) == disk)
+        .map(|m| {
+            format!(
+                "Bootloader: {disk} holds the filesystem mounted at {} directly (no partition \
+                 table), so the BIOS boot loader cannot be installed to it without damaging \
+                 that filesystem. Pick another disk on the Disks screen.",
+                if m.is_swap { "swap" } else { m.target.as_str() }
+            )
+        })
 }
 
 /// Planned mapper names that already exist in `/dev/mapper` without being part of the
@@ -529,6 +627,12 @@ impl AppState {
                 .disks_selected_device
                 .as_deref()
                 .filter(|s| !s.is_empty());
+            if let Some(disk) = from_mount.as_deref().or(from_ui)
+                && let Ok(plan) = StoragePlanner::compile(self)
+                && let Some(issue) = bios_disk_in_use_whole(disk, &plan)
+            {
+                issues.push(issue);
+            }
             if from_mount.is_none() && from_ui.is_none() {
                 issues.push(
                     "Pre-mounted mode with BIOS GRUB or Limine needs a whole-disk device for the \
@@ -817,7 +921,7 @@ impl AppState {
         let json = match &self.target_lsblk_override {
             Some(json) => Ok(json.clone().into_bytes()),
             None => std::process::Command::new("lsblk")
-                .args(["-J", "-o", "NAME,PATH,MOUNTPOINTS", "--", dev])
+                .args(["-J", "-o", "NAME,PATH,TYPE,MOUNTPOINTS", "--", dev])
                 .output()
                 .map_err(|e| e.to_string())
                 .and_then(|out| {
@@ -846,11 +950,16 @@ impl AppState {
             };
             Ok(other_mounts_under_mnt(&listing, &tree.paths))
         });
+        let planned = self.planned_mapper_names();
         let taken_mappers = tree
             .as_ref()
-            .map(|tree| self.foreign_planned_mappers(&tree.paths))
+            .map(|tree| self.foreign_planned_mappers(&planned, &tree.paths))
             .unwrap_or_default();
-        match (tree, under_mnt) {
+        let unplanned = tree
+            .as_ref()
+            .map(|tree| unplanned_holders(&tree.holders, &planned))
+            .unwrap_or_default();
+        match (&tree, under_mnt) {
             (Ok(_), Ok(_)) if !taken_mappers.is_empty() => Some(format!(
                 "{} already exists and is not on {dev}. The install would open its LUKS \
                  volume under that name; close it first (cryptsetup close).",
@@ -860,13 +969,23 @@ impl AppState {
                 "Device {dev} is in use: {}. Unmount it before installing.",
                 tree.foreign.join(", ")
             )),
+            (Ok(_), Ok(_)) if !unplanned.is_empty() => {
+                Some(unplanned_holders_message(dev, &unplanned))
+            }
             (Ok(_), Ok(other)) if !other.is_empty() => Some(format!(
                 "Something that is not on {dev} is mounted under /mnt: {}. The install \
                  unmounts /mnt before partitioning; unmount it yourself first.",
                 other.join(", ")
             )),
             (Ok(_), Ok(_)) => None,
-            (Err(e), _) | (_, Err(e)) => {
+            (Err(e), _) => {
+                self.debug_log(&format!("target_in_use: probe failed for {dev}: {e}"));
+                Some(format!(
+                    "Could not check whether {dev} is in use ({e}). Installing would erase \
+                     it, so the install is stopped."
+                ))
+            }
+            (_, Err(e)) => {
                 self.debug_log(&format!("target_in_use: probe failed for {dev}: {e}"));
                 Some(format!(
                     "Could not check whether {dev} is in use ({e}). Installing would erase \
@@ -876,12 +995,16 @@ impl AppState {
         }
     }
 
-    /// See [`foreign_planned_mappers`]. A plan that does not compile has no mappers to
-    /// check; the install gate reports its errors.
-    fn foreign_planned_mappers(&self, tree_paths: &[String]) -> Vec<String> {
-        let planned = StoragePlanner::compile(self)
+    /// The LUKS mapper names the plan opens (and Pre-cleanup closes). A plan that does not
+    /// compile has none; the install gate reports its errors.
+    fn planned_mapper_names(&self) -> Vec<String> {
+        StoragePlanner::compile(self)
             .map(|plan| plan.luks_mapper_names())
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    /// See [`foreign_planned_mappers`].
+    fn foreign_planned_mappers(&self, planned: &[String], tree_paths: &[String]) -> Vec<String> {
         let existing = match &self.existing_mappers_override {
             Some(names) => names.clone(),
             None => planned
@@ -890,7 +1013,7 @@ impl AppState {
                 .cloned()
                 .collect(),
         };
-        foreign_planned_mappers(&planned, &existing, tree_paths)
+        foreign_planned_mappers(planned, &existing, tree_paths)
     }
 
     pub(crate) fn is_uefi(&self) -> bool {
@@ -1633,11 +1756,11 @@ mod tests {
         ));
     }
 
-    /// `lsblk -J -o NAME,PATH,MOUNTPOINTS` output for the test disk with `children`.
+    /// `lsblk -J -o NAME,PATH,TYPE,MOUNTPOINTS` output for the test disk with `children`.
     fn lsblk_tree(children: &str) -> String {
         format!(
             r#"{{"blockdevices": [{{"name": "archinstall-rs-test-disk",
-                "path": "/dev/archinstall-rs-test-disk", "mountpoints": [null],
+                "path": "/dev/archinstall-rs-test-disk", "type": "disk", "mountpoints": [null],
                 "children": {children}}}]}}"#
         )
     }
@@ -1646,13 +1769,13 @@ mod tests {
     fn foreign_mounts_finds_partitions_and_nested_layers_but_not_cleanup_targets() {
         let tree = lsblk_tree(
             r#"[
-              {"name": "vda1", "path": "/dev/vda1", "mountpoints": ["/media/data"]},
-              {"name": "vda2", "path": "/dev/vda2", "mountpoints": [null],
-               "children": [{"name": "secret", "path": "/dev/mapper/secret",
+              {"name": "vda1", "path": "/dev/vda1", "type": "part", "mountpoints": ["/media/data"]},
+              {"name": "vda2", "path": "/dev/vda2", "type": "part", "mountpoints": [null],
+               "children": [{"name": "secret", "path": "/dev/mapper/secret", "type": "crypt",
                              "mountpoints": ["/srv/a", "/srv/b"]}]},
-              {"name": "vda3", "path": "/dev/vda3", "mountpoints": ["/mnt", "/mnt/boot"]},
-              {"name": "vda4", "path": "/dev/vda4", "mountpoints": ["[SWAP]"]},
-              {"name": "vda5", "path": "/dev/vda5", "mountpoints": ["/mntx"]}
+              {"name": "vda3", "path": "/dev/vda3", "type": "part", "mountpoints": ["/mnt", "/mnt/boot"]},
+              {"name": "vda4", "path": "/dev/vda4", "type": "part", "mountpoints": ["[SWAP]"]},
+              {"name": "vda5", "path": "/dev/vda5", "type": "part", "mountpoints": ["/mntx"]}
             ]"#,
         );
         assert_eq!(
@@ -1681,13 +1804,20 @@ mod tests {
             super::target_tree(br#"{"blockdevices": [{"path": "/dev/vda", "mountpoint": null}]}"#)
                 .is_err()
         );
+        // Without TYPE, layers that keep the disk busy cannot be told from partitions.
+        assert!(
+            super::target_tree(
+                br#"{"blockdevices": [{"path": "/dev/vda", "mountpoints": [null]}]}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn start_install_refuses_a_target_with_a_mounted_partition() {
         let mut state = ready_auto_state();
         state.target_lsblk_override = Some(lsblk_tree(
-            r#"[{"name": "x1", "path": "/dev/archinstall-rs-test-disk1",
+            r#"[{"name": "x1", "path": "/dev/archinstall-rs-test-disk1", "type": "part",
                  "mountpoints": ["/media/data"]}]"#,
         ));
         state.start_install();
@@ -1780,13 +1910,113 @@ mod tests {
         state.disk_encryption_password_confirm = "pw".into();
         state.existing_mappers_override = Some(vec!["cryptroot".into()]);
         state.target_lsblk_override = Some(lsblk_tree(
-            r#"[{"name": "x2", "path": "/dev/archinstall-rs-test-disk2", "mountpoints": [null],
+            r#"[{"name": "x2", "path": "/dev/archinstall-rs-test-disk2", "type": "part",
+                 "mountpoints": [null],
                  "children": [{"name": "cryptroot", "path": "/dev/mapper/cryptroot",
-                               "mountpoints": ["/mnt"]}]}]"#,
+                               "type": "crypt", "mountpoints": ["/mnt"]}]}]"#,
         ));
         state.start_install();
         // No refusal: the erase confirmation is next.
         assert_ne!(state.popup_kind, Some(crate::core::types::PopupKind::Info));
+    }
+
+    /// A LUKS mapping `name` open (not mounted) on the second partition of the test disk.
+    fn target_with_open_mapper(name: &str, kind: &str) -> String {
+        lsblk_tree(&format!(
+            r#"[{{"name": "x2", "path": "/dev/archinstall-rs-test-disk2", "type": "part",
+                 "mountpoints": [null],
+                 "children": [{{"name": "{name}", "path": "/dev/mapper/{name}",
+                               "type": "{kind}", "mountpoints": [null]}}]}}]"#
+        ))
+    }
+
+    #[test]
+    fn start_install_refuses_an_unplanned_mapper_open_on_the_target() {
+        // A leftover of an attempt that still had /home, and a stranger's volume: Pre-cleanup
+        // closes neither, so wipefs and parted would find the disk busy after the wipe.
+        for name in ["crypt-home", "oldluks"] {
+            let mut state = ready_auto_state();
+            state.disk_encryption_type_index = 1;
+            state.disk_encryption_password = "pw".into();
+            state.disk_encryption_password_confirm = "pw".into();
+            state.target_lsblk_override = Some(target_with_open_mapper(name, "crypt"));
+            state.start_install();
+            assert_eq!(state.popup_kind, Some(crate::core::types::PopupKind::Info));
+            let popup = state.popup_items.join("\n");
+            assert!(
+                popup.contains(&format!("cryptsetup close {name}")),
+                "{name}: {popup}"
+            );
+            assert!(!state.install_running);
+        }
+        // An unencrypted plan closes nothing, so even a mapper named like a planned one is
+        // in the way.
+        let mut state = ready_auto_state();
+        state.target_lsblk_override = Some(target_with_open_mapper("cryptroot", "crypt"));
+        state.start_install();
+        let popup = state.popup_items.join("\n");
+        assert!(popup.contains("cryptsetup close cryptroot"), "{popup}");
+    }
+
+    #[test]
+    fn unplanned_holders_names_every_layer_pre_cleanup_leaves_open() {
+        let tree = super::target_tree(
+            lsblk_tree(
+                r#"[{"name": "x1", "path": "/dev/archinstall-rs-test-disk1", "type": "part",
+                     "mountpoints": [null],
+                     "children": [{"name": "cryptroot", "path": "/dev/mapper/cryptroot",
+                                   "type": "crypt", "mountpoints": [null],
+                                   "children": [{"name": "vg-root", "path": "/dev/mapper/vg-root",
+                                                 "type": "lvm", "mountpoints": [null]}]}]},
+                    {"name": "md0", "path": "/dev/md0", "type": "raid1", "mountpoints": [null]}]"#,
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let planned = ["cryptroot".to_string()];
+        let names: Vec<_> = super::unplanned_holders(&tree.holders, &planned)
+            .iter()
+            .map(|h| h.name.clone())
+            .collect();
+        assert_eq!(names, ["vg-root", "md0"]);
+        let msg = super::unplanned_holders_message(
+            "/dev/x",
+            &super::unplanned_holders(&tree.holders, &planned),
+        );
+        assert!(msg.contains("vgchange -an"), "{msg}");
+        assert!(msg.contains("mdadm --stop /dev/md0"), "{msg}");
+    }
+
+    #[test]
+    fn the_bios_loader_is_never_installed_over_a_whole_disk_luks_header() {
+        use crate::core::storage::{ExistingLuksVolume, PlannedMount, StorageMode, StoragePlan};
+        let plan = StoragePlan {
+            devices: vec![],
+            mounts: vec![PlannedMount {
+                source: "/dev/mapper/cryptroot".into(),
+                target: "/mnt".into(),
+                fstype: "ext4".into(),
+                options: vec![],
+                is_swap: false,
+                subvolume: None,
+            }],
+            mode: StorageMode::PreMounted,
+            existing_luks: vec![ExistingLuksVolume {
+                mapper_name: "cryptroot".into(),
+                backing_device: "/dev/vdb".into(),
+                mount_source: "/dev/mapper/cryptroot".into(),
+            }],
+            stacks: vec![],
+        };
+        let msg = super::bios_disk_in_use_whole("/dev/vdb", &plan).expect("refused");
+        assert!(msg.contains("LUKS volume cryptroot"), "{msg}");
+        assert_eq!(super::bios_disk_in_use_whole("/dev/vda", &plan), None);
+
+        let mut plain = plan.clone();
+        plain.existing_luks.clear();
+        plain.mounts[0].source = "/dev/vdc".into();
+        let msg = super::bios_disk_in_use_whole("/dev/vdc", &plain).expect("refused");
+        assert!(msg.contains("mounted at /mnt directly"), "{msg}");
     }
 
     #[test]
