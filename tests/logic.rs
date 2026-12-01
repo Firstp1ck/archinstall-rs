@@ -6,6 +6,16 @@ fn make_state() -> ai::app::AppState {
     ai::app::AppState::new(true)
 }
 
+/// A storage plan without filesystems, for pacstrap tests that are not about storage.
+fn no_storage() -> ai::core::storage::StoragePlan {
+    ai::core::storage::StoragePlan {
+        devices: vec![],
+        mounts: vec![],
+        mode: ai::core::storage::StorageMode::Automatic,
+        stacks: vec![],
+    }
+}
+
 /// Each step as the install log prints it, one per line.
 fn logged(cmds: &[ai::common::install_cmd::InstallCmd]) -> String {
     cmds.iter()
@@ -352,9 +362,12 @@ fn dry_run_previews_the_same_pacstrap_command_as_a_live_install() {
         version: String::new(),
         description: String::new(),
     });
-    let dry = ai::core::services::system::SystemService::build_pacstrap_plan(&state).commands;
+    let dry = ai::core::services::system::SystemService::build_pacstrap_plan(&state, &no_storage())
+        .commands;
     state.dry_run = false;
-    let live = ai::core::services::system::SystemService::build_pacstrap_plan(&state).commands;
+    let live =
+        ai::core::services::system::SystemService::build_pacstrap_plan(&state, &no_storage())
+            .commands;
     let pacstrap = |cmds: &[String]| {
         cmds.iter()
             .find(|c| c.contains("pacstrap -K /mnt"))
@@ -486,6 +499,38 @@ fn partitioning_auto_uses_partition_path_helper_for_nvme_devices() {
 }
 
 #[test]
+fn partitioning_auto_formats_the_chosen_root_filesystem() {
+    use ai::core::storage::AutoRootFilesystem;
+    for (fs, mkfs) in [
+        (AutoRootFilesystem::Ext4, "mkfs.ext4 -F"),
+        (AutoRootFilesystem::Xfs, "mkfs.xfs -f"),
+    ] {
+        for luks in [false, true] {
+            let mut state = make_state();
+            state.firmware_uefi_override = Some(true);
+            state.swap_enabled = true;
+            state.auto_root_filesystem = fs;
+            state.disk_encryption_type_index = usize::from(luks);
+            let device = "/dev/sda";
+            let plan =
+                ai::core::services::partitioning::PartitioningService::build_plan(&state, device);
+            let joined = plan.commands.join("\n");
+            assert!(
+                joined.contains(&format!("parted -s {device} mkpart root {} ", fs.name())),
+                "{joined}"
+            );
+            let target = if luks {
+                "/dev/mapper/cryptroot".to_string()
+            } else {
+                format!("{device}3")
+            };
+            assert!(joined.contains(&format!("{mkfs} {target}")), "{joined}");
+            assert!(!joined.contains("btrfs"), "{joined}");
+        }
+    }
+}
+
+#[test]
 fn partitioning_manual_converts_bytes_to_mib() {
     let mut state = make_state();
     state.disks_mode_index = 1; // manual
@@ -539,7 +584,8 @@ fn fstab_generates_and_checks_mountpoints() {
 fn system_pacstrap_plan_includes_pacstrap_when_not_dry_run() {
     let state = ai::app::AppState::new(false); // non-dry-run branch
     // Ensure at least one kernel is present (AppState::new adds 'linux' by default)
-    let plan = ai::core::services::system::SystemService::build_pacstrap_plan(&state);
+    let plan =
+        ai::core::services::system::SystemService::build_pacstrap_plan(&state, &no_storage());
     let joined = plan.commands.join("\n");
     assert!(joined.contains("pacman -Syy"), "{joined}");
     assert!(joined.contains(" pacstrap -K /mnt "), "{joined}");
@@ -550,7 +596,8 @@ fn system_pacstrap_plan_skips_desktop_packages_when_mode_is_server() {
     let mut state = make_state();
     state.experience_mode_index = 2; // Server
 
-    let plan = ai::core::services::system::SystemService::build_pacstrap_plan(&state);
+    let plan =
+        ai::core::services::system::SystemService::build_pacstrap_plan(&state, &no_storage());
     let joined = plan.commands.join("\n");
 
     // Sanity: we still build a pacstrap command.
@@ -572,7 +619,8 @@ fn system_pacstrap_plan_skips_login_manager_and_polkit_outside_desktop_mode() {
     state.selected_desktop_envs.insert("Sway".into());
     state.selected_login_manager = Some("sddm".into());
 
-    let plan = ai::core::services::system::SystemService::build_pacstrap_plan(&state);
+    let plan =
+        ai::core::services::system::SystemService::build_pacstrap_plan(&state, &no_storage());
     let joined = plan.commands.join("\n");
 
     assert!(joined.contains(" pacstrap -K /mnt "), "{joined}");
@@ -876,9 +924,38 @@ fn bootloader_limine_bios_installs_and_creates_conf() {
     state.firmware_uefi_override = Some(false);
     state.disks_selected_device = Some("/dev/sda".into());
     state.bootloader_index = 3;
+    // Limine's BIOS stage reads only FAT, so the layout needs a FAT partition at /boot.
+    state.disks_mode_index = 1;
+    let mib: u64 = 1 << 20;
+    // On GPT, `limine bios-install` also needs a BIOS boot partition.
+    state
+        .disks_partitions
+        .push(ai::core::types::DiskPartitionSpec {
+            name: Some("/dev/sda".into()),
+            role: Some("BIOS_BOOT".into()),
+            start: Some(mib.to_string()),
+            size: Some(mib.to_string()),
+            ..Default::default()
+        });
+    for (role, fs, start, size, mountpoint) in [
+        ("OTHER", "fat32", 2 * mib, 1024 * mib, "/boot"),
+        ("ROOT", "ext4", 1026 * mib, 8192 * mib, "/"),
+    ] {
+        state
+            .disks_partitions
+            .push(ai::core::types::DiskPartitionSpec {
+                name: Some("/dev/sda".into()),
+                role: Some(role.into()),
+                fs: Some(fs.into()),
+                start: Some(start.to_string()),
+                size: Some(size.to_string()),
+                mountpoint: Some(mountpoint.into()),
+                ..Default::default()
+            });
+    }
     let device = "/dev/sda";
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
-        .expect("auto plan should compile");
+        .expect("manual plan with a FAT /boot should compile");
     let plan = ai::core::services::bootloader::BootloaderService::build_plan(
         &state,
         device,
@@ -924,7 +1001,8 @@ fn uki_pacstrap_includes_systemd_ukify_when_enabled() {
     state.disks_selected_device = Some("/dev/sda".into());
     state.uki_enabled = true;
     state.bootloader_index = 0; // systemd-boot
-    let plan = ai::core::services::system::SystemService::build_pacstrap_plan(&state);
+    let plan =
+        ai::core::services::system::SystemService::build_pacstrap_plan(&state, &no_storage());
     let joined = plan.commands.join("\n");
     assert!(
         joined.contains("systemd-ukify"),
@@ -938,7 +1016,8 @@ fn uki_pacstrap_omits_systemd_ukify_for_grub() {
     state.disks_selected_device = Some("/dev/sda".into());
     state.uki_enabled = true;
     state.bootloader_index = 1; // GRUB — UKI not integrated
-    let plan = ai::core::services::system::SystemService::build_pacstrap_plan(&state);
+    let plan =
+        ai::core::services::system::SystemService::build_pacstrap_plan(&state, &no_storage());
     let joined = plan.commands.join("\n");
     assert!(
         !joined.contains("systemd-ukify"),
@@ -1289,7 +1368,9 @@ fn make_live_plan_state() -> ai::app::AppState {
 }
 
 fn pacstrap_packages(state: &ai::app::AppState) -> std::collections::BTreeSet<String> {
-    let plan = ai::core::services::system::SystemService::build_pacstrap_plan(state);
+    let storage_plan = ai::core::storage::planner::StoragePlanner::compile(state)
+        .expect("storage plan should compile");
+    let plan = ai::core::services::system::SystemService::build_pacstrap_plan(state, &storage_plan);
     let line = plan
         .commands
         .iter()
@@ -1330,6 +1411,36 @@ fn switch_to_minimal(state: &mut ai::app::AppState) {
     state.selected_env_packages.clear();
     state.selected_login_manager = None;
     state.login_manager_user_set = false;
+}
+
+#[test]
+fn auto_layout_installs_the_tools_of_its_root_filesystem() {
+    use ai::core::storage::AutoRootFilesystem;
+    for (fs, tools, others) in [
+        (
+            AutoRootFilesystem::Btrfs,
+            "btrfs-progs",
+            ["xfsprogs", "e2fsprogs"],
+        ),
+        (
+            AutoRootFilesystem::Ext4,
+            "e2fsprogs",
+            ["btrfs-progs", "xfsprogs"],
+        ),
+        (
+            AutoRootFilesystem::Xfs,
+            "xfsprogs",
+            ["btrfs-progs", "e2fsprogs"],
+        ),
+    ] {
+        let mut state = make_live_plan_state();
+        state.auto_root_filesystem = fs;
+        let pkgs = pacstrap_packages(&state);
+        assert!(pkgs.contains(tools), "{fs:?}: {pkgs:?}");
+        for other in others {
+            assert!(!pkgs.contains(other), "{fs:?}: {pkgs:?}");
+        }
+    }
 }
 
 #[test]

@@ -880,6 +880,16 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
             }
             app.close_popup();
         }
+        Some(PopupKind::AutoRootFilesystem) => {
+            if let Some(&fs) = app
+                .popup_visible_indices
+                .get(app.popup_selected_visible)
+                .and_then(|&gi| crate::core::storage::AutoRootFilesystem::ALL.get(gi))
+            {
+                app.auto_root_filesystem = fs;
+            }
+            app.close_popup();
+        }
         Some(PopupKind::ConfigLoadSelect) => {
             if let Some(&gi) = app.popup_visible_indices.get(app.popup_selected_visible)
                 && let Some(row) = app.config_popup_rows.get(gi)

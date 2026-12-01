@@ -107,7 +107,8 @@ impl SystemService {
         SystemPlan::new(cmds)
     }
 
-    /// Every package pacstrap installs, from the selections in `state`.
+    /// Every package pacstrap installs from the selections in `state`. `build_pacstrap_plan`
+    /// adds the storage plan's filesystem tools, which are fixed names.
     ///
     /// The install gate checks these names before anything runs, because they are joined
     /// into the pacstrap command line.
@@ -198,12 +199,21 @@ impl SystemService {
         package_set
     }
 
-    pub fn build_pacstrap_plan(state: &AppState) -> SystemPlan {
+    pub fn build_pacstrap_plan(
+        state: &AppState,
+        storage_plan: &crate::core::storage::StoragePlan,
+    ) -> SystemPlan {
         let mut cmds: Vec<String> = Vec::new();
         // Update DB to use new mirrors (force refresh)
         cmds.push("pacman -Syy --noconfirm --noprogressbar --color never".into());
 
-        let package_set = Self::pacstrap_packages(state);
+        let mut package_set = Self::pacstrap_packages(state);
+        package_set.extend(
+            storage_plan
+                .filesystem_tools_packages()
+                .into_iter()
+                .map(String::from),
+        );
         let profile = state.active_profile();
         let packages: Vec<String> = package_set.into_iter().collect();
         let packages_len = packages.len();

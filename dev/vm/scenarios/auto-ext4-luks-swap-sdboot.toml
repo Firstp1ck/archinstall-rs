@@ -1,0 +1,134 @@
+# Best-effort (automatic) layout with an ext4 root inside LUKS, a swap partition, systemd-boot
+# without UKI, Minimal experience, on UEFI.
+#
+# Covers: the root filesystem choice of the best-effort layout (TODO_SUMMARY follow-up
+# "Best-effort auto layout supports btrfs only"). The config also sets the btrfs "standard"
+# subvolume preset, which must not apply to an ext4 root: no subvolumes, no rootflags. The
+# root's tools package (e2fsprogs) must be installed.
+#
+# Owner: feat/auto-layout-filesystems. Status: see the README table.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Best-effort partition layout"
+root_filesystem = "ext4"
+# Ignored for an ext4 root; kept to show the planner does not create subvolumes anyway.
+btrfs_subvolume_preset = "standard"
+
+[disk_encryption]
+encryption_type = "LUKS"
+
+[swap]
+enabled = true
+
+[bootloader]
+kind = "systemd-boot"
+
+[system]
+hostname = "vmhautoext4"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+description = "Best-effort layout, LUKS + ext4 root, swap, systemd-boot"
+owner = "feat/auto-layout-filesystems"
+status = "validated"
+firmware = "uefi"
+install_timeout = 2700
+boot_timeout = 360
+
+[credentials]
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+luks_passphrase = "lukspass42"
+
+[install]
+disk_mode = "auto"
+target_disk = "/dev/vda"
+
+[[assert]]
+name = "root filesystem is ext4"
+cmd = "findmnt -no FSTYPE /"
+equals = "ext4"
+
+[[assert]]
+# -v drops a "[/subvol]" suffix; -s lists the device and then its parents.
+name = "root is backed by a dm-crypt device"
+cmd = "lsblk -nso TYPE \"$(findmnt -nvo SOURCE /)\""
+contains = "crypt"
+
+[[assert]]
+name = "the LUKS container is partition 3 (after the ESP and swap)"
+cmd = "lsblk -dnro FSTYPE /dev/vda3"
+equals = "crypto_LUKS"
+
+[[assert]]
+name = "swap partition 2 is active"
+cmd = "swapon --show=NAME --noheadings"
+equals = "/dev/vda2"
+
+[[assert]]
+name = "kernel command line has no rootflags"
+cmd = "sh -c '! grep -q rootflags /proc/cmdline'"
+expect_rc = 0
+
+[[assert]]
+name = "no btrfs filesystem was created"
+cmd = "sh -c '! lsblk -nro FSTYPE /dev/vda | grep -qx btrfs'"
+expect_rc = 0
+
+[[assert]]
+name = "fstab mounts / as ext4"
+cmd = "findmnt --fstab -no FSTYPE /"
+equals = "ext4"
+
+[[assert]]
+name = "e2fsprogs is installed"
+cmd = "pacman -Q e2fsprogs"
+expect_rc = 0
+
+[[assert]]
+name = "systemd-boot is installed"
+cmd = "bootctl is-installed"
+expect_rc = 0
+
+[[assert]]
+name = "boot reached multi-user without failed units"
+cmd = "systemctl --failed --no-legend --plain | wc -l"
+equals = "0"

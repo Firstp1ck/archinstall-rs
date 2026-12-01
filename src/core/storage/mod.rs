@@ -290,6 +290,34 @@ impl DeviceStack {
     }
 }
 
+/// Root filesystem of the Best-effort (automatic) layout.
+///
+/// A short list on purpose: manual mode offers every filesystem `DeviceStack::mkfs_command`
+/// can create, the automatic layout only those that make sense for a new root. On BIOS the
+/// root also holds `/boot`, which GRUB reads, so f2fs (incomplete GRUB support) is left out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutoRootFilesystem {
+    /// The previous fixed choice, so configs without `root_filesystem` install as before.
+    #[default]
+    Btrfs,
+    Ext4,
+    Xfs,
+}
+
+impl AutoRootFilesystem {
+    /// Popup order; the index of each entry is its row.
+    pub const ALL: [AutoRootFilesystem; 3] = [Self::Btrfs, Self::Ext4, Self::Xfs];
+
+    /// The fstype for the planner, the config value and the label shown on the Disks screen.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Btrfs => "btrfs",
+            Self::Ext4 => "ext4",
+            Self::Xfs => "xfs",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SubvolumeSpec {
     pub name: String,
@@ -758,6 +786,33 @@ impl StoragePlan {
         errors
     }
 
+    /// Packages with the check and repair tools (fsck, xfs_repair, btrfs check) for every
+    /// filesystem the installer creates or the installed system mounts.
+    ///
+    /// pacstrap pulls in only `e2fsprogs` as a dependency. Without the others the target
+    /// cannot check or repair its own filesystems, and systemd-fsck silently skips them at
+    /// boot. Pre-mounted filesystems are included: the installed system mounts them too.
+    pub fn filesystem_tools_packages(&self) -> std::collections::BTreeSet<&'static str> {
+        let created = self
+            .devices
+            .iter()
+            .flat_map(|d| d.partitions.iter().map(|p| p.filesystem.fstype.as_str()));
+        let stacked = self
+            .stacks
+            .iter()
+            .filter_map(|s| s.filesystem.as_ref().map(|f| f.fstype.as_str()));
+        let mounted = self
+            .mounts
+            .iter()
+            .filter(|m| !m.is_swap)
+            .map(|m| m.fstype.as_str());
+        created
+            .chain(stacked)
+            .chain(mounted)
+            .filter_map(filesystem_tools_package)
+            .collect()
+    }
+
     pub fn root_device_path(&self) -> Option<String> {
         for mount in &self.mounts {
             if mount.target == "/mnt" && !mount.is_swap {
@@ -875,6 +930,20 @@ impl StoragePlan {
 
 /// True when `size` is a plain decimal byte length (manual UI and typical configs).
 /// Values like `100%` or `512MiB` are treated as absolute `parted` end coordinates.
+/// The package with the tools for `fstype`, a planner name (`fat32`) or a kernel/findmnt
+/// name (`vfat`). `None` for swap, the BIOS boot partition and types without a known package.
+pub(crate) fn filesystem_tools_package(fstype: &str) -> Option<&'static str> {
+    Some(match fstype {
+        "btrfs" => "btrfs-progs",
+        "ext2" | "ext3" | "ext4" => "e2fsprogs",
+        "xfs" => "xfsprogs",
+        "f2fs" => "f2fs-tools",
+        "vfat" | "fat12" | "fat16" | "fat32" => "dosfstools",
+        "exfat" => "exfatprogs",
+        _ => return None,
+    })
+}
+
 pub(crate) fn spec_size_is_byte_length(size: &str) -> bool {
     let s = size.trim();
     !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())

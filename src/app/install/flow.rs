@@ -719,7 +719,7 @@ impl AppState {
         ));
         sections.push((
             "System package installations".into(),
-            SystemService::build_pacstrap_plan(self)
+            SystemService::build_pacstrap_plan(self, &storage_plan)
                 .commands
                 .into_iter()
                 .map(InstallCmd::shell)
@@ -1324,9 +1324,22 @@ mod tests {
             }
         };
         state.disks_partitions = vec![
-            part("EFI", "fat32", "1048576", "1073741824", esp),
-            part("ROOT", "ext4", "1074790400", "100%", "/"),
+            part("EFI", "fat32", "2097152", "1073741824", esp),
+            part("ROOT", "ext4", "1075838976", "100%", "/"),
         ];
+        if !uefi {
+            // GRUB and Limine on a BIOS machine with a GPT disk need a BIOS boot partition.
+            state.disks_partitions.insert(
+                0,
+                crate::core::types::DiskPartitionSpec {
+                    name: Some("/dev/sda".into()),
+                    role: Some("BIOS_BOOT".into()),
+                    start: Some("1048576".into()),
+                    size: Some("1048576".into()),
+                    ..Default::default()
+                },
+            );
+        }
         state
     }
 
@@ -1448,11 +1461,11 @@ mod tests {
 
     #[test]
     fn limine_on_bios_without_a_fat_boot_is_refused() {
+        // On BIOS the helper lays out BIOS_BOOT, the FAT partition and root; dropping the FAT
+        // partition leaves /boot on the ext4 root.
         let mut state = manual_state_with_esp_at("/boot", 3, false, false);
-        state.disks_partitions[0].role = Some("BIOS_BOOT".into());
-        state.disks_partitions[0].fs = None;
-        state.disks_partitions[0].mountpoint = None;
-        state.disks_partitions[0].size = Some("1048576".into());
+        let fat = state.disks_partitions.remove(1);
+        assert_eq!(fat.fs.as_deref(), Some("fat32"));
         let errors = StoragePlanner::compile(&state).expect_err("Limine BIOS without FAT /boot");
         let msg = &errors.last().expect("boot layout error").message;
         assert!(msg.starts_with("Limine on BIOS reads its files"), "{msg}");
@@ -1509,7 +1522,7 @@ mod tests {
             ),
             "fixture must use the default bootloader selection"
         );
-        state.disks_focus_index = 4;
+        state.disks_focus_index = crate::app::disks::DISKS_ROW_CONTINUE;
         let before = state.selected_index;
         crate::input::screens::disks::handle_enter_disks(&mut state);
         assert_eq!(state.selected_index, before + 1, "Disks must advance");
@@ -1527,7 +1540,7 @@ mod tests {
 
         for (bootloader, uki) in [(1, false), (0, true)] {
             let mut ok = manual_uefi_state_with_esp_at("/efi", bootloader, uki);
-            ok.disks_focus_index = 4;
+            ok.disks_focus_index = crate::app::disks::DISKS_ROW_CONTINUE;
             let before = ok.selected_index;
             crate::input::screens::disks::handle_enter_disks(&mut ok);
             assert_eq!(ok.popup_kind, None, "bootloader {bootloader} uki={uki}");
@@ -1541,7 +1554,7 @@ mod tests {
         state
             .disks_partitions
             .retain(|p| p.role.as_deref() != Some("ROOT"));
-        state.disks_focus_index = 4;
+        state.disks_focus_index = crate::app::disks::DISKS_ROW_CONTINUE;
         let before = state.selected_index;
         crate::input::screens::disks::handle_enter_disks(&mut state);
         assert_eq!(state.selected_index, before);

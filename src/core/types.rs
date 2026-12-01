@@ -113,6 +113,7 @@ pub enum PopupKind {
     // New: AUR helper selection
     AurHelperSelect,
     BtrfsSubvolumePreset,
+    AutoRootFilesystem,
     ConfigLoadSelect,
 }
 

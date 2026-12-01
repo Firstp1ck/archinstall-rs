@@ -137,6 +137,8 @@ task owns it and whether it has been validated.
 | `baseline-ext4-sdboot` | manual ESP at /boot + ext4, systemd-boot, Minimal | F00 | validated |
 | `ext4-grub-uefi` | same layout with GRUB | F00 | validated |
 | `auto-btrfs-flat-sdboot` | Best-effort layout, btrfs flat, systemd-boot | F00 | validated |
+| `auto-ext4-luks-swap-sdboot` | Best-effort layout with `root_filesystem = "ext4"`: ESP, swap, ext4 inside LUKS, systemd-boot; the btrfs "standard" preset in the same config adds no subvolumes and no `rootflags`; e2fsprogs installed, no failed units | feat/auto-layout-filesystems | validated; pre-feature binaries install btrfs |
+| `auto-xfs-grub-bios` | Best-effort layout on BIOS with `root_filesystem = "xfs"`: BIOS boot partition + xfs root, GRUB loads the kernel from `/boot` on xfs; xfsprogs installed, no failed units | feat/auto-layout-filesystems | validated; pre-feature binaries install btrfs |
 | `harness-selftest-wrong-fstype` | negative test: an assertion that must fail (`--boot-only`) | F00 | validated (fails as expected) |
 | `btrfs-std-sdboot` | F03 plain: `rootflags=subvol=@` | F03 | validated (sweep of `fix/misc` at `e581d9c`) |
 | `btrfs-std-luks-uki` | F03/F02: LUKS + subvolumes + UKI | F03 | validated, install and boot (sweep of `fix/misc` at `e581d9c`) |
@@ -147,13 +149,17 @@ task owns it and whether it has been validated.
 | `target-leftover-mnt-allowed` | F08 counterpart: a partition at /mnt and active swap on the target are cleaned up and the install boots; a zram swap outside the target stays on (`post_install_check`) | fix/misc | validated; pre-fix binaries turn the zram swap off |
 | `mnt-foreign-mount-refused` | F08: a tmpfs (not on the target) mounted at /mnt; Install must refuse instead of unmounting it | fix/misc | validated |
 | `manual-xfs-root-fat-data` | F11: manual ESP + xfs root + FAT32 data partition; each is created as chosen (no ext4 substitution) and boots without failed units | fix/misc | validated |
+| `manual-btrfs-xfs-f2fs-tools` | manual ESP + btrfs root + xfs and f2fs data partitions, systemd-boot; dosfstools, btrfs-progs, xfsprogs and f2fs-tools are installed and their check tools are on PATH | feat/auto-layout-filesystems | validated; pre-fix binaries install none of them |
 | `bios-grub-manual-gpt` | F12: BIOS firmware, manual GPT with BIOS_BOOT + ext4 root at the default "rest of disk" size, GRUB | fix/misc | validated |
 | `bios-grub-manual-no-biosboot-refused` | F12: the same with an ESP instead of BIOS_BOOT is refused before erasing | fix/misc | validated; pre-fix binaries ask to erase the disk |
 | `bios-grub-luks-encrypted-boot` | Follow-up: BIOS, Best-effort layout with LUKS2, so `/boot` lies inside the encrypted btrfs root; GRUB unlocks the default Argon2id keyslot (passphrase typed twice: GRUB, then initramfs) and boots | fix/misc | validated; pre-fix binaries erase the disk and stop at `grub-install` (cryptodisk not enabled) |
 | `bios-limine-luks-auto` | Follow-up: BIOS, Best-effort layout with LUKS2 and Limine; the layout has a FAT32 `/boot` after the BIOS boot partition, and Limine (not GRUB) loads the kernel, which unlocks the root in the initramfs | fix/misc | validated; pre-fix binaries report a successful install and the disk stops at "Stage 3 file not found" |
 | `bios-grub-auto-msdos` | Follow-up: BIOS, Best-effort layout on an msdos label: primary swap and btrfs root, no BIOS boot partition; GRUB sits in the MBR gap and boots | fix/misc | validated; pre-fix binaries erase the disk and stop at `parted mkpart biosboot` ("Expecting a partition type") |
 | `bios-limine-auto-msdos` | Follow-up: the same with Limine: FAT32 `/boot`, swap and root as primary partitions; Limine loads the kernel | fix/misc | validated; pre-fix binaries stop at the same `parted` step |
+| `bios-limine-manual-fat-boot` | BIOS, manual GPT: BIOS_BOOT + FAT32 BOOT at /boot + ext4 root, Limine; `limine.conf` and `limine-bios.sys` on the FAT /boot, limine and dosfstools installed, boots without failed units | feat/auto-layout-filesystems | validated; without BIOS_BOOT, `bb5fff4` accepts the layout and fails at `limine bios-install` |
+| `bios-limine-manual-no-biosboot-refused` | the same without BIOS_BOOT is refused before erasing (`limine bios-install` needs one on GPT) | feat/auto-layout-filesystems | validated; pre-fix binaries ask to erase the disk |
 | `premounted-retry-fstab` | F13: pre-mounted root with a stale `/etc/fstab` and a pre-mounted swap partition; fstab is rewritten (one root entry), swap is active, no failed units | fix/misc | validated |
+| `premounted-xfs-f2fs-tools` | pre-mounted xfs root + f2fs data + ESP at /boot, systemd-boot; dosfstools, xfsprogs and f2fs-tools are installed, btrfs-progs is not | feat/auto-layout-filesystems | validated |
 | `efistub-uki-kernel-hook` | F17: EFISTUB + UKI boots through systemd-stub; after deleting `EFI/BOOT/BOOTX64.EFI`, reinstalling `linux` and then `mkinitcpio` each restore it from the UKI (mkinitcpio post hook, keeps its `$f`) | fix/misc | validated; pre-fix binaries miss the mkinitcpio reinstall |
 | `efistub-no-uki` | F20: EFISTUB without UKI; the firmware entry starts the kernel directly (no stub, no loader) with a non-empty root UUID; a `mkinitcpio` reinstall refreshes the ESP copy of the initramfs | fix/misc | validated; pre-fix binaries miss the mkinitcpio reinstall |
 | `user-loaded-edit-password` | F23: the config lists the user without a password; Edit user keeps the name, sets the password and turns sudo on; login works, the account is in wheel and exists once | fix/misc | validated; pre-fix binaries close Edit user after the rename |
@@ -298,8 +304,10 @@ Found while bringing the harness up on `fix/misc` (F00 changes no product code):
    `arch-chroot /mnt bash -lc '... rm -f /etc/resolv.conf && ln -s ...'` fails with
    `rm: cannot remove '/etc/resolv.conf': Device or resource busy`, because `arch-chroot`
    bind-mounts the host's resolv.conf over it. Scenarios use `NetworkManager` instead.
-3. **Best-effort layout is btrfs-only.** An ext4 root needs manual partitioning, which is why
-   the baseline uses it.
+3. **(Fixed on feat/auto-layout-filesystems.) Best-effort layout was btrfs-only.** An ext4
+   root needed manual partitioning, which is why the baseline uses it. The layout now takes a
+   btrfs, ext4 or xfs root (`[disks] root_filesystem`); `auto-ext4-luks-swap-sdboot` and
+   `auto-xfs-grub-bios` cover the new choices.
 4. **(Fixed on fix/misc, F12.) Manual partitioning's default "rest of disk" size ended outside the device.** On a 20 GiB
    disk, ROOT after a 1 GiB ESP runs `parted -s /dev/vda mkpart root ext4 1024MiB 20480MiB`,
    which fails with `The location 20480MiB is outside of the device /dev/vda`. Scenarios set

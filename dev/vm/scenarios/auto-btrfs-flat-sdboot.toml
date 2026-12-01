@@ -2,8 +2,9 @@
 # preset), systemd-boot without UKI, Minimal experience, no swap, no LUKS.
 #
 # Covers: the installer's default partitioning path end to end, and the harness pipeline
-# itself. Best-effort mode always formats the root as btrfs, so the ext4 baseline uses manual
-# partitioning instead (baseline-ext4-sdboot).
+# itself. Best-effort mode used to format the root only as btrfs, so the ext4 baseline uses
+# manual partitioning instead (baseline-ext4-sdboot); the ext4 and xfs best-effort roots are
+# covered by auto-ext4-luks-swap-sdboot and auto-xfs-grub-bios.
 #
 # Owner: F00. Status: validated (both phases pass since the systemd-boot microcode fix in
 # 1b122bb, product finding 1 in the README).

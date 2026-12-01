@@ -31,6 +31,13 @@ pub(crate) struct ExistingPartition {
     pub mountpoint: String,
 }
 
+/// Rows of the Disks decision menu (`AppState::disks_focus_index`); rows 0 to 2 are the
+/// partitioning modes, in `disks_mode_index` order.
+pub const DISKS_ROW_ROOT_FS: usize = 3;
+pub const DISKS_ROW_BTRFS_PRESET: usize = 4;
+pub const DISKS_ROW_CONTINUE: usize = 5;
+pub const DISKS_ROW_COUNT: usize = 6;
+
 pub fn draw_disks(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
     let title = Span::styled(
         "Disk Partitioning",
@@ -73,41 +80,52 @@ pub fn draw_disks(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
         lines.push(line);
     }
 
-    // Btrfs subvolume preset row: interactive in automatic mode (0), or in manual mode (1) when
-    // root is btrfs (subvolume layout only applies to btrfs root).
+    let row_style = |row: usize, available: bool| {
+        let active = app.disks_focus_index == row && matches!(app.focus, super::Focus::Content);
+        if !available {
+            Style::default().fg(Color::DarkGray)
+        } else if active {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        }
+    };
+    let bullet = |row: usize| {
+        if app.disks_focus_index == row {
+            "▶"
+        } else {
+            " "
+        }
+    };
+
+    lines.push(Line::from(""));
+    let root_fs_available = app.disks_mode_index == 0;
+    let root_fs_style = row_style(DISKS_ROW_ROOT_FS, root_fs_available);
+    let root_fs_label = if root_fs_available {
+        app.auto_root_filesystem.name()
+    } else {
+        "set per partition"
+    };
+    lines.push(Line::from(vec![
+        Span::styled(format!("{} ", bullet(DISKS_ROW_ROOT_FS)), root_fs_style),
+        Span::styled(format!("Root Filesystem: {root_fs_label}"), root_fs_style),
+    ]));
+
     let preset_label = match app.btrfs_subvolume_preset {
         1 => "Standard (@, @home, @snapshots)",
         2 => "Extended (@, @home, @var_log, @snapshots)",
         _ => "Flat (no subvolumes)",
     };
-    let is_preset_focused = app.disks_focus_index == 3;
-    let is_preset_active = is_preset_focused && matches!(app.focus, super::Focus::Content);
-    let has_btrfs_root = app.disks_partitions.iter().any(|p| {
-        p.role
-            .as_deref()
-            .map(|r| r.eq_ignore_ascii_case("ROOT"))
-            .unwrap_or(false)
-            && p.fs.as_deref() == Some("btrfs")
-    });
-    let preset_available =
-        app.disks_mode_index == 0 || (app.disks_mode_index == 1 && has_btrfs_root);
-    let preset_bullet = if is_preset_focused { "▶" } else { " " };
-    let preset_style = if is_preset_active && preset_available {
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD)
-    } else if !preset_available {
-        Style::default().fg(Color::DarkGray)
-    } else {
-        Style::default().fg(Color::White)
-    };
-    lines.push(Line::from(""));
+    let preset_style = row_style(DISKS_ROW_BTRFS_PRESET, app.btrfs_preset_available());
     lines.push(Line::from(vec![
-        Span::styled(format!("{preset_bullet} "), preset_style),
+        Span::styled(format!("{} ", bullet(DISKS_ROW_BTRFS_PRESET)), preset_style),
         Span::styled(format!("Btrfs Subvolumes: {preset_label}"), preset_style),
     ]));
 
-    let continue_style = if app.disks_focus_index == 4 && matches!(app.focus, super::Focus::Content)
+    let continue_style = if app.disks_focus_index == DISKS_ROW_CONTINUE
+        && matches!(app.focus, super::Focus::Content)
     {
         Style::default()
             .fg(Color::Yellow)
@@ -660,6 +678,39 @@ impl AppState {
         self.popup_selected_visible = 0;
         self.popup_in_search = false;
         self.popup_search_query.clear();
+    }
+
+    /// Whether the btrfs subvolume preset applies: the automatic layout with a btrfs root,
+    /// or a manual layout whose ROOT partition is btrfs.
+    pub fn btrfs_preset_available(&self) -> bool {
+        use crate::core::storage::AutoRootFilesystem;
+        match self.disks_mode_index {
+            0 => self.auto_root_filesystem == AutoRootFilesystem::Btrfs,
+            1 => self.disks_partitions.iter().any(|p| {
+                p.role
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case("ROOT"))
+                    && p.fs.as_deref() == Some("btrfs")
+            }),
+            _ => false,
+        }
+    }
+
+    pub fn open_auto_root_filesystem_popup(&mut self) {
+        use crate::core::storage::AutoRootFilesystem;
+        self.popup_kind = Some(super::PopupKind::AutoRootFilesystem);
+        self.popup_items = AutoRootFilesystem::ALL
+            .iter()
+            .map(|fs| fs.name().to_string())
+            .collect();
+        self.popup_visible_indices = (0..self.popup_items.len()).collect();
+        self.popup_selected_visible = AutoRootFilesystem::ALL
+            .iter()
+            .position(|fs| *fs == self.auto_root_filesystem)
+            .unwrap_or(0);
+        self.popup_in_search = false;
+        self.popup_search_query.clear();
+        self.popup_open = true;
     }
 
     pub fn open_btrfs_subvolume_preset_popup(&mut self) {

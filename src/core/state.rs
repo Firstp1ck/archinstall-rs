@@ -60,7 +60,7 @@ pub struct AppState {
     pub cmdline_buffer: String,
 
     // Disk Partitioning screen state
-    pub disks_focus_index: usize, // 0..=2 items + 3 Continue
+    pub disks_focus_index: usize, // see `crate::app::disks::DISKS_ROW_*`
     pub disks_mode_index: usize,  // selected mode index 0..=2
     pub disks_devices: Vec<crate::app::disks::DiskDevice>,
     pub disks_selected_device: Option<String>,
@@ -78,6 +78,8 @@ pub struct AppState {
     pub disks_align: Option<String>,
     pub disks_partitions: Vec<DiskPartitionSpec>,
     pub btrfs_subvolume_preset: usize, // 0=Flat, 1=Standard, 2=Extended
+    /// Root filesystem of the Best-effort layout; manual mode sets it per partition.
+    pub auto_root_filesystem: crate::core::storage::AutoRootFilesystem,
     /// Cached output of findmnt/swapon for pre-mounted mode (avoid subprocesses every render).
     pub pre_mounted_cache_mount_lines: Vec<String>,
     pub pre_mounted_cache_findmnt_failed: bool,
@@ -468,6 +470,7 @@ impl AppState {
             disks_align: Some("1MiB".into()),
             disks_partitions: Vec::new(),
             btrfs_subvolume_preset: 0, // Flat (no subvolumes) by default
+            auto_root_filesystem: crate::core::storage::AutoRootFilesystem::default(),
             pre_mounted_cache_mount_lines: Vec::new(),
             pre_mounted_cache_findmnt_failed: false,
             pre_mounted_cache_swap_devices: Vec::new(),

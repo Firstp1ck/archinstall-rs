@@ -1,0 +1,125 @@
+# Best-effort (automatic) layout with an xfs root on a BIOS machine: GPT with the 1 MiB BIOS
+# boot partition and xfs on the rest, GRUB, no swap, no LUKS, Minimal experience.
+#
+# Covers: the root filesystem choice of the best-effort layout (TODO_SUMMARY follow-up
+# "Best-effort auto layout supports btrfs only") on the path where the bootloader itself
+# reads the new filesystem: on BIOS there is no ESP, so GRUB loads the kernel and initramfs
+# from /boot on the xfs root. The root's tools package (xfsprogs) must be installed.
+#
+# Owner: feat/auto-layout-filesystems. Status: see the README table.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Best-effort partition layout"
+root_filesystem = "xfs"
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "grub"
+
+[system]
+hostname = "vmhautoxfs"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+description = "BIOS, best-effort layout, xfs root, GRUB"
+owner = "feat/auto-layout-filesystems"
+status = "validated"
+firmware = "bios"
+install_timeout = 2400
+boot_timeout = 240
+
+[credentials]
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+
+[install]
+disk_mode = "auto"
+target_disk = "/dev/vda"
+
+[[assert]]
+name = "root filesystem is xfs on partition 2"
+cmd = "findmnt -no FSTYPE,SOURCE /"
+equals = "xfs /dev/vda2"
+
+[[assert]]
+name = "partition 1 is a BIOS boot partition"
+cmd = "lsblk -no PARTTYPE /dev/vda1"
+equals = "21686148-6449-6e6f-744e-656564454649"
+
+[[assert]]
+name = "the kernel GRUB loaded is on the xfs root"
+cmd = "sh -c 'test -s /boot/grub/grub.cfg && findmnt -no FSTYPE -T /boot/vmlinuz-linux'"
+equals = "xfs"
+
+[[assert]]
+name = "kernel command line has no rootflags"
+cmd = "sh -c '! grep -q rootflags /proc/cmdline'"
+expect_rc = 0
+
+[[assert]]
+name = "no btrfs filesystem was created"
+cmd = "sh -c '! lsblk -nro FSTYPE /dev/vda | grep -qx btrfs'"
+expect_rc = 0
+
+[[assert]]
+name = "fstab mounts / as xfs"
+cmd = "findmnt --fstab -no FSTYPE /"
+equals = "xfs"
+
+[[assert]]
+name = "xfsprogs is installed"
+cmd = "pacman -Q xfsprogs"
+expect_rc = 0
+
+[[assert]]
+name = "no swap is active"
+cmd = "sh -c 'swapon --noheadings | wc -l'"
+equals = "0"
+
+[[assert]]
+name = "boot reached multi-user without failed units"
+cmd = "systemctl --failed --no-legend --plain | wc -l"
+equals = "0"

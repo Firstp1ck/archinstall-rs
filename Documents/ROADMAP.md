@@ -5,7 +5,7 @@
 - TUI scaffolding and navigation
 - Configuration save/load (TOML)
 - Disk selection and partitioning plan preview (info popup)
-- Best-effort automatic partitioning (GPT, ESP/BIOS boot, swap, btrfs root, optional LUKS, btrfs subvolume presets)
+- Best-effort automatic partitioning (GPT, ESP/BIOS boot, swap, btrfs, ext4 or xfs root, optional LUKS, btrfs subvolume presets)
 - Pre-mounted mode when `/mnt` is already prepared; install skips repartitioning
 - Partitioning via parted/mkfs/cryptsetup with safety checks
 - Abort if target has mounted partitions
