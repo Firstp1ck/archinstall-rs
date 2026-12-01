@@ -15,7 +15,9 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
     ))];
 
     let set_label = |value: &str| {
-        if value.is_empty() {
+        if app.disk_encryption_manual_passphrase() && !app.manual_passphrase_in_use() {
+            "(not used)"
+        } else if value.is_empty() {
             "(not set)"
         } else {
             "(set)"
@@ -100,4 +102,50 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
         .block(Block::default().borders(Borders::ALL).title(" Info "))
         .wrap(Wrap { trim: true });
     frame.render_widget(info, chunks[1]);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::AppState;
+    use crate::core::types::DiskPartitionSpec;
+
+    fn info_text(encrypt: bool) -> String {
+        let mut app = AppState::new(true);
+        app.disks_mode_index = 1;
+        app.disks_selected_device = Some("/dev/vda".into());
+        app.disks_partitions = vec![DiskPartitionSpec {
+            name: Some("/dev/vda".into()),
+            role: Some("OTHER".into()),
+            fs: Some("ext4".into()),
+            mountpoint: Some("/home".into()),
+            encrypt: Some(encrypt),
+            ..Default::default()
+        }];
+        app.disk_encryption_password = "secret".into();
+        app.disk_encryption_password_confirm = "secret".into();
+        let backend = ratatui::backend::TestBackend::new(200, 40);
+        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|f| super::render(f, &mut app, f.area()))
+            .expect("draw");
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_stored_passphrase_nothing_needs_is_reported_as_unused() {
+        let unused = info_text(false);
+        assert!(unused.contains("Password: (not used)"), "{unused}");
+        assert!(unused.contains("Confirm: (not used)"), "{unused}");
+        let used = info_text(true);
+        assert!(used.contains("Password: (set)"), "{used}");
+        assert!(used.contains("- /home (crypt-home)"), "{used}");
+    }
 }

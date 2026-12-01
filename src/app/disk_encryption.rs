@@ -55,19 +55,26 @@ impl AppState {
                     (Some(spec_device), Some(selected)) => spec_device == selected,
                     _ => true,
                 })
-                .map(|spec| {
-                    let mp = spec
-                        .mountpoint
-                        .as_deref()
-                        .and_then(crate::core::storage::normalize_mountpoint)
-                        .unwrap_or_else(|| "?".into());
-                    match crate::core::storage::luks_mapper_name_for(&mp) {
-                        Ok(mapper) => format!("{mp} ({mapper})"),
-                        Err(_) => mp,
-                    }
-                })
+                .map(crate::core::storage::planner::manual_encrypted_label)
                 .collect(),
             _ => Vec::new(),
+        }
+    }
+
+    /// Manual mode: whether the passphrase is used, i.e. some partition on the selected
+    /// disk is marked for encryption. A passphrase entered earlier is kept (not cleared
+    /// behind the user's back) but shown as unused while nothing needs it.
+    pub(crate) fn manual_passphrase_in_use(&self) -> bool {
+        crate::core::storage::planner::luks_requested(self)
+    }
+
+    /// How the Disk Encryption screen shows a passphrase field in manual mode: masked when
+    /// it is used, `(not used)` when no partition is marked for encryption.
+    pub(crate) fn manual_passphrase_field(&self, value: &str) -> String {
+        if self.manual_passphrase_in_use() {
+            "*".repeat(value.chars().count())
+        } else {
+            "(not used: no partition is marked for encryption)".into()
         }
     }
 
@@ -474,7 +481,7 @@ fn draw_manual_passphrase(
         lines.push(Line::from(vec![
             Span::styled(bullet(idx), style),
             Span::styled(label, style),
-            Span::styled("*".repeat(value.chars().count()), style),
+            Span::styled(app.manual_passphrase_field(value), style),
         ]));
     }
     lines.push(Line::from(""));
@@ -488,4 +495,77 @@ fn draw_manual_passphrase(
         }))
         .wrap(Wrap { trim: false });
     frame.render_widget(content, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::AppState;
+    use crate::core::types::DiskPartitionSpec;
+
+    fn manual(encrypt: bool, mountpoint: Option<&str>, role: &str) -> AppState {
+        let mut app = AppState::new(true);
+        app.disks_mode_index = 1;
+        app.disks_selected_device = Some("/dev/vda".into());
+        app.disks_partitions = vec![DiskPartitionSpec {
+            name: Some("/dev/vda".into()),
+            role: Some(role.into()),
+            fs: Some("ext4".into()),
+            mountpoint: mountpoint.map(Into::into),
+            encrypt: Some(encrypt),
+            ..Default::default()
+        }];
+        app.disk_encryption_password = "secret".into();
+        app.disk_encryption_password_confirm = "secret".into();
+        app
+    }
+
+    fn screen(app: &mut AppState) -> String {
+        let backend = ratatui::backend::TestBackend::new(100, 20);
+        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|f| super::draw_disk_encryption(f, app, f.area()))
+            .expect("draw");
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn encrypted_partition_labels_never_invent_a_mapper() {
+        assert_eq!(
+            manual(true, None, "ROOT").encrypted_partition_labels(),
+            ["/ (cryptroot)"]
+        );
+        assert_eq!(
+            manual(true, Some("/home"), "OTHER").encrypted_partition_labels(),
+            ["/home (crypt-home)"]
+        );
+        for mountpoint in [None, Some(""), Some("/my disk"), Some("/x/../y")] {
+            let labels = manual(true, mountpoint, "OTHER").encrypted_partition_labels();
+            assert_eq!(
+                labels,
+                ["OTHER partition (no valid mountpoint)"],
+                "{mountpoint:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_passphrase_nothing_needs_is_shown_as_unused_and_kept() {
+        let mut app = manual(false, Some("/home"), "OTHER");
+        let text = screen(&mut app);
+        assert!(text.contains("(not used: no partition is marked"), "{text}");
+        assert!(!text.contains("******"), "{text}");
+        assert_eq!(app.disk_encryption_password, "secret");
+
+        let mut app = manual(true, Some("/home"), "OTHER");
+        let text = screen(&mut app);
+        assert!(text.contains("Password: ******"), "{text}");
+    }
 }

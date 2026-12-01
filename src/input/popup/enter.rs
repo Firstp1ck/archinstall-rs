@@ -50,18 +50,34 @@ fn finalize_manual_partition(app: &mut AppState) {
         None
     } else {
         let mp = match app.manual_create_kind_index {
-            0 => "/boot",
-            2 => "/",
+            0 => "/boot".to_string(),
+            2 => "/".to_string(),
             _ => {
                 let raw = app.manual_create_mountpoint.trim();
-                if raw.is_empty() {
-                    app.open_info_popup("Mountpoint is required for this partition.".into());
-                    return;
+                let checked = if raw.is_empty() {
+                    Err("Mountpoint is required for this partition.".to_string())
+                } else {
+                    crate::core::storage::validate_mountpoint(raw).map_err(|e| {
+                        let mut e = e;
+                        if let Some(first) = e.get_mut(..1) {
+                            first.make_ascii_uppercase();
+                        }
+                        format!("{e}.")
+                    })
+                };
+                match checked {
+                    Ok(mp) => mp,
+                    Err(message) => {
+                        // Back to the mountpoint with the rejected text, still editing the
+                        // same partition; Esc on this popup abandons the edit.
+                        app.info_reopen = Some(InfoReopen::ManualPartitionMountpoint);
+                        app.open_info_popup(message);
+                        return;
+                    }
                 }
-                raw
             }
         };
-        Some(mp.to_string())
+        Some(mp)
     };
 
     // An edit starts from the stored spec, so fields this flow does not ask for
@@ -75,8 +91,24 @@ fn finalize_manual_partition(app: &mut AppState) {
     spec.start = Some(format!("{start_b}"));
     spec.size = Some(format!("{final_size}"));
     spec.mountpoint = mountpoint;
+    // The planner refuses a LUKS volume of its own at /boot, /efi, /usr and /etc; the
+    // encryption step comes before the mountpoint, so the choice is dropped here instead of
+    // keeping a layout that cannot be installed.
+    let refused_mountpoint = spec
+        .mountpoint
+        .as_deref()
+        .filter(|mp| crate::core::storage::mountpoint_refuses_own_luks(mp))
+        .map(str::to_string);
+    let mut encryption_dropped = None;
     if AppState::manual_kind_offers_encryption(app.manual_create_kind_index) {
-        spec.encrypt = Some(app.manual_create_encrypt);
+        let encrypt = app.manual_create_encrypt;
+        match &refused_mountpoint {
+            Some(mp) if encrypt => {
+                spec.encrypt = Some(false);
+                encryption_dropped = Some(mp.clone());
+            }
+            _ => spec.encrypt = Some(encrypt),
+        }
     } else {
         spec.encrypt = None;
     }
@@ -93,6 +125,15 @@ fn finalize_manual_partition(app: &mut AppState) {
 
     // After creation, reset selection and go back to the ManualPartitionTable for the selected device
     app.manual_create_selected_size_bytes = 0;
+    if let Some(mp) = encryption_dropped {
+        app.info_reopen = Some(InfoReopen::ManualPartitionTable);
+        app.open_info_popup(format!(
+            "Encryption was turned off for the partition at {mp}: it is needed before \
+             encrypted volumes are unlocked, so it cannot be a LUKS volume of its own. Keep it \
+             unencrypted, or encrypt the root filesystem and leave {mp} on it."
+        ));
+        return;
+    }
     app.open_manual_partition_table_for_selected();
 }
 
@@ -147,6 +188,12 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                 }
                 Some(InfoReopen::DiskEncryptionPassword) => {
                     app.open_disk_encryption_password_input()
+                }
+                Some(InfoReopen::ManualPartitionMountpoint) => {
+                    let rejected = app.manual_create_mountpoint.clone();
+                    app.open_manual_partition_mountpoint();
+                    app.manual_create_mountpoint = rejected.clone();
+                    app.custom_input_buffer = rejected;
                 }
             }
             return false;
@@ -1197,6 +1244,88 @@ mod tests {
         assert_eq!(app.manual_edit_index, Some(0));
         crate::input::popup::handle_popup_keys(&mut app, crossterm::event::KeyCode::Esc);
         assert_eq!(app.manual_edit_index, None);
+    }
+
+    /// Modify the one created partition and walk to its mountpoint step unchanged.
+    fn edit_to_mountpoint(app: &mut AppState) {
+        choose_in(app, PopupKind::ManualPartitionTable, 0);
+        choose_in(app, PopupKind::ManualPartitionEdit, 0);
+        handle_enter(app);
+        handle_enter(app);
+        let fs_row = app.popup_selected_visible;
+        choose_in(app, PopupKind::ManualPartitionFilesystem, fs_row);
+        let encrypt_row = app.popup_selected_visible;
+        choose_in(app, PopupKind::ManualPartitionEncrypt, encrypt_row);
+        assert_eq!(app.popup_kind, Some(PopupKind::ManualPartitionMountpoint));
+    }
+
+    #[test]
+    fn a_mountpoint_with_whitespace_or_shell_syntax_is_refused_in_the_editor() {
+        let mut app = editor_with(srv_spec());
+        edit_to_mountpoint(&mut app);
+        app.custom_input_buffer = "/my disk".into();
+        handle_enter(&mut app);
+        assert_eq!(app.popup_kind, Some(PopupKind::Info));
+        let msg = app.popup_items.join("\n");
+        assert!(msg.contains("contains ' '"), "{msg}");
+        assert_eq!(fields(&app.disks_partitions[0]), fields(&srv_spec()));
+
+        // Enter returns to the mountpoint with the rejected text, still editing partition 0.
+        handle_enter(&mut app);
+        assert_eq!(app.popup_kind, Some(PopupKind::ManualPartitionMountpoint));
+        assert_eq!(app.custom_input_buffer, "/my disk");
+        assert_eq!(app.manual_edit_index, Some(0));
+        app.custom_input_buffer = "/srv/data".into();
+        handle_enter(&mut app);
+        assert_eq!(app.disks_partitions.len(), 1);
+        assert_eq!(
+            app.disks_partitions[0].mountpoint.as_deref(),
+            Some("/srv/data")
+        );
+    }
+
+    #[test]
+    fn an_abandoned_mountpoint_ends_the_edit() {
+        // Earlier the Info popup left the edit index set, so the next finished create flow
+        // replaced the partition that had been edited.
+        let mut app = editor_with(srv_spec());
+        edit_to_mountpoint(&mut app);
+        app.custom_input_buffer = "  ".into();
+        handle_enter(&mut app);
+        assert_eq!(app.popup_kind, Some(PopupKind::Info));
+        assert!(
+            app.popup_items
+                .join("\n")
+                .contains("Mountpoint is required")
+        );
+        crate::input::popup::handle_popup_keys(&mut app, crossterm::event::KeyCode::Esc);
+        assert_eq!(app.manual_edit_index, None);
+        assert_eq!(fields(&app.disks_partitions[0]), fields(&srv_spec()));
+    }
+
+    #[test]
+    fn an_edit_to_a_mountpoint_that_cannot_be_encrypted_drops_the_flag() {
+        for mp in ["/boot", "/efi", "/usr", "/etc", "/usr/"] {
+            let mut app = editor_with(srv_spec());
+            edit_to_mountpoint(&mut app);
+            app.custom_input_buffer = mp.into();
+            handle_enter(&mut app);
+            assert_eq!(app.disks_partitions[0].encrypt, Some(false), "{mp}");
+            assert_eq!(app.popup_kind, Some(PopupKind::Info), "{mp}");
+            let msg = app.popup_items.join("\n");
+            assert!(msg.contains("Encryption was turned off"), "{mp}: {msg}");
+            // Enter returns to the partition table.
+            handle_enter(&mut app);
+            assert_eq!(app.popup_kind, Some(PopupKind::ManualPartitionTable));
+        }
+        // An unencrypted partition there needs no notice.
+        let mut spec = srv_spec();
+        spec.encrypt = Some(false);
+        let mut app = editor_with(spec);
+        edit_to_mountpoint(&mut app);
+        app.custom_input_buffer = "/usr".into();
+        handle_enter(&mut app);
+        assert_eq!(app.popup_kind, Some(PopupKind::ManualPartitionTable));
     }
 
     #[test]
