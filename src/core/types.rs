@@ -58,6 +58,8 @@ pub enum InstallClickTarget {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InfoReopen {
     ManualPartitionTable,
+    /// The mountpoint step of the manual partition editor, with the rejected text.
+    ManualPartitionMountpoint,
     AdditionalPackage,
     Hostname,
     Username,

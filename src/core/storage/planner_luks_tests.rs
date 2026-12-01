@@ -5,11 +5,25 @@ use crate::core::state::AppState;
 use crate::core::storage::{ExistingLuksVolume, StoragePlan, ValidationError};
 use std::collections::HashMap;
 
-/// Answers lsblk and cryptsetup from fixed tables; anything else is a probe failure.
+/// Answers lsblk, cryptsetup and the device-mapper UUID from fixed tables; anything else is a
+/// probe failure.
 #[derive(Default)]
 struct Probe {
     ancestry: HashMap<String, String>,
     status: HashMap<String, String>,
+    dm_uuid: HashMap<String, String>,
+    luks_uuid: HashMap<String, String>,
+}
+
+/// A LUKS UUID derived from the backing device, so every volume of a test has its own.
+fn uuid_for(backing: &str) -> String {
+    let n: u64 = backing.bytes().map(u64::from).sum();
+    format!("3f6c1a52-8e0d-4b7a-9c21-{n:012x}")
+}
+
+/// `/sys/block/dm-N/dm/uuid` of a LUKS2 mapping opened from a header with `uuid`.
+fn dm_uuid(version: &str, uuid: &str, mapper: &str) -> String {
+    format!("CRYPT-{version}-{}-{mapper}", uuid.replace('-', ""))
 }
 
 impl Probe {
@@ -27,6 +41,10 @@ impl Probe {
         self.ancestry
             .insert(format!("/dev/mapper/{mapper}"), wrap(&node));
         self.status.insert(mapper.into(), status(version, backing));
+        let uuid = uuid_for(backing);
+        self.dm_uuid
+            .insert(mapper.into(), dm_uuid(version, &uuid, mapper));
+        self.luks_uuid.insert(backing.into(), uuid);
         self
     }
 
@@ -55,6 +73,19 @@ impl BlockProbe for Probe {
             .cloned()
             .ok_or_else(|| format!("{mapper} is inactive"))
     }
+
+    fn dm_uuid(&self, mapper: &str) -> Result<String, String> {
+        self.dm_uuid
+            .get(mapper)
+            .cloned()
+            .ok_or_else(|| format!("/dev/mapper/{mapper}: No such file or directory"))
+    }
+
+    fn luks_uuid(&self, device: &str) -> Result<String, String> {
+        self.luks_uuid.get(device).cloned().ok_or_else(|| {
+            format!("cryptsetup luksUUID -- {device} failed: Device {device} is not a valid LUKS device.")
+        })
+    }
 }
 
 fn wrap(node: &str) -> String {
@@ -75,10 +106,13 @@ fn crypt_node(mapper: &str, parent: &str) -> String {
     )
 }
 
+/// `cryptsetup status` of an open LUKS volume, as cryptsetup 2.7 prints it with `LC_ALL=C`.
 fn status(version: &str, device: &str) -> String {
     format!(
-        "/dev/mapper/x is active and is in use.\n  type:    {version}\n  cipher:  aes-xts-plain64\n  \
-         device:  {device}\n  sector size:  512\n  mode:    read/write\n"
+        "/dev/mapper/x is active and is in use.\n  type:    {version}\n  \
+         cipher:  aes-xts-plain64\n  keysize: 512 bits\n  key location: keyring\n  \
+         device:  {device}\n  sector size:  512\n  offset:  32768 sectors\n  \
+         size:    41908224 sectors\n  mode:    read/write\n"
     )
 }
 
@@ -149,7 +183,10 @@ fn btrfs_subvolume_on_luks2_root_is_an_encrypted_root_without_crypttab() {
         }]
     );
     assert!(plan.root_encrypted());
-    assert!(plan.crypttab_commands().is_empty());
+    // No entry is written, not even the root's; the step only clears stale entries.
+    let crypttab = plan.crypttab_commands().join("\n");
+    assert!(!crypttab.contains("cryptroot"), "{crypttab}");
+    assert!(!crypttab.contains("luksUUID"), "{crypttab}");
     // Pre-cleanup never closes the user's own volumes.
     assert!(plan.luks_mapper_names().is_empty());
 }
@@ -215,14 +252,32 @@ fn luks_volumes_the_boot_cannot_unlock_are_refused() {
             .part("/dev/vda1", "vfat")
             .luks("cryptroot", "/dev/vda2", "LUKS2")
     };
-    let cases: [(&str, Probe, &str); 5] = [
+    let mut no_header = base();
+    no_header.luks_uuid.clear();
+    let mut old_header = base();
+    old_header.luks_uuid.insert(
+        "/dev/vda2".into(),
+        "0b9e6d2a-1111-4c3d-8e5f-6a7b8c9d0e1f".into(),
+    );
+    let mut not_luks_dm = base();
+    not_luks_dm
+        .dm_uuid
+        .insert("cryptroot".into(), "CRYPT-PLAIN-cryptroot".into());
+    let cases: [(&str, Probe, &str); 7] = [
         (
-            "detached header",
-            base().status(
-                "cryptroot",
-                &(status("LUKS2", "/dev/vda2") + "  header:  /root/hdr.img\n"),
-            ),
-            "detached header",
+            "detached header, no header on the backing device",
+            no_header,
+            "may use a detached header (/dev/vda2 has no LUKS header",
+        ),
+        (
+            "detached header, an old header with another UUID on the backing device",
+            old_header,
+            "may use a detached header (it was opened with LUKS UUID",
+        ),
+        (
+            "active mapping without a LUKS device-mapper UUID",
+            not_luks_dm,
+            "is not a LUKS one",
         ),
         (
             "plain dm-crypt",
@@ -243,18 +298,68 @@ fn luks_volumes_the_boot_cannot_unlock_are_refused() {
             "could not inspect the encrypted volume cryptroot",
         ),
         (
-            "no LUKS signature on the backing device",
+            "the backing device is gone",
             base().raw(
                 "/dev/mapper/cryptroot",
-                &crypt_node("cryptroot", &part_node("/dev/vda2", "/dev/vda", "")),
+                r#"{"name": "cryptroot", "path": "/dev/mapper/cryptroot", "type": "crypt",
+                    "fstype": "ext4"}"#,
             ),
-            "detached header",
+            "the device it was opened from is missing",
         ),
     ];
     for (name, probe, expected) in cases {
         let msg = refusal(plan(&uefi(), &findmnt(root, &[ESP]), "", &probe));
         assert!(msg.contains(expected), "{name}: {msg}");
     }
+}
+
+#[test]
+fn a_luks_root_is_accepted_when_udev_has_not_recorded_the_backing_fstype() {
+    // The header check reads the device itself, not udev's cached FSTYPE, so an empty FSTYPE
+    // on the backing partition is no reason to refuse.
+    let probe = Probe::default()
+        .part("/dev/vda1", "vfat")
+        .luks("cryptroot", "/dev/vda2", "LUKS2")
+        .raw(
+            "/dev/mapper/cryptroot",
+            &crypt_node("cryptroot", &part_node("/dev/vda2", "/dev/vda", "")),
+        );
+    let root = ("/dev/mapper/cryptroot", "ext4", "rw");
+    let p = plan(&uefi(), &findmnt(root, &[ESP]), "", &probe).expect("the header matches");
+    assert!(p.root_encrypted());
+}
+
+#[test]
+fn several_listed_devices_are_reported_as_such() {
+    let probe = Probe::default().part("/dev/vda1", "vfat").raw(
+        "/dev/vda2",
+        &format!(
+            "{}, {}",
+            part_node("/dev/vda2", "/dev/vda", "ext4"),
+            part_node("/dev/vdb2", "/dev/vdb", "ext4")
+        ),
+    );
+    let msg = refusal(plan(
+        &uefi(),
+        &findmnt(("/dev/vda2", "ext4", "rw"), &[ESP]),
+        "",
+        &probe,
+    ));
+    assert!(msg.contains("lsblk listed 2 devices for it"), "{msg}");
+    assert!(!msg.contains("listed no device"), "{msg}");
+}
+
+#[test]
+fn probes_run_in_the_c_locale() {
+    let cmd = super::probe_command("cryptsetup", &["status", "--", "cryptroot"]);
+    let envs: Vec<_> = cmd.get_envs().collect();
+    assert!(
+        envs.contains(&(
+            std::ffi::OsStr::new("LC_ALL"),
+            Some(std::ffi::OsStr::new("C"))
+        )),
+        "{envs:?}"
+    );
 }
 
 #[test]
@@ -342,7 +447,7 @@ fn esp_and_early_mountpoints_on_their_own_luks_volume_are_refused() {
 }
 
 #[test]
-fn boot_inside_the_luks_root_needs_grub() {
+fn boot_inside_the_luks_root_needs_grub_or_a_uki() {
     let probe = Probe::default()
         .part("/dev/vda1", "vfat")
         .luks("cryptroot", "/dev/vda2", "LUKS2");
@@ -352,13 +457,27 @@ fn boot_inside_the_luks_root_needs_grub() {
         &[("/mnt/efi", "/dev/vda1", "vfat")],
     );
     let mut state = uefi();
-    state.uki_enabled = true;
     state.bootloader_index = 0;
     let p = plan(&state, &json, "", &probe).expect("layout itself is valid");
     assert!(p.boot_dir_encrypted());
-    let err = boot_layout_error(&state, &p).expect("systemd-boot cannot unlock /boot");
-    assert!(err.message.contains("only GRUB can unlock it"), "{err:?}");
+    // Without a UKI, systemd-boot, EFISTUB and Limine read the kernel from /boot.
+    for loader in [0, 2, 3] {
+        state.bootloader_index = loader;
+        state.uki_enabled = false;
+        assert!(
+            boot_layout_error(&state, &p).is_some(),
+            "loader {loader} without UKI"
+        );
+        // With a UKI they read only the ESP at /efi, which is not encrypted.
+        state.uki_enabled = true;
+        assert_eq!(
+            boot_layout_error(&state, &p),
+            None,
+            "loader {loader} with UKI"
+        );
+    }
 
+    state.uki_enabled = false;
     state.bootloader_index = 1;
     assert!(boot_layout_error(&state, &p).is_none());
     let grub =
@@ -392,4 +511,58 @@ fn the_bios_grub_disk_is_found_through_luks_and_lvm() {
     // Spread over two disks: no single grub-install target.
     assert_eq!(whole_disk_behind("/dev/mapper/vg-root", &probe), None);
     assert_eq!(whole_disk_behind("/dev/missing", &probe), None);
+}
+
+#[test]
+fn bios_limine_cannot_read_boot_inside_the_luks_root_and_grub_can() {
+    let probe = Probe::default().luks("cryptroot", "/dev/vda2", "LUKS2");
+    let json = findmnt(("/dev/mapper/cryptroot", "ext4", "rw"), &[]);
+    let mut state = uefi();
+    state.firmware_uefi_override = Some(false);
+    let p = plan(&state, &json, "", &probe).expect("layout itself is valid");
+    state.uki_enabled = true;
+    state.bootloader_index = 3;
+    assert!(boot_layout_error(&state, &p).is_some());
+    state.bootloader_index = 1;
+    assert_eq!(boot_layout_error(&state, &p), None);
+}
+
+#[test]
+fn a_separate_encrypted_boot_volume_is_refused_with_its_own_reason() {
+    let probe = Probe::default()
+        .part("/dev/vda1", "vfat")
+        .luks("cryptroot", "/dev/vda2", "LUKS2")
+        .luks("cryptboot", "/dev/vda3", "LUKS2");
+    let msg = refusal(plan(
+        &uefi(),
+        &findmnt(
+            ("/dev/mapper/cryptroot", "ext4", "rw"),
+            &[
+                ("/mnt/boot", "/dev/mapper/cryptboot", "ext4"),
+                ("/mnt/efi", "/dev/vda1", "vfat"),
+            ],
+        ),
+        "",
+        &probe,
+    ));
+    assert!(
+        msg.contains("a separate encrypted /boot volume is not supported"),
+        "{msg}"
+    );
+    assert!(!msg.contains("other than the root are unlocked"), "{msg}");
+}
+
+#[test]
+fn a_whole_disk_luks_volume_has_no_bios_boot_disk() {
+    // LUKS directly on /dev/vdb: sector 0 is the LUKS header, not a boot sector.
+    let node = crypt_node(
+        "cryptroot",
+        r#"{"name": "vdb", "path": "/dev/vdb", "type": "disk", "fstype": "crypto_LUKS"}"#,
+    );
+    let probe = Probe::default().raw("/dev/mapper/cryptroot", &node).raw(
+        "/dev/vdc",
+        r#"{"name": "vdc", "path": "/dev/vdc", "type": "disk", "fstype": "ext4"}"#,
+    );
+    assert_eq!(whole_disk_behind("/dev/mapper/cryptroot", &probe), None);
+    assert_eq!(whole_disk_behind("/dev/vdc", &probe), None);
 }

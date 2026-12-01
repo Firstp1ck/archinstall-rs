@@ -1061,16 +1061,26 @@ impl StoragePlan {
         out
     }
 
-    /// Writes `/mnt/etc/crypttab` for [`Self::crypttab_volumes`]; empty when there are none.
+    /// Writes `/mnt/etc/crypttab` for [`Self::crypttab_volumes`].
     ///
     /// The file is built in a temporary file with mode 0600 and renamed over the old one, so
     /// a retried install never lists a volume twice. Each entry takes the LUKS UUID of the
     /// backing device and fails the install when it cannot be read: an entry without a UUID
     /// would stop the installed system at boot. No keyfile: the passphrase is asked at boot.
+    ///
+    /// Without volumes, only entries left by an earlier attempt on the same (pre-mounted)
+    /// root are removed: their volumes may no longer exist, and the boot would wait for
+    /// them. The comments of the packaged file stay, and a file without entries is not
+    /// touched.
     pub fn crypttab_commands(&self) -> Vec<String> {
         let volumes = self.crypttab_volumes();
         if volumes.is_empty() {
-            return Vec::new();
+            return vec![
+                "f=/mnt/etc/crypttab; \
+                 if [ -f \"$f\" ] && grep -qE '^[[:space:]]*[^#[:space:]]' \"$f\"; then \
+                 sed -i -E '/^[[:space:]]*[^#[:space:]]/d' \"$f\" || exit 1; fi"
+                    .into(),
+            ];
         }
         let mut script = String::from(
             "tmp=/mnt/etc/crypttab.archinstall-rs; rm -f \"$tmp\"; \
@@ -1107,18 +1117,42 @@ pub(crate) fn filesystem_tools_package(fstype: &str) -> Option<&'static str> {
 }
 
 /// The mountpoint as the installed system sees it: a leading `/`, no empty or `.` components
-/// and no trailing `/` (`home//` gives `/home`). `None` for a `..` component, which would let
-/// `/x/../boot` pass a check for `/boot` and still mount there.
-pub fn normalize_mountpoint(mountpoint: &str) -> Option<String> {
+/// and no trailing `/` (`home//` gives `/home`), or why it is refused. The manual editor and
+/// the planner (which also checks loaded configurations) both use this rule.
+///
+/// Refused: a `..` component, which would let `/x/../boot` pass a check for `/boot` and still
+/// mount there, and any byte outside `[A-Za-z0-9._@+-]` and `/`. The path ends up unquoted in
+/// mount commands and in `/etc/fstab`, where whitespace, control characters and shell
+/// metacharacters would break the command after the disk was wiped, or run something else.
+pub fn validate_mountpoint(mountpoint: &str) -> Result<String, String> {
+    let trimmed = mountpoint.trim();
+    if let Some(bad) = trimmed
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '@' | '+' | '-')))
+    {
+        return Err(format!(
+            "mountpoint {trimmed:?} contains {bad:?}; use only letters, digits, '/', '.', \
+             '_', '@', '+' and '-'"
+        ));
+    }
     let mut parts = Vec::new();
-    for part in mountpoint.trim().split('/') {
+    for part in trimmed.split('/') {
         match part {
             "" | "." => {}
-            ".." => return None,
+            ".." => {
+                return Err(format!(
+                    "mountpoint {trimmed:?} contains \"..\"; give the path without it"
+                ));
+            }
             other => parts.push(other),
         }
     }
-    Some(format!("/{}", parts.join("/")))
+    Ok(format!("/{}", parts.join("/")))
+}
+
+/// [`validate_mountpoint`] without the reason.
+pub fn normalize_mountpoint(mountpoint: &str) -> Option<String> {
+    validate_mountpoint(mountpoint).ok()
 }
 
 /// Longest mapper name accepted; device-mapper names are limited to 127 bytes.
@@ -1129,6 +1163,8 @@ const MAX_MAPPER_NAME_LEN: usize = 127;
 /// (`/var/log` gives `crypt-var-log`). Bytes outside `[A-Za-z0-9_-]` become `_`, because the
 /// name is used unquoted in kernel options and `/etc/crypttab`.
 pub fn luks_mapper_name_for(mountpoint: &str) -> Result<String, String> {
+    let mountpoint = validate_mountpoint(mountpoint)?;
+    let mountpoint = mountpoint.as_str();
     if mountpoint == "/" {
         return Ok("cryptroot".into());
     }
@@ -1171,7 +1207,7 @@ pub fn is_safe_existing_mapper_name(name: &str) -> bool {
 /// firmware reads `/boot` and `/efi` before anything is unlocked (an encrypted `/boot` is
 /// supported only as part of the root, see `boot_layout_error`); `/usr` and `/etc` are needed
 /// before `/etc/crypttab` can be processed.
-pub(crate) fn mountpoint_refuses_own_luks(mountpoint: &str) -> bool {
+pub fn mountpoint_refuses_own_luks(mountpoint: &str) -> bool {
     matches!(mountpoint, "/boot" | "/efi" | "/usr" | "/etc")
 }
 

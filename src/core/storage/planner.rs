@@ -421,13 +421,12 @@ impl StoragePlanner {
                     pre_errors.push(ValidationError {
                         message: format!("{label} ({role_str}): missing mountpoint"),
                     });
-                } else if super::normalize_mountpoint(mp).is_none() {
+                } else if let Err(e) = super::validate_mountpoint(mp) {
                     pre_errors.push(ValidationError {
-                        message: format!(
-                            "{label} ({role_str}): mountpoint {mp:?} contains \"..\"; give the \
-                             path without it"
-                        ),
+                        message: format!("{label} ({role_str}): {e}"),
                     });
+                    // The mapper name derives from the mountpoint; one error is enough.
+                    continue;
                 }
             }
 
@@ -827,33 +826,61 @@ impl StoragePlanner {
 
 /// Block-device probes the pre-mounted planner needs; tests feed recorded tool output.
 pub(crate) trait BlockProbe {
-    /// `lsblk -J -s -o NAME,PATH,TYPE,FSTYPE -- <device>`: the device and, as its
+    /// `lsblk -J -s -o NAME,PATH,TYPE -- <device>`: the device and, as its
     /// `children`, the devices it is built on.
     fn ancestry(&self, device: &str) -> Result<Vec<u8>, String>;
     /// `cryptsetup status <mapper>` output.
     fn crypt_status(&self, mapper: &str) -> Result<String, String>;
+    /// The device-mapper UUID of the open mapping `mapper` (`/sys/block/dm-N/dm/uuid`),
+    /// `CRYPT-LUKS<n>-<uuid without dashes>-<mapper>` for a LUKS volume.
+    fn dm_uuid(&self, mapper: &str) -> Result<String, String>;
+    /// `cryptsetup luksUUID <device>`: the UUID of the LUKS header on `device`; fails when
+    /// the device carries none.
+    fn luks_uuid(&self, device: &str) -> Result<String, String>;
 }
 
-/// The live system's `lsblk` and `cryptsetup`; read-only queries.
+/// The live system's `lsblk`, `cryptsetup` and sysfs; read-only queries.
 pub(crate) struct HostBlockProbe;
 
 impl BlockProbe for HostBlockProbe {
     fn ancestry(&self, device: &str) -> Result<Vec<u8>, String> {
-        run_probe(
-            "lsblk",
-            &["-J", "-s", "-o", "NAME,PATH,TYPE,FSTYPE", "--", device],
-        )
+        run_probe("lsblk", &["-J", "-s", "-o", "NAME,PATH,TYPE", "--", device])
     }
 
     fn crypt_status(&self, mapper: &str) -> Result<String, String> {
         run_probe("cryptsetup", &["status", "--", mapper])
             .map(|out| String::from_utf8_lossy(&out).into_owned())
     }
+
+    fn dm_uuid(&self, mapper: &str) -> Result<String, String> {
+        let node = std::fs::canonicalize(format!("/dev/mapper/{mapper}"))
+            .map_err(|e| format!("/dev/mapper/{mapper}: {e}"))?;
+        let name = node
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("/dev/mapper/{mapper} resolves to {}", node.display()))?;
+        let path = format!("/sys/block/{name}/dm/uuid");
+        std::fs::read_to_string(&path)
+            .map(|s| s.trim().to_string())
+            .map_err(|e| format!("{path}: {e}"))
+    }
+
+    fn luks_uuid(&self, device: &str) -> Result<String, String> {
+        run_probe("cryptsetup", &["luksUUID", "--", device])
+            .map(|out| String::from_utf8_lossy(&out).trim().to_string())
+    }
+}
+
+/// The probe command; `LC_ALL=C` because the output (`cryptsetup status` field names, lsblk
+/// errors in refusal messages) is parsed or shown as the C locale prints it.
+fn probe_command(program: &str, args: &[&str]) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args).env("LC_ALL", "C");
+    cmd
 }
 
 fn run_probe(program: &str, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = std::process::Command::new(program)
-        .args(args)
+    let out = probe_command(program, args)
         .output()
         .map_err(|e| format!("{program}: {e}"))?;
     if out.status.success() {
@@ -872,7 +899,6 @@ struct AncestryNode {
     name: String,
     path: String,
     kind: String,
-    fstype: String,
     parents: Vec<AncestryNode>,
 }
 
@@ -888,7 +914,6 @@ impl AncestryNode {
             name: text("name"),
             path: text("path"),
             kind: text("type"),
-            fstype: text("fstype"),
             parents: v
                 .get("children")
                 .and_then(|c| c.as_array())
@@ -942,27 +967,34 @@ impl AncestryNode {
     }
 }
 
-/// The one whole disk under `device` (a partition, a LUKS volume, an LVM volume, ...), or
-/// `None` when the probe fails or the device spans several disks. Reads the inverse tree
-/// because `lsblk -d` leaves PKNAME empty for device-mapper nodes.
+/// The one partitioned whole disk under `device` (a partition, a LUKS volume or an LVM
+/// volume on a partition, ...), or `None` when the probe fails, the device spans several
+/// disks, or no partition lies between it and the disk. A BIOS boot loader is written to the
+/// start of that disk, so a disk used whole (a LUKS header or a filesystem at sector 0, no
+/// partition table) is never returned. Reads the inverse tree because `lsblk -d` leaves
+/// PKNAME empty for device-mapper nodes.
 pub(crate) fn whole_disk_behind(device: &str, probe: &dyn BlockProbe) -> Option<String> {
     let json = probe.ancestry(device).ok()?;
     let parsed: serde_json::Value = serde_json::from_slice(&json).ok()?;
     let nodes = parsed.get("blockdevices")?.as_array()?;
     let mut disks = Vec::new();
-    fn walk(node: &AncestryNode, disks: &mut Vec<String>) {
-        if node.kind == "disk" && !node.path.is_empty() && !disks.contains(&node.path) {
-            disks.push(node.path.clone());
+    // Each disk with whether it was reached through a partition.
+    fn walk(node: &AncestryNode, via_part: bool, disks: &mut Vec<(String, bool)>) {
+        if node.kind == "disk" && !node.path.is_empty() {
+            match disks.iter_mut().find(|(p, _)| *p == node.path) {
+                Some(entry) => entry.1 &= via_part,
+                None => disks.push((node.path.clone(), via_part)),
+            }
         }
         for p in &node.parents {
-            walk(p, disks);
+            walk(p, node.kind == "part", disks);
         }
     }
     for n in nodes {
-        walk(&AncestryNode::from_json(n), &mut disks);
+        walk(&AncestryNode::from_json(n), false, &mut disks);
     }
     match disks.as_slice() {
-        [one] => Some(one.clone()),
+        [(one, true)] => Some(one.clone()),
         _ => None,
     }
 }
@@ -984,11 +1016,30 @@ fn classify_pre_mounted_device(
     let nodes = parsed
         .get("blockdevices")
         .and_then(|v| v.as_array())
-        .filter(|a| a.len() == 1)
         .ok_or_else(|| format!("could not read how {device} is built (lsblk listed no device)"))?;
-    let top = AncestryNode::from_json(&nodes[0]);
+    let top = match nodes.as_slice() {
+        [one] => AncestryNode::from_json(one),
+        [] => {
+            return Err(format!(
+                "could not read how {device} is built (lsblk listed no device)"
+            ));
+        }
+        several => {
+            return Err(format!(
+                "could not read how {device} is built (lsblk listed {} devices for it)",
+                several.len()
+            ));
+        }
+    };
     if top.is_plain() {
         return Ok(None);
+    }
+    if top.kind == "crypt" && top.parents.is_empty() {
+        return Err(format!(
+            "{device} is the encrypted volume {}, but the device it was opened from is \
+             missing (unplugged or removed?); reconnect it or close the volume",
+            top.name
+        ));
     }
     let unsupported = || {
         format!(
@@ -1030,14 +1081,6 @@ fn classify_pre_mounted_device(
             }
         ));
     }
-    // A detached header leaves no LUKS signature on the backing device, and the boot-time
-    // unlock (kernel options, crypttab) has no way to find the header.
-    if field("header").is_some() || backing.fstype != "crypto_LUKS" {
-        return Err(format!(
-            "the LUKS volume {mapper} under {device} uses a detached header, which the \
-             installed system cannot unlock at boot"
-        ));
-    }
     if field("device").as_deref() != Some(backing.path.as_str()) {
         return Err(format!(
             "could not confirm the device under the LUKS volume {mapper}: lsblk names {}, \
@@ -1046,11 +1089,52 @@ fn classify_pre_mounted_device(
             field("device").unwrap_or_else(|| "nothing".into())
         ));
     }
+    // The boot-time unlock (kernel options, crypttab) finds the volume by the UUID of the
+    // header on the backing device. `cryptsetup status` does not say where the header of an
+    // active mapping is, so the mapping's own UUID must match the backing device's header:
+    // a detached header leaves none there, or an old one with another UUID.
+    let detached = |why: String| {
+        format!(
+            "the LUKS volume {mapper} under {device} may use a detached header ({why}); the \
+             installed system could not unlock it at boot"
+        )
+    };
+    let header_uuid = probe
+        .luks_uuid(&backing.path)
+        .map_err(|e| detached(format!("{} has no LUKS header: {e}", backing.path)))?;
+    let dm_uuid = probe
+        .dm_uuid(&mapper)
+        .map_err(|e| format!("could not inspect the encrypted volume {mapper} ({e})"))?;
+    let active_uuid = luks_uuid_of_dm_uuid(&dm_uuid).ok_or_else(|| {
+        format!(
+            "could not inspect the encrypted volume {mapper} (device-mapper UUID {dm_uuid:?} \
+             is not a LUKS one)"
+        )
+    })?;
+    if !active_uuid.eq_ignore_ascii_case(&header_uuid.replace('-', "")) {
+        return Err(detached(format!(
+            "it was opened with LUKS UUID {active_uuid}, but the header on {} has UUID \
+             {header_uuid}",
+            backing.path
+        )));
+    }
     Ok(Some(ExistingLuksVolume {
         mapper_name: mapper,
         backing_device: backing.path.clone(),
         mount_source: device.to_string(),
     }))
+}
+
+/// The LUKS UUID (32 hex digits, no dashes) in a device-mapper UUID
+/// `CRYPT-LUKS<n>-<uuid>-<name>`; `None` for any other mapping.
+fn luks_uuid_of_dm_uuid(dm_uuid: &str) -> Option<&str> {
+    let rest = dm_uuid.strip_prefix("CRYPT-LUKS")?;
+    let (version, rest) = rest.split_once('-')?;
+    if version.is_empty() || !version.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let uuid = rest.get(..32)?;
+    (uuid.chars().all(|c| c.is_ascii_hexdigit()) && rest[32..].starts_with('-')).then_some(uuid)
 }
 
 /// The LUKS volumes under the pre-mounted filesystems and swap, adding a refusal to `errors`
@@ -1108,6 +1192,15 @@ fn pre_mounted_luks_volumes(
             continue;
         }
         let own_volume = root_mapper.as_deref() != Some(vol.mapper_name.as_str());
+        if own_volume && at == "/boot" {
+            error(format!(
+                "/boot lies on its own LUKS volume {}; a separate encrypted /boot volume is \
+                 not supported. Keep /boot on the encrypted root (with GRUB, or with Unified \
+                 Kernel Images and the ESP at /efi), or leave it unencrypted.",
+                vol.mapper_name
+            ));
+            continue;
+        }
         if own_volume && super::mountpoint_refuses_own_luks(&at) {
             error(format!(
                 "{at} lies on its own LUKS volume {}; it is needed before encrypted volumes \
@@ -1132,21 +1225,51 @@ fn mount_label(target: &str) -> String {
     }
 }
 
+/// The mountpoint a manual spec of `role` gets when it names none.
+fn role_default_mountpoint(role: &PartitionRole) -> Option<&'static str> {
+    match role {
+        PartitionRole::Esp => Some("/boot"),
+        PartitionRole::Root => Some("/"),
+        PartitionRole::Home => Some("/home"),
+        PartitionRole::Var => Some("/var"),
+        _ => None,
+    }
+}
+
 /// The normalised mountpoint of a manual spec, with the role's default when none is set.
-/// A mountpoint with a `..` component is rejected during pre-validation; it is passed through
-/// unchanged here only so this function stays total.
+/// A mountpoint [`super::validate_mountpoint`] refuses is rejected during pre-validation; it
+/// is passed through unchanged here only so this function stays total.
 fn manual_spec_mountpoint(
     spec: &crate::core::types::DiskPartitionSpec,
     role: &PartitionRole,
 ) -> String {
-    let raw = spec.mountpoint.as_deref().unwrap_or(match role {
-        PartitionRole::Esp => "/boot",
-        PartitionRole::Root => "/",
-        PartitionRole::Home => "/home",
-        PartitionRole::Var => "/var",
-        _ => "/mnt/unknown",
-    });
+    let raw = spec
+        .mountpoint
+        .as_deref()
+        .or(role_default_mountpoint(role))
+        .unwrap_or("/mnt/unknown");
     super::normalize_mountpoint(raw).unwrap_or_else(|| raw.to_string())
+}
+
+/// How the Disk Encryption screen and the install summary name an encrypted manual spec:
+/// `<mountpoint> (<mapper>)`, or the role alone when the spec has no valid mountpoint yet
+/// (no mapper name can be derived then; the planner reports the problem).
+pub(crate) fn manual_encrypted_label(spec: &crate::core::types::DiskPartitionSpec) -> String {
+    let role_str = spec.role.as_deref().unwrap_or("OTHER");
+    let role = PartitionRole::from_str_role(role_str);
+    let mountpoint = spec
+        .mountpoint
+        .as_deref()
+        .filter(|mp| !mp.trim().is_empty())
+        .or(role_default_mountpoint(&role))
+        .and_then(super::normalize_mountpoint);
+    match mountpoint {
+        Some(mp) => match manual_luks_mapper(spec, &role) {
+            Ok(Some(mapper)) => format!("{mp} ({mapper})"),
+            _ => mp,
+        },
+        None => format!("{role_str} partition (no valid mountpoint)"),
+    }
 }
 
 /// The mapper name an encrypted manual spec gets, `Ok(None)` when it is not encrypted, or why
@@ -1265,16 +1388,20 @@ pub fn boot_layout_error(state: &AppState, plan: &StoragePlan) -> Option<Validat
 
 /// Only GRUB unlocks LUKS itself (cryptodisk), so a `/boot` inside an encrypted volume needs
 /// it. On BIOS the install gate switches systemd-boot and EFISTUB to GRUB, so only Limine is
-/// left to refuse there.
+/// left to refuse there. With a UKI the firmware or loader reads the kernel image from the
+/// unencrypted ESP (at `/efi`, see `loader_layout_error`) and never reads `/boot`, so the
+/// rule does not apply.
 fn encrypted_boot_error(state: &AppState, plan: &StoragePlan) -> Option<String> {
     let loader_switched_to_grub = !state.is_uefi() && matches!(state.bootloader_index, 0 | 2);
-    (plan.boot_dir_encrypted() && state.bootloader_index != 1 && !loader_switched_to_grub).then(
-        || {
-            "/boot lies inside an encrypted volume, and only GRUB can unlock it before loading \
+    (plan.boot_dir_encrypted()
+        && state.bootloader_index != 1
+        && !loader_switched_to_grub
+        && !state.uki_applies())
+    .then(|| {
+        "/boot lies inside an encrypted volume, and only GRUB can unlock it before loading \
              the kernel. Choose GRUB, or mount an unencrypted partition at /boot."
-                .into()
-        },
-    )
+            .into()
+    })
 }
 
 fn loader_layout_error(state: &AppState, plan: &StoragePlan) -> Option<String> {
@@ -1909,10 +2036,12 @@ mod tests {
             !cmds.iter().any(|c| c.contains("WARN") || c.contains(">>")),
             "{cmds:#?}"
         );
+        // genfstab, then the crypttab step (only removing stale entries without LUKS).
         assert_eq!(
-            cmds.last().unwrap(),
+            cmds[cmds.len() - 2],
             "genfstab -U /mnt > /mnt/etc/fstab.archinstall-rs && mv /mnt/etc/fstab.archinstall-rs /mnt/etc/fstab"
         );
+        assert_eq!(cmds[cmds.len() - 1..], plan.crypttab_commands()[..]);
     }
 
     #[test]
@@ -1923,7 +2052,8 @@ mod tests {
             cmds.contains(&filesystem_type_check("/dev/mapper/cryptroot", "btrfs")),
             "{cmds:#?}"
         );
-        assert!(cmds.last().unwrap().contains("genfstab"));
+        assert!(cmds[cmds.len() - 2].contains("genfstab"), "{cmds:#?}");
+        assert_eq!(cmds[cmds.len() - 1..], plan.crypttab_commands()[..]);
     }
 
     fn run_check(cmd: &str) -> (bool, String) {
@@ -2102,6 +2232,14 @@ mod tests {
 
         fn crypt_status(&self, mapper: &str) -> Result<String, String> {
             Err(format!("{mapper} is not active"))
+        }
+
+        fn dm_uuid(&self, mapper: &str) -> Result<String, String> {
+            Err(format!("{mapper} is not active"))
+        }
+
+        fn luks_uuid(&self, device: &str) -> Result<String, String> {
+            Err(format!("Device {device} is not a valid LUKS device."))
         }
     }
 

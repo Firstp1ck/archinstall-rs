@@ -76,7 +76,10 @@ fn mapper_names_follow_the_mountpoint() {
     assert_eq!(mapper("/").unwrap(), "cryptroot");
     assert_eq!(mapper("/home").unwrap(), "crypt-home");
     assert_eq!(mapper("/srv/data").unwrap(), "crypt-srv-data");
-    assert_eq!(mapper("/my disk").unwrap(), "crypt-my_disk");
+    // Mountpoints end up unquoted in mount commands and fstab: no whitespace or shell
+    // metacharacters, in the mapper rule as in the planner.
+    assert!(mapper("/my disk").is_err());
+    assert_eq!(mapper("/srv/a.b@c+d").unwrap(), "crypt-srv-a_b_c_d");
     assert!(mapper(&format!("/{}", "a".repeat(127))).is_err());
     assert_eq!(
         ai::core::storage::normalize_mountpoint("home//x/./").as_deref(),
@@ -144,6 +147,36 @@ fn manual_mapper_collisions_and_unsafe_targets_are_refused() {
     state.disks_partitions[2].mountpoint = Some("/x/../boot".into());
     let msg = errors(&state);
     assert!(msg.contains(".."), "{msg}");
+}
+
+#[test]
+fn manual_mountpoints_with_whitespace_or_shell_syntax_are_refused() {
+    for (mp, bad) in [
+        ("/my disk", "' '"),
+        ("/data;reboot", "';'"),
+        ("/x$(id)", "'$'"),
+        ("/tab\there", "'\\t'"),
+        ("/a#b", "'#'"),
+        ("/back\\slash", "'\\\\'"),
+    ] {
+        for encrypt in [false, true] {
+            let mut state = manual_state(false);
+            state.disks_partitions[2] = spec("OTHER", "ext4", 9217, "100%", mp, encrypt);
+            let msg = errors(&state);
+            assert!(
+                msg.contains(&format!("contains {bad}")),
+                "{mp:?} encrypt={encrypt}: {msg}"
+            );
+            assert_eq!(
+                msg.matches("contains").count(),
+                1,
+                "{mp:?} encrypt={encrypt}: {msg}"
+            );
+        }
+    }
+    let mut state = manual_state(false);
+    state.disks_partitions[2].mountpoint = Some("/srv/a.b@c+d-e_f".into());
+    StoragePlanner::compile(&state).expect("allowed characters");
 }
 
 #[test]
@@ -256,4 +289,56 @@ fn crypttab_script_fails_without_a_luks_uuid() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(!tmp.path().join("mnt/etc/crypttab").exists());
+}
+
+#[test]
+fn crypttab_entries_of_an_earlier_attempt_go_when_nothing_is_encrypted() {
+    let mut state = manual_state(false);
+    state.disks_partitions[2].encrypt = Some(false);
+    let plan = StoragePlanner::compile(&state).expect("plan");
+    assert!(!plan.has_encryption());
+    let script = plan.crypttab_commands();
+    assert_eq!(script.len(), 1);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("mnt/etc/crypttab");
+
+    // No file: nothing is created.
+    let out = run_crypttab(&script[0], tmp.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!path.exists());
+
+    // The packaged file (comments only) is left exactly as it is.
+    let packaged = "# Configuration for encrypted block devices.\n#\n# <name> <device> <password> <options>\n\n";
+    std::fs::write(&path, packaged).unwrap();
+    let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let out = run_crypttab(&script[0], tmp.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), packaged);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        before
+    );
+
+    // A retry after an attempt that had an encrypted /home: its entry goes, comments stay.
+    std::fs::write(
+        &path,
+        format!("{packaged}crypt-home UUID=1111-home none luks\n  oldluks UUID=x none\n"),
+    )
+    .unwrap();
+    let out = run_crypttab(&script[0], tmp.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), packaged);
 }
