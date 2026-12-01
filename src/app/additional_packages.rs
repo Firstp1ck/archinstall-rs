@@ -6,9 +6,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 impl AppState {
-    #[allow(dead_code)]
-    pub fn init_additional_packages(&mut self) {}
-
     pub fn open_additional_package_input(&mut self) {
         self.popup_kind = Some(super::PopupKind::AdditionalPackageInput);
         self.custom_input_buffer.clear();

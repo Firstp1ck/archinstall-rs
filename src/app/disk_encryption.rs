@@ -8,11 +8,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 impl AppState {
-    #[allow(dead_code)]
-    pub fn init_disk_encryption(&mut self) {
-        // TODO: Implement encryption password prompts and partition selection UX.
-    }
-
     pub fn disk_encryption_available(&self) -> bool {
         self.disks_mode_index == 0
     }
