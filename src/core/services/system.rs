@@ -92,11 +92,13 @@ impl SystemService {
             )));
         }
         if !keys.is_empty() {
-            // The live root runs in a login session, so gpg puts this keyring's agent socket
-            // under /run/user/0/gnupg/d.<hash of the homedir>. pacstrap and arch-chroot
-            // bind-mount /run into the target, where /etc/pacman.d/gnupg hashes to the same
-            // directory: a chroot's pacman-key could reach this agent, which holds the live
-            // keyring's secret key, not the target's. Nothing on the live side needs it again.
+            // gpg keys an agent socket by the hash of its homedir path, under /run/user/0 in
+            // the live root's login session. A chroot that saw that directory would hash its
+            // own /etc/pacman.d/gnupg to the same socket and talk to this agent, which holds
+            // the live keyring's secret key. pacstrap and arch-chroot bind /run without its
+            // submounts today, and the target's keys are imported from the live side with
+            // --gpgdir, so this is not known to happen; nothing on the live side needs the
+            // agent again, so stopping it removes the case outright.
             cmds.push(InstallCmd::shell(format!(
                 "gpgconf --homedir {LIVE_GNUPG} --kill all"
             )));
