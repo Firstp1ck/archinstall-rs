@@ -23,10 +23,10 @@ From the Arch live ISO with networking, the [release install script](https://git
 curl -fsSL https://github.com/Firstp1ck/archinstall-rs/releases/latest/download/install.sh | bash
 ```
 
-Pass options through to the installer (for example `--help`) with:
+Pass options through to the installer with the command below. The installer knows `--dry-run` (show the install commands without running them) and `--debug` (write `debug.log`); it has no `--help` yet.
 
 ```bash
-curl -fsSL https://github.com/Firstp1ck/archinstall-rs/releases/latest/download/install.sh | bash -s -- --help
+curl -fsSL https://github.com/Firstp1ck/archinstall-rs/releases/latest/download/install.sh | bash -s -- --dry-run
 ```
 
 To pin a version, replace `latest` with a tag path, for example `releases/download/vX.X.X/install.sh`.

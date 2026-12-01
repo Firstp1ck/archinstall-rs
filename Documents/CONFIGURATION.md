@@ -3,7 +3,7 @@
 The installer can save and load configuration as TOML for reproducible installs, sharing presets, and automation-oriented workflows.
 
 - **In-app**: Save and load from the TUI works today.
-- **CLI**: The `--config` flag is not implemented yet; loading from the command line is planned.
+- **CLI**: The `--config` flag is not implemented yet; loading from the command line and unattended installs are planned for v0.4.0 (see [ROADMAP.md](ROADMAP.md)).
 
 Repository examples:
 

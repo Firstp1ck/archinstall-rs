@@ -29,10 +29,10 @@ On the **Arch live ISO** with networking:
 curl -fsSL https://github.com/Firstp1ck/archinstall-rs/releases/latest/download/install.sh | bash
 ```
 
-Pass flags through to the installer:
+Pass flags through to the installer (`--dry-run` previews the install commands without running them, `--debug` writes `debug.log`):
 
 ```bash
-curl -fsSL https://github.com/Firstp1ck/archinstall-rs/releases/latest/download/install.sh | bash -s -- --help
+curl -fsSL https://github.com/Firstp1ck/archinstall-rs/releases/latest/download/install.sh | bash -s -- --dry-run
 ```
 
 Pin a release by swapping `latest` for a tag path (for example `releases/download/vX.X.X/install.sh`).
@@ -51,7 +51,7 @@ Full install paths (clone + `boot.sh`, build from source, VM tips): [Documents/I
 
 ## Features
 
-High level: ratatui-based UI, Rust codebase, disk planning with validated mounts/fstab, TOML save/load, optional LUKS on automatic layouts (experimental), locales and mirrors, NetworkManager or “copy ISO network”, systemd-boot, GRUB, **Efistub (experimental, UEFI-only)**, Limine, desktop-oriented experience mode, optional `boot.sh` GUI bootstrap.
+High level: ratatui-based UI, Rust codebase, disk planning with validated mounts/fstab, TOML save/load, optional LUKS on automatic layouts (experimental), locales and mirrors, NetworkManager or “copy ISO network”, systemd-boot, GRUB, **Efistub (experimental, UEFI-only)**, Limine, one or more kernels, optional repositories and custom repositories in one generated pacman.conf, desktop-oriented experience mode, optional `boot.sh` GUI bootstrap.
 
 Details: [Documents/FEATURES.md](Documents/FEATURES.md).
 

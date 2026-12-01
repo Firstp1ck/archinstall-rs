@@ -73,6 +73,8 @@ This audit focuses on why EFISTUB installs can fail to boot even though install 
   - deterministic default kernel selection for primary entry
 - Add coverage for `linux-lts`-only scenarios.
 
+**Status:** Fixed. Entries, UKI presets and UKIs are generated for each selected kernel (`kernel_artifacts` in `src/core/services/bootloader.rs`, preset loop in `src/core/services/sysconfig.rs`).
+
 ### 5) LUKS cmdline derivation does not handle stacked layouts reliably
 
 **Where**
