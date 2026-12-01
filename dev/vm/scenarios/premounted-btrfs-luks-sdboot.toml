@@ -1,0 +1,128 @@
+# Pre-mounted btrfs subvolume @ on a LUKS2 root opened by the user (F10), FAT ESP at /boot.
+#
+# Before F10 pre-mounted mode never looked below the mounted filesystems: the root was
+# installed as if it were plain (no sd-encrypt hook, `root=UUID=` of the btrfs inside the
+# container), and the installed system could not find its root at boot. Now the LUKS volume
+# is detected from lsblk and cryptsetup status, the hook and rd.luks.name follow, and the
+# user's open volume is never closed by the installer.
+#
+# Owner: fix/p1-storage (F10). Status: see the README table.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Pre-mounted configuration"
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "systemd-boot"
+
+[system]
+hostname = "vmhpmluks"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+description = "Pre-mounted btrfs @ on LUKS2 (opened in pre_install), ESP at /boot, systemd-boot (UEFI)"
+owner = "fix/p1-storage"
+status = "validated"
+firmware = "uefi"
+install_timeout = 2400
+boot_timeout = 420
+
+[credentials]
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+luks_passphrase = "lukspass42"
+
+[install]
+disk_mode = "premounted"
+target_disk = "/dev/vda"
+pre_install = '''
+parted -s /dev/vda mklabel gpt \
+  mkpart ESP fat32 1MiB 1025MiB set 1 esp on \
+  mkpart root 1025MiB 100%
+udevadm settle
+mkfs.fat -F 32 /dev/vda1
+printf '%s' lukspass42 | cryptsetup luksFormat --type luks2 --batch-mode --key-file=- /dev/vda2
+printf '%s' lukspass42 | cryptsetup open --key-file=- /dev/vda2 cryptroot
+mkfs.btrfs -f -q /dev/mapper/cryptroot
+mount /dev/mapper/cryptroot /mnt
+btrfs subvolume create /mnt/@
+umount /mnt
+mount -o subvol=@ /dev/mapper/cryptroot /mnt
+mount --mkdir /dev/vda1 /mnt/boot
+'''
+post_install_check = '''
+cryptsetup status cryptroot | grep -q 'is active'
+'''
+
+[[assert]]
+name = "the root is the btrfs subvolume @ on dm-crypt"
+cmd = "sh -c 'echo $(findmnt -no FSTYPE /) $(findmnt -no FSROOT /) $(lsblk -nso TYPE \"$(findmnt -nvo SOURCE /)\" | head -n1)'"
+equals = "btrfs /@ crypt"
+
+[[assert]]
+name = "kernel options unlock cryptroot"
+cmd = "grep -oE 'rd.luks.name=[^ ]+' /proc/cmdline"
+contains = "=cryptroot"
+
+[[assert]]
+name = "kernel options select the subvolume @"
+cmd = "grep -oE 'rootflags=[^ ]+' /proc/cmdline"
+equals = "rootflags=subvol=@"
+
+[[assert]]
+name = "the initramfs has the sd-encrypt hook"
+cmd = "grep -E '^HOOKS=' /etc/mkinitcpio.conf"
+contains = "sd-encrypt"
+
+[[assert]]
+name = "no crypttab entry for the root"
+cmd = "sh -c 'awk \"!/^#/ && NF\" /etc/crypttab 2>/dev/null | wc -l'"
+equals = "0"
+
+[[assert]]
+name = "no failed units"
+cmd = "systemctl --failed --no-legend --plain | wc -l"
+equals = "0"

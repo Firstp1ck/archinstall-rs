@@ -55,6 +55,10 @@ class DriveError(Exception):
     pass
 
 
+class RefusedAsExpected(Exception):
+    """The installer refused the layout with the scenario's expected message."""
+
+
 def log(msg: str) -> None:
     print(f"[guest {time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
@@ -346,6 +350,10 @@ class Driver:
             s = self.tui.wait_text("Pre-mounted mode", "pre-mounted probe result")
             self.tui.snap("premounted-probe")
             if "validation failed" in s:
+                expect_refusal = self.install.get("expect_refusal")
+                flat = " ".join(re.sub(r"[│─┌┐└┘]", " ", s).split())
+                if expect_refusal and expect_refusal in flat:
+                    raise RefusedAsExpected(expect_refusal)
                 raise DriveError("pre-mounted validation failed (see screens)")
             self.tui.keys("Enter")
             self.wait_popup_closed("pre-mounted info closed")
@@ -359,6 +367,8 @@ class Driver:
         spec: kind (BOOT|SWAP|ROOT|OTHER|BIOS_BOOT), fs (e.g. fat32, ext4), mountpoint, and
         optional size_gib (default: the installer's own default, 1 GiB for BOOT, 1 MiB for
         BIOS_BOOT, rest of disk for ROOT). SWAP and BIOS_BOOT take no fs or mountpoint.
+        ROOT and OTHER take an optional encrypt (default false), the answer to the editor's
+        "Encrypt with LUKS2?" step; credentials.luks_passphrase is then the one passphrase.
         """
         kind = spec["kind"]
         # These popups draw their list in a box titled "Options" (the window title stays
@@ -387,6 +397,12 @@ class Driver:
         s = self.tui.wait(lambda t: "Units (Enter to select)" not in t and f" {fs}" in t, "filesystem popup")
         self.tui.snap(f"fs-{kind}")
         self.popup_select_exact(fs, self.popup_title_containing(s, fs))
+        if kind in ("ROOT", "OTHER"):
+            s = self.tui.wait(lambda t: "Yes (one passphrase" in t, "encrypt popup")
+            self.tui.snap(f"encrypt-{kind}")
+            answer = "Yes (one passphrase" if spec.get("encrypt") else "No"
+            self.popup_select(answer, self.popup_title_containing(s, "Yes (one passphrase"))
+            self.tui.wait(lambda t: "Yes (one passphrase" not in t, "encrypt popup closed")
         s = self.tui.wait(
             lambda t: "Status   | Path" not in t and f"{SELECTED}{fs}" not in t, "mountpoint popup"
         )
@@ -453,16 +469,20 @@ class Driver:
 
     def set_disk_encryption(self) -> None:
         passphrase = self.creds.get("luks_passphrase")
-        if not passphrase:
+        mode = self.install.get("disk_mode", "auto")
+        # Pre-mounted volumes are opened by pre_install; the passphrase is only typed at boot.
+        if not passphrase or mode == "premounted":
             return
         self.goto("Disk Encryption")
-        self.select_decision("Encryption Type")
-        s = self.tui.screen()
-        self.tui.keys("Enter")
-        s = self.tui.wait_change(s, "encryption type popup")
-        title = self.popup_title_containing(s, "LUKS")
-        self.popup_select("LUKS", title)
-        self.wait_popup_closed("encryption type chosen")
+        if mode == "auto":
+            self.select_decision("Encryption Type")
+            s = self.tui.screen()
+            self.tui.keys("Enter")
+            s = self.tui.wait_change(s, "encryption type popup")
+            title = self.popup_title_containing(s, "LUKS")
+            self.popup_select("LUKS", title)
+            self.wait_popup_closed("encryption type chosen")
+        # Manual mode has no type row: the partitions are marked in the editor.
         self.select_decision("Password")
         s = self.tui.screen()
         self.tui.keys("Enter")
@@ -815,11 +835,15 @@ def main() -> int:
         drv.tui.snap("tui-started")
         t1 = time.monotonic()
         drv.load_config()
-        drv.select_disk()
-        drv.set_disk_encryption()
-        drv.set_root_password()
-        drv.add_user()
-        started = drv.start_install()
+        try:
+            drv.select_disk()
+        except RefusedAsExpected:
+            started = False
+        else:
+            drv.set_disk_encryption()
+            drv.set_root_password()
+            drv.add_user()
+            started = drv.start_install()
         timings["configure_s"] = round(time.monotonic() - t1, 1)
         if started:
             log(f"configuration via TUI done in {timings['configure_s']}s; installing")
