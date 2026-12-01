@@ -1922,6 +1922,17 @@ impl BootSandbox {
             "cryptsetup",
             "[ \"$ENC\" = 1 ] || exit 1; echo '  device:  /dev/sda2'",
         );
+        // The encrypted options script resolves the root to its dm node and reads the mapper
+        // name from sysfs.
+        stub(
+            "realpath",
+            "if [ \"${!#}\" = /dev/mapper/cryptroot ]; then echo /dev/dm-0; else echo \"${!#}\"; fi",
+        );
+        stub(
+            "cat",
+            "if [ \"$1\" = /sys/class/block/dm-0/dm/name ]; then echo cryptroot; \
+             else exec /usr/bin/cat \"$@\"; fi",
+        );
         stub(
             "lsblk",
             "case \"$2\" in pkname) echo sda;; PARTN) echo 1;; PARTUUID) echo part-uuid;; esac",
@@ -2168,6 +2179,17 @@ fn run_efistub_writers(preset: usize, luks: bool) -> (String, String, String, te
     stub(
         "cryptsetup",
         "[ \"$ENC\" = 1 ] || exit 1; echo '  device:  /dev/sda2'",
+    );
+    // The encrypted options script resolves the root to its dm node and reads the mapper
+    // name from sysfs.
+    stub(
+        "realpath",
+        "if [ \"${!#}\" = /dev/mapper/cryptroot ]; then echo /dev/dm-0; else echo \"${!#}\"; fi",
+    );
+    stub(
+        "cat",
+        "if [ \"$1\" = /sys/class/block/dm-0/dm/name ]; then echo cryptroot; \
+         else exec /usr/bin/cat \"$@\"; fi",
     );
     std::fs::write(
         tmp.path().join("etc/mkinitcpio.conf"),

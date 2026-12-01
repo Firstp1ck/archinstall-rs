@@ -122,17 +122,20 @@ impl BootloaderService {
         if encrypted {
             // The plan says `/` is on LUKS, so a failed lookup must fail the install: the
             // old fallback to `root=UUID=` wrote options without the unlock, and the system
-            // could not find its root at boot. Some systems report the root as /dev/dm-<n>;
-            // the unlock options need the mapper name.
+            // could not find its root at boot. The root may be reported as /dev/mapper/<name>,
+            // /dev/dm-<n> or a /dev/disk/by-* link; all resolve to the dm-<n> node, whose
+            // sysfs entry has the mapper name the unlock options need. `cryptsetup status` is
+            // read in the C locale because its field names are parsed.
             format!(
                 "{strip_subvol}; \
-                 case \"$rootdev\" in (/dev/dm-*) \
-                   dmname=$(cat \"/sys/class/block/${{rootdev#/dev/}}/dm/name\" 2>/dev/null || true); \
-                   [ -n \"$dmname\" ] || {{ echo \"archinstall-rs: no device-mapper name for $rootdev\" >&2; exit 1; }}; \
-                   rootdev=\"/dev/mapper/$dmname\";; \
+                 node=$(realpath -- \"$rootdev\") || {{ echo \"archinstall-rs: cannot resolve $rootdev\" >&2; exit 1; }}; \
+                 case \"$node\" in (/dev/dm-*) ;; \
+                   (*) echo \"archinstall-rs: $rootdev is not an open LUKS volume, but the root was planned on one\" >&2; exit 1;; \
                  esac; \
-                 mapper=$(basename \"$rootdev\"); \
-                 status=$(cryptsetup status \"$mapper\") || {{ echo \"archinstall-rs: $rootdev is not an open LUKS volume, but the root was planned on one\" >&2; exit 1; }}; \
+                 mapper=$(cat \"/sys/class/block/${{node#/dev/}}/dm/name\" 2>/dev/null || true); \
+                 [ -n \"$mapper\" ] || {{ echo \"archinstall-rs: no device-mapper name for $rootdev\" >&2; exit 1; }}; \
+                 rootdev=\"/dev/mapper/$mapper\"; \
+                 status=$(LC_ALL=C cryptsetup status \"$mapper\") || {{ echo \"archinstall-rs: $rootdev is not an open LUKS volume, but the root was planned on one\" >&2; exit 1; }}; \
                  underlying=$(printf '%s\\n' \"$status\" | awk '/device:/{{print $2}}'); \
                  luksuuid=$(blkid -s UUID -o value \"$underlying\" || true); \
                  {need_luks_uuid}; \
@@ -892,13 +895,24 @@ mod tests {
             "HOOKS=(base systemd autodetect block sd-encrypt filesystems)\n",
         )
         .unwrap();
+        // The status is printed only in the C locale, the way a translated cryptsetup would
+        // break a parser that does not ask for it.
         let status = if luks_open {
-            "echo '  type:    LUKS2'; echo '  device:  /dev/vda2'"
+            "[ \"$LC_ALL\" = C ] || { echo '  Typ:  LUKS2'; exit 0; }; \
+             [ \"$2\" = cryptroot ] || { echo \"Device $2 not found\" >&2; exit 4; }; \
+             echo '  type:    LUKS2'; echo '  device:  /dev/vda2'"
         } else {
             "echo \"Device $2 not found\" >&2; exit 4"
         };
         for (cmd, body) in [
             ("findmnt", format!("echo '{rootdev}'")),
+            (
+                "realpath",
+                "case \"${!#}\" in \
+                   (/dev/mapper/cryptroot|/dev/dm-0|/dev/disk/by-id/dm-name-cryptroot|/dev/disk/by-uuid/root-fs) echo /dev/dm-0;; \
+                   (*) echo \"${!#}\";; esac"
+                    .to_string(),
+            ),
             (
                 "cat",
                 "[ \"$1\" = /sys/class/block/dm-0/dm/name ] && { echo cryptroot; exit 0; }; \
@@ -956,7 +970,12 @@ mod tests {
 
     #[test]
     fn encrypted_boot_options_resolve_dm_nodes_to_the_mapper() {
-        for (name, rootdev) in [("mapper", "/dev/mapper/cryptroot[/@]"), ("dm", "/dev/dm-0")] {
+        for (name, rootdev) in [
+            ("mapper", "/dev/mapper/cryptroot[/@]"),
+            ("dm", "/dev/dm-0"),
+            ("by-id", "/dev/disk/by-id/dm-name-cryptroot"),
+            ("by-uuid", "/dev/disk/by-uuid/root-fs[/@]"),
+        ] {
             let (ok, out) = run_encrypted_options(name, rootdev, true);
             assert!(ok, "{rootdev}: {out}");
             assert_eq!(
