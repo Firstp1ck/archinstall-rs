@@ -221,3 +221,11 @@ different disks installs stage 1 to the root's disk (Neon item 21). Recorded as 
   without pacman reports names as not found; the Mirrors note re-reads /etc/pacman.conf per frame;
   steps need a POSIX-like `$SHELL` (zsh on the ISO); repos defined only in Included files are not
   seen; pre-mounted `--allow-discards` is not carried over.
+- **S round 1 fixes** merged at `5caef47` (`e50949f`, `a8f6016`, `4142586`, `3f688bd`, `82f386e`;
+  new scenario `premounted-luks-root-sdboot-uki-at-efi`, refused by the old binary, boots with the
+  new one). Accepted from Astra round 1 (findings 2, 3; finding 1 kept as a refusal with its own
+  message) and Neon (12 of 13; dm-N sources rejected because findmnt canonicalises them,
+  `--allow-discards` deferred). Astra round 2 is running.
+- **D (docs)** merged at `22d8387` (`c1a3a14`, `fbf6d85`), Sol round 1 (5 minor, all fixed:
+  `7eb521c`, `06a5810` EFISTUB history docs, `00c89c9` encryption docs, F09 row and the last three
+  empty init stubs).
