@@ -225,7 +225,9 @@ different disks installs stage 1 to the root's disk (Neon item 21). Recorded as 
   new scenario `premounted-luks-root-sdboot-uki-at-efi`, refused by the old binary, boots with the
   new one). Accepted from Astra round 1 (findings 2, 3; finding 1 kept as a refusal with its own
   message) and Neon (12 of 13; dm-N sources rejected because findmnt canonicalises them,
-  `--allow-discards` deferred). Astra round 2 is running.
+  `--allow-discards` deferred). Astra round 2: all 14 resolved, no findings. Known limitations: the
+  fix-2 gate call site (whole-disk BIOS target) has no gate-level test, only its check; the closed
+  root test of the boot-options script exits before `cryptsetup status`.
 - **D (docs)** merged at `22d8387` (`c1a3a14`, `fbf6d85`), Sol round 1 (5 minor, all fixed:
   `7eb521c`, `06a5810` EFISTUB history docs, `00c89c9` encryption docs, F09 row and the last three
   empty init stubs).
