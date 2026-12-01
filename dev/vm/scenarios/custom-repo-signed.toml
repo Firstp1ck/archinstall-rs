@@ -86,7 +86,7 @@ mode = "NetworkManager"
 base = "baseline-ext4-sdboot"
 description = "Signed custom repository on 127.0.0.1 (key via a local HKP stub) with one of its packages"
 owner = "fix/p1-repos-r1"
-status = "unvalidated"
+status = "validated"
 
 [install]
 pre_install = '''

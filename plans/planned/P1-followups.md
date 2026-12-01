@@ -212,3 +212,12 @@ different disks installs stage 1 to the root's disk (Neon item 21). Recorded as 
   `whole_disk_behind` (BIOS disk behind a pre-mounted LUKS root). Behavior changes: E6 boot
   options fail when the root mapper is not open; E10 `/boot` in LUKS only with GRUB. Five new VM
   scenarios pass. Astra round 1 and Neon diff search are running.
+- **R round 1 fixes** merged at `84547a0` (`e9b30f6`, `6835f77`; new scenario
+  `custom-repo-signed`). Fable round 2: all 17 resolved, no findings. The gpg-agent change is a
+  precaution: the old binary also passed the signed scenario. Known limitations from round 2: a
+  custom repo named like a disabled live section reuses its live database for lookups; the target
+  agent is not killed when a target key import step fails (the install stops anyway); live
+  systems with differently named base repos (Artix, ALARM) get them disabled; a dry run on a host
+  without pacman reports names as not found; the Mirrors note re-reads /etc/pacman.conf per frame;
+  steps need a POSIX-like `$SHELL` (zsh on the ISO); repos defined only in Included files are not
+  seen; pre-mounted `--allow-discards` is not carried over.
