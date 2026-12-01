@@ -101,15 +101,12 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
             names.sort();
             items.push(format!("Regions: {}", names.join(", ")));
         }
-        if !app.optional_repos_selected.is_empty() {
-            let mut names: Vec<String> = app
-                .optional_repos_selected
-                .iter()
-                .filter_map(|&i| app.optional_repos_options.get(i).cloned())
-                .collect();
-            names.sort();
-            items.push(format!("Optional repos: {}", names.join(", ")));
-            if app.aur_selected {
+        if !app.optional_repos.is_empty() {
+            items.push(format!(
+                "Optional repos: {}",
+                app.optional_repo_names().join(", ")
+            ));
+            if app.aur_selected() {
                 let helper = match app.aur_helper_index {
                     Some(0) => "yay",
                     Some(1) => "paru",
@@ -125,7 +122,8 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
             ));
         }
         if !app.custom_repos.is_empty() {
-            items.push(format!("Custom repos: {}", app.custom_repos.len()));
+            let names: Vec<&str> = app.custom_repos.iter().map(|r| r.name.as_str()).collect();
+            items.push(format!("Custom repos: {}", names.join(", ")));
         }
         let mirrors_items = items;
         push_section_lines(&mut sections, "Mirrors & Repositories", &mirrors_items);

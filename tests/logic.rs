@@ -1,9 +1,13 @@
 use archinstall_rs as ai;
 
+#[path = "support/pacman.rs"]
+mod pacman_support;
 mod support;
 
 fn make_state() -> ai::app::AppState {
-    ai::app::AppState::new(true)
+    let mut state = ai::app::AppState::new(true);
+    state.pacman_host_override = Some(pacman_support::fake_pacman_host());
+    state
 }
 
 /// A storage plan without filesystems, for pacstrap tests that are not about storage.
@@ -272,7 +276,9 @@ fn sysconfig_enables_networkmanager_when_selected() {
 fn aur_script(helper_index: Option<usize>) -> String {
     let mut state = make_state();
     state.disks_selected_device = Some("/dev/sda".into());
-    state.aur_selected = true;
+    state
+        .optional_repos
+        .insert(ai::core::repos::OptionalRepo::Aur);
     state.aur_helper_index = helper_index;
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
         .expect("auto plan should compile");
@@ -356,6 +362,9 @@ fn the_aur_step_builds_the_selected_helper() {
 #[test]
 fn dry_run_previews_the_same_pacstrap_command_as_a_live_install() {
     let mut state = make_state();
+    // With multilib selected the stock live system has no database for it, and unknown
+    // names are only "not verifiable" (tests/repos.rs covers that note).
+    state.optional_repos.clear();
     state.additional_packages.push(ai::app::AdditionalPackage {
         name: "archinstall-rs-no-such-package".into(),
         repo: String::new(),
@@ -370,7 +379,7 @@ fn dry_run_previews_the_same_pacstrap_command_as_a_live_install() {
             .commands;
     let pacstrap = |cmds: &[String]| {
         cmds.iter()
-            .find(|c| c.contains("pacstrap -K /mnt"))
+            .find(|c| c.contains(" pacstrap -C /run/archinstall-rs/pacman.conf -K /mnt "))
             .cloned()
             .expect("a pacstrap step")
     };
@@ -380,9 +389,9 @@ fn dry_run_previews_the_same_pacstrap_command_as_a_live_install() {
         "{dry:#?}"
     );
     assert!(
-        dry.iter()
-            .any(|c| c.starts_with("echo 'Not found in this host")
-                && c.contains("archinstall-rs-no-such-package")),
+        dry.iter().any(|c| c
+            .starts_with("echo 'Not found in the repositories of the effective pacman.conf")
+            && c.contains("archinstall-rs-no-such-package")),
         "{dry:#?}"
     );
 }
@@ -587,8 +596,14 @@ fn system_pacstrap_plan_includes_pacstrap_when_not_dry_run() {
     let plan =
         ai::core::services::system::SystemService::build_pacstrap_plan(&state, &no_storage());
     let joined = plan.commands.join("\n");
-    assert!(joined.contains("pacman -Syy"), "{joined}");
-    assert!(joined.contains(" pacstrap -K /mnt "), "{joined}");
+    assert!(
+        joined.contains("pacman --config /run/archinstall-rs/pacman.conf -Syy"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains(" pacstrap -C /run/archinstall-rs/pacman.conf -K /mnt "),
+        "{joined}"
+    );
 }
 
 #[test]
@@ -601,7 +616,10 @@ fn system_pacstrap_plan_skips_desktop_packages_when_mode_is_server() {
     let joined = plan.commands.join("\n");
 
     // Sanity: we still build a pacstrap command.
-    assert!(joined.contains(" pacstrap -K /mnt "), "{joined}");
+    assert!(
+        joined.contains(" pacstrap -C /run/archinstall-rs/pacman.conf -K /mnt "),
+        "{joined}"
+    );
 
     // Desktop-only packages should not be pulled in just because they're selected.
     assert!(!joined.contains("sddm"), "{joined}");
@@ -623,7 +641,10 @@ fn system_pacstrap_plan_skips_login_manager_and_polkit_outside_desktop_mode() {
         ai::core::services::system::SystemService::build_pacstrap_plan(&state, &no_storage());
     let joined = plan.commands.join("\n");
 
-    assert!(joined.contains(" pacstrap -K /mnt "), "{joined}");
+    assert!(
+        joined.contains(" pacstrap -C /run/archinstall-rs/pacman.conf -K /mnt "),
+        "{joined}"
+    );
     assert!(!joined.contains("sddm"), "{joined}");
     assert!(!joined.contains("polkit"), "{joined}");
 }
@@ -1375,9 +1396,9 @@ fn pacstrap_packages(state: &ai::app::AppState) -> std::collections::BTreeSet<St
     let line = plan
         .commands
         .iter()
-        .find(|c| c.contains(" pacstrap -K /mnt "))
+        .find(|c| c.contains(" -K /mnt "))
         .expect("pacstrap command present");
-    let after = line.split(" pacstrap -K /mnt ").nth(1).unwrap();
+    let after = line.split(" -K /mnt ").nth(1).unwrap();
     let list = after.split(" ||").next().unwrap();
     list.split_whitespace().map(str::to_string).collect()
 }

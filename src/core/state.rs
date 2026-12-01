@@ -111,8 +111,8 @@ pub struct AppState {
     pub mirrors_regions_options: Vec<String>,
     pub mirrors_regions_selected: BTreeSet<usize>,
     pub mirrors_loaded: bool,
-    pub optional_repos_options: Vec<String>,
-    pub optional_repos_selected: BTreeSet<usize>,
+    /// The selected optional repositories; AUR is selected here and nowhere else.
+    pub optional_repos: BTreeSet<crate::core::repos::OptionalRepo>,
     pub mirrors_custom_servers: Vec<String>,
     pub custom_input_buffer: String,
     pub custom_repos: Vec<CustomRepo>,
@@ -120,9 +120,12 @@ pub struct AppState {
     pub draft_repo_url: String,
     pub draft_repo_sig_index: usize,
     pub draft_repo_signopt_index: usize,
-    // AUR settings
-    pub aur_selected: bool,              // true if AUR repo option was chosen
+    /// Highlighted custom repository in the Mirrors screen (Del/Backspace removes it).
+    pub mirrors_custom_repo_index: usize,
     pub aur_helper_index: Option<usize>, // 0: yay, 1: paru
+    /// Replaces the live system's pacman (its `/etc/pacman.conf`, its sync databases and
+    /// `pacman -Si/-Sg` queries) in tests; `None` uses the host.
+    pub pacman_host_override: Option<crate::app::repos::PacmanHostOverride>,
 
     // Disk Encryption screen state
     pub diskenc_focus_index: usize,        // fields + Continue
@@ -491,12 +494,7 @@ impl AppState {
             mirrors_regions_options: Vec::new(),
             mirrors_regions_selected: BTreeSet::new(),
             mirrors_loaded: false,
-            optional_repos_options: vec!["multilib".into(), "testing".into(), "AUR".into()],
-            optional_repos_selected: {
-                let mut s = BTreeSet::new();
-                s.insert(0);
-                s
-            },
+            optional_repos: BTreeSet::from([crate::core::repos::OptionalRepo::Multilib]),
             mirrors_custom_servers: Vec::new(),
             custom_input_buffer: String::new(),
             custom_repos: Vec::new(),
@@ -504,8 +502,9 @@ impl AppState {
             draft_repo_url: String::new(),
             draft_repo_sig_index: 2,
             draft_repo_signopt_index: 0,
-            aur_selected: false,
+            mirrors_custom_repo_index: 0,
             aur_helper_index: None,
+            pacman_host_override: None,
 
             diskenc_focus_index: 0,
             disk_encryption_type_index: 0,

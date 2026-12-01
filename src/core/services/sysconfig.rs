@@ -134,7 +134,7 @@ impl SysConfigService {
         // AUR helper (optional). One step, so its EXIT trap removes the temporary build user
         // and its passwordless pacman rule whether the build succeeds or fails; the step
         // still fails when the build does.
-        if state.aur_selected {
+        if state.aur_selected() {
             let (helper, toolchain) = match state.aur_helper_index {
                 Some(1) => ("paru", "rust"),
                 _ => ("yay", "go"),
@@ -211,8 +211,8 @@ impl SysConfigService {
             state.ats_enabled,
             state.selected_kernels.len(),
             state.additional_packages.len(),
-            if state.aur_selected { 1 } else { 0 },
-            state.aur_selected,
+            if state.aur_selected() { 1 } else { 0 },
+            state.aur_selected(),
             state
                 .aur_helper_index
                 .map(|i| if i == 1 { "paru" } else { "yay" })

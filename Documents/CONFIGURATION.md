@@ -30,6 +30,19 @@ regions = ["United States          US   189"]
 optional_repos = ["multilib"]
 custom_servers = []
 custom_repos = []
+# optional_repos: any of "multilib", "testing", "AUR". An aur_helper ("yay" or "paru") also
+# selects AUR.
+# Custom repositories end up last in the installed /etc/pacman.conf:
+# [[mirrors.custom_repos]]
+# name = "vendor"                                   # not a section the live pacman.conf has
+# url = "https://vendor.example/$repo/os/$arch"     # http, https or ftp; not file://
+# signature = "Required"                            # "Never" | "Optional" | "Required"
+# sign_option = "TrustedOnly"                       # optional: "TrustedOnly" | "TrustAll"
+# key_fingerprint = "0123456789ABCDEF0123456789ABCDEF01234567"
+# key_fingerprint is required unless signature = "Never" (spaces are allowed). Files from
+# earlier releases load: sign_option "TrustedAll" is read as pacman's "TrustAll", and a signed
+# repository without key_fingerprint loads with a warning and blocks the install until you
+# remove it and add it again with its fingerprint, or add key_fingerprint here.
 
 [disks]
 mode = "Best-effort partition layout"

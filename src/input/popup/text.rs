@@ -13,6 +13,7 @@ pub(crate) fn is_text_popup(kind: Option<PopupKind>) -> bool {
         Some(PopupKind::MirrorsCustomServerInput)
             | Some(PopupKind::MirrorsCustomRepoName)
             | Some(PopupKind::MirrorsCustomRepoUrl)
+            | Some(PopupKind::MirrorsCustomRepoKey)
             | Some(PopupKind::NetworkIP)
             | Some(PopupKind::NetworkGateway)
             | Some(PopupKind::NetworkDNS)

@@ -482,6 +482,9 @@ impl AppState {
         if self.mirrors_regions_selected.is_empty() && self.mirrors_custom_servers.is_empty() {
             issues.push("Mirrors & Repositories: select a region or add a custom server.".into());
         }
+        // Custom repositories end up in the effective pacman.conf; packages are not looked up
+        // here (no database refresh before the user confirms the install).
+        issues.extend(self.repository_errors());
 
         // Disk partitioning target device must be selected (pre-mounted mode skips partitioning
         // but BIOS GRUB still needs a whole-disk target for grub-install --target=i386-pc).
@@ -881,8 +884,8 @@ impl AppState {
         let has_regions = !country_args.is_empty();
         let has_custom_servers = !self.mirrors_custom_servers.is_empty();
 
-        // The live system's mirrorlist is built first, because pacstrap downloads with it;
-        // the target gets a copy. Custom servers come first, then the region mirrors.
+        // The live system's mirrorlist is built first, because pacstrap downloads with it.
+        // Custom servers come first, then the region mirrors.
         if has_custom_servers {
             let lines = self
                 .mirrors_custom_servers
@@ -908,8 +911,9 @@ impl AppState {
                 cmds.push(format!("{reflector_cmd} --save /etc/pacman.d/mirrorlist"));
             }
         }
-        // With neither, the ISO's own mirrorlist is used as it is.
-        cmds.push("install -Dm644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist".into());
+        // With neither, the ISO's own mirrorlist is used as it is. The target gets its copy
+        // after pacstrap (see build_pacstrap_plan); writing it here, before pacman-mirrorlist
+        // is installed, left pacman's version as mirrorlist.pacnew.
 
         cmds
     }
@@ -1166,6 +1170,7 @@ mod tests {
     fn no_install_section_puts_a_secret_in_a_shell_step() {
         for dry_run in [false, true] {
             let mut state = AppState::new(dry_run);
+            state.pacman_host_override = Some(crate::app::repos::test_pacman_host());
             state.disks_selected_device = Some("/dev/sda".into());
             state.firmware_uefi_override = Some(true);
             state.root_password = HOSTILE_PW.into();
@@ -1701,6 +1706,7 @@ mod tests {
     fn ready_auto_state() -> AppState {
         let mut state = AppState::new(true);
         state.firmware_uefi_override = Some(true);
+        state.pacman_host_override = Some(crate::app::repos::test_pacman_host());
         state.disks_selected_device = Some("/dev/archinstall-rs-test-disk".into());
         state.target_lsblk_override = Some(lsblk_tree(r#"[]"#));
         state.mnt_findmnt_override = Some(String::new());
@@ -1763,7 +1769,7 @@ mod tests {
     }
 
     #[test]
-    fn the_target_mirrorlist_is_written_after_mounting() {
+    fn the_target_mirrorlist_is_written_after_pacstrap() {
         let mut state = ready_auto_state();
         state
             .mirrors_custom_servers
@@ -1786,12 +1792,26 @@ mod tests {
                     .to_string()
             })
             .collect();
-        let target_writes: Vec<&String> = mirrors.iter().filter(|c| c.contains("/mnt/")).collect();
-        assert_eq!(
-            target_writes,
-            ["install -Dm644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist"],
-            "{mirrors:#?}"
+        assert!(
+            !mirrors.iter().any(|c| c.contains("/mnt/")),
+            "the target is written after pacstrap, or pacman leaves a .pacnew: {mirrors:#?}"
         );
+        let packages: Vec<String> = sections[position("System package installations")]
+            .1
+            .iter()
+            .filter_map(|c| c.as_shell().map(str::to_string))
+            .collect();
+        let pacstrap = packages
+            .iter()
+            .position(|c| c.contains("pacstrap "))
+            .expect("pacstrap step");
+        let copy = packages
+            .iter()
+            .position(|c| {
+                c == "install -m 0644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist"
+            })
+            .unwrap_or_else(|| panic!("no mirrorlist copy: {packages:#?}"));
+        assert!(pacstrap < copy, "{packages:#?}");
         assert!(
             mirrors[1].starts_with(
                 "printf '%s\\n' 'Server = https://mirror.example/it'\\''s/$repo/os/$arch' > "
@@ -1950,6 +1970,26 @@ mod tests {
             super::wipe_confirm_message("/dev/sda", 1).contains("its 1 existing partition and")
         );
         assert!(super::wipe_confirm_message("/dev/sda", 2).contains("all 2 existing partitions"));
+    }
+
+    #[test]
+    fn install_gate_blocks_custom_repositories_that_break_the_rules() {
+        let mut state = ready_auto_state();
+        state.custom_repos.push(crate::core::types::CustomRepo {
+            name: "vendor".into(),
+            url: "file:///srv/repo".into(),
+            signature: crate::core::types::RepoSignature::Required,
+            sign_option: None,
+            key_fingerprint: None,
+        });
+        let msg = state.validate_install_requirements().expect("blocked");
+        assert!(msg.contains("file://"), "{msg}");
+        assert!(msg.contains("key fingerprint"), "{msg}");
+
+        state.custom_repos[0].url = "https://vendor.example/$repo/$arch".into();
+        state.custom_repos[0].key_fingerprint =
+            Some("0123456789ABCDEF0123456789ABCDEF01234567".into());
+        assert!(state.validate_install_requirements().is_none());
     }
 
     #[test]

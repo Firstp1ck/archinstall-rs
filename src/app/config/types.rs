@@ -24,7 +24,12 @@ pub struct CustomRepoConfig {
     pub name: String,
     pub url: String,
     pub signature: String,
+    /// "TrustedOnly" or "TrustAll"; files from earlier releases may say "TrustedAll".
     pub sign_option: Option<String>,
+    /// Full fingerprint of the signing key; needed when `signature` is not "Never". Missing
+    /// in files written before this key existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_fingerprint: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]

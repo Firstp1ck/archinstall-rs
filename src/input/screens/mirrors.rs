@@ -32,3 +32,14 @@ pub(crate) fn move_mirrors_repos_down(app: &mut AppState) {
     }
     app.mirrors_focus_index = (app.mirrors_focus_index + 1) % 5;
 }
+
+/// Left/Right on "Add custom repository" moves the highlight among the custom repositories.
+pub(crate) fn change_mirrors_value(app: &mut AppState, next: bool) {
+    if app.current_screen() != crate::app::Screen::MirrorsRepos
+        || app.focus != crate::app::Focus::Content
+        || app.mirrors_focus_index != 3
+    {
+        return;
+    }
+    app.cycle_custom_repo_selection(next);
+}

@@ -113,7 +113,8 @@ impl AppState {
                 Some(PopupKind::MirrorsCustomRepoName)
                 | Some(PopupKind::MirrorsCustomRepoUrl)
                 | Some(PopupKind::MirrorsCustomRepoSig)
-                | Some(PopupKind::MirrorsCustomRepoSignOpt) => {}
+                | Some(PopupKind::MirrorsCustomRepoSignOpt)
+                | Some(PopupKind::MirrorsCustomRepoKey) => {}
                 Some(PopupKind::DisksDeviceList) => {}
                 Some(PopupKind::DiskEncryptionType)
                 | Some(PopupKind::DiskEncryptionPassword)
