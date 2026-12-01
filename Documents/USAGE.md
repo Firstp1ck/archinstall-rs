@@ -87,7 +87,7 @@ Logs go to the path printed at startup.
 4. **Disk encryption** — Experimental LUKS on supported automatic layouts; passwords; per-layout options.
 5. **Swap** — Enable/disable, sizing, custom swap.
 6. **Bootloader** — systemd-boot (UEFI only; on legacy BIOS Install switches to GRUB); GRUB (UEFI/BIOS); EFISTUB (UEFI only, switched to GRUB on BIOS — direct firmware boot of kernel or UKI); Limine (UEFI/BIOS, `limine.conf` + EFI or BIOS install; on BIOS `/boot` must be a FAT partition). See [Supported boot layouts](#supported-boot-layouts) for where the ESP may be mounted.
-7. **Unified kernel images** — Toggle UKI when not using GRUB: adds `systemd-ukify`, adjusts mkinitcpio `linux.preset`, writes `/etc/kernel/cmdline`, and switches bootloader entries to `/EFI/Linux/arch-linux.efi` (see [STATUS.md](STATUS.md)).
+7. **Unified kernel images** — Shown only on UEFI firmware with a bootloader other than GRUB; with GRUB or on BIOS the flag has no effect (a configuration that sets it on a BIOS machine loads with a warning, and the install review shows "Set, not used"). When it applies, it adds `systemd-ukify`, adjusts mkinitcpio `linux.preset`, writes `/etc/kernel/cmdline`, and switches bootloader entries to `/EFI/Linux/arch-linux.efi` (see [STATUS.md](STATUS.md)).
 8. **System** — Hostname, root password, users, sudo.
 9. **Experience mode** — Desktop, Minimal, Server or Xorg. Only the active mode's selections are installed and enabled:
    - **Desktop**: desktop environments and their packages (an environment whose package list was never opened, or that a config names without `desktop_env_packages`, gets the list's defaults), the display (login) manager (installed and enabled), polkit for Hyprland/Sway, graphics drivers.
@@ -116,7 +116,8 @@ Automatic mode and the manual editor always mount the ESP (the manual BOOT parti
 | EFISTUB | UEFI | on | supported | supported |
 | Limine | UEFI | off | supported | refused: `boot():` paths point at the ESP |
 | Limine | UEFI | on | supported | supported |
-| Limine | BIOS | off | supported when `/boot` is a FAT partition (plus a BIOS_BOOT partition on GPT); refused otherwise (Limine's BIOS stage reads only FAT), which includes the best-effort layout, whose `/boot` is on the root | refused: `boot():` paths point at the `/efi` partition; mount it at `/boot` or choose GRUB |
-| Limine | BIOS | on | refused: Limine cannot boot UKIs (EFI executables) from BIOS | refused |
+| Limine | BIOS | (not used) | supported when `/boot` is a FAT partition (plus a BIOS_BOOT partition on GPT); refused otherwise (Limine's BIOS stage reads only FAT), which includes the best-effort layout, whose `/boot` is on the root | refused: `boot():` paths point at the `/efi` partition; mount it at `/boot` or choose GRUB |
 
-On BIOS firmware, systemd-boot and EFISTUB are not available: Install switches them to GRUB. Limine's UKI entries use the EFI protocol, so Install refuses UKI with Limine on BIOS. Secure Boot with EFISTUB requires UKI.
+On BIOS firmware, systemd-boot and EFISTUB are not available: Install switches them to GRUB. UKIs are EFI executables, so on BIOS the UKI flag has no effect and Limine gets plain `protocol: linux` entries.
+
+archinstall-rs signs nothing (no bootloader, kernel or UKI), so Install refuses to start while Secure Boot is enforced, for every bootloader; disable Secure Boot in the firmware settings first. Secure Boot is detected again when Install is pressed. Setup Mode (no keys enrolled) and an undetectable state are allowed; the Bootloader info and the install review show the state, and an unknown state carries a warning that enforced Secure Boot would stop the installed system from booting.
