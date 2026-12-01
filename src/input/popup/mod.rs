@@ -11,6 +11,10 @@ pub(crate) fn handle_popup_keys(app: &mut AppState, code: KeyCode) -> bool {
     match code {
         KeyCode::Esc => {
             app.debug_log("popup: close (ESC)");
+            // A cancelled edit must not turn the next created partition into an update.
+            if text::is_manual_partition_popup(app.popup_kind) {
+                app.manual_edit_index = None;
+            }
             app.close_popup();
             return false;
         }

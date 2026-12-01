@@ -64,16 +64,23 @@ fn finalize_manual_partition(app: &mut AppState) {
         Some(mp.to_string())
     };
 
-    // Save partition spec (update if editing, else append)
-    let spec = crate::core::types::DiskPartitionSpec {
-        name: app.disks_selected_device.clone(),
-        role: Some(role.to_string()),
-        fs,
-        start: Some(format!("{start_b}")),
-        size: Some(format!("{final_size}")),
-        mountpoint,
-        ..Default::default()
-    };
+    // An edit starts from the stored spec, so fields this flow does not ask for
+    // (mount_options, flags) survive. Kinds without the encryption step are never
+    // encrypted, so an edit that turns ROOT into SWAP drops the flag instead of keeping a
+    // layout the planner refuses.
+    let mut spec = app.edited_partition().cloned().unwrap_or_default();
+    spec.name = app.disks_selected_device.clone();
+    spec.role = Some(role.to_string());
+    spec.fs = fs;
+    spec.start = Some(format!("{start_b}"));
+    spec.size = Some(format!("{final_size}"));
+    spec.mountpoint = mountpoint;
+    if AppState::manual_kind_offers_encryption(app.manual_create_kind_index) {
+        spec.encrypt = Some(app.manual_create_encrypt);
+    } else {
+        spec.encrypt = None;
+    }
+    app.manual_create_encrypt = false;
     if let Some(edit_idx) = app.manual_edit_index.take() {
         if let Some(existing) = app.disks_partitions.get_mut(edit_idx) {
             *existing = spec;
@@ -87,6 +94,17 @@ fn finalize_manual_partition(app: &mut AppState) {
     // After creation, reset selection and go back to the ManualPartitionTable for the selected device
     app.manual_create_selected_size_bytes = 0;
     app.open_manual_partition_table_for_selected();
+}
+
+/// `(units index, quantity)` for the size popup: the largest of GiB, MiB, KiB and bytes that
+/// expresses `bytes` exactly.
+fn exact_size_units(bytes: u64) -> (usize, u64) {
+    const UNITS: [(usize, u64); 3] = [(3, 1 << 30), (2, 1 << 20), (1, 1 << 10)];
+    UNITS
+        .iter()
+        .find(|(_, mult)| bytes != 0 && bytes.is_multiple_of(*mult))
+        .map(|&(idx, mult)| (idx, bytes / mult))
+        .unwrap_or((0, bytes))
 }
 
 pub(crate) fn handle_enter(app: &mut AppState) -> bool {
@@ -695,23 +713,20 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                             "BIOS_BOOT" => 4,
                             _ => 3,
                         };
-                        // Preload size in GiB
+                        // Preload the size in the largest unit that holds it exactly, so
+                        // confirming unchanged keeps the size (512 MiB is not 0 GiB).
                         if let (Some(start), Some(size)) = (spec.start, spec.size)
                             && let (Ok(st), Ok(sz)) = (start.parse::<u64>(), size.parse::<u64>())
                         {
                             app.manual_create_free_start_bytes = st;
                             app.manual_create_free_end_bytes = st.saturating_add(sz);
                             app.manual_create_selected_size_bytes = sz;
-                            app.custom_input_buffer = format!("{}", sz / (1024 * 1024 * 1024));
+                            let (units, qty) = exact_size_units(sz);
+                            app.manual_create_units_index = units;
+                            app.custom_input_buffer = qty.to_string();
                         }
-                        // Filesystem and mountpoint
-                        if let Some(fs) = spec.fs {
-                            app.manual_create_fs_options = vec![fs.clone()];
-                            app.manual_create_fs_index = 0;
-                        }
-                        if let Some(mp) = spec.mountpoint {
-                            app.manual_create_mountpoint = mp;
-                        }
+                        // The filesystem, encryption and mountpoint steps preselect the
+                        // edited spec's values (`AppState::edited_partition`).
                         app.open_manual_partition_size_units();
                     }
                 } else {
@@ -768,11 +783,10 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
             if let Some(&global_idx) = app.popup_visible_indices.get(app.popup_selected_visible) {
                 app.manual_create_fs_index = global_idx;
                 app.close_popup();
-                // BOOT/ROOT/OTHER mountpoints
-                if app.manual_create_kind_index == 0
-                    || app.manual_create_kind_index == 2
-                    || app.manual_create_kind_index == 3
-                {
+                if AppState::manual_kind_offers_encryption(app.manual_create_kind_index) {
+                    // ROOT/OTHER: encryption first, then the mountpoint.
+                    app.open_manual_partition_encrypt();
+                } else if app.manual_create_kind_index == 0 {
                     app.open_manual_partition_mountpoint();
                 }
                 // If SWAP or BOOT without mountpoint step, finalize
@@ -780,6 +794,13 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                     // finalize directly
                     finalize_manual_partition(app);
                 }
+            }
+        }
+        Some(PopupKind::ManualPartitionEncrypt) => {
+            if let Some(&global_idx) = app.popup_visible_indices.get(app.popup_selected_visible) {
+                app.manual_create_encrypt = global_idx == 1;
+                app.close_popup();
+                app.open_manual_partition_mountpoint();
             }
         }
         Some(PopupKind::ManualPartitionMountpoint) => {
@@ -833,11 +854,11 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
             } else {
                 app.info_message.clear();
                 app.close_popup();
+                // Manual mode encrypts the partitions marked in the partition editor; there is
+                // nothing to pick here.
                 if app.disks_mode_index == 0 {
                     app.disk_encryption_selected_partition =
                         Some("Root partition (automatic)".into());
-                } else {
-                    app.open_disk_encryption_partition_list();
                 }
             }
         }
@@ -1035,6 +1056,167 @@ mod tests {
             msg.contains("/dev/sda") && msg.contains("whole disk") && msg.contains("deleted"),
             "{msg}"
         );
+    }
+
+    /// Enter on the highlighted entry of the open list popup.
+    fn choose_in(app: &mut AppState, kind: PopupKind, visible: usize) {
+        assert_eq!(app.popup_kind, Some(kind), "{:?}", app.popup_items);
+        app.popup_selected_visible = visible;
+        handle_enter(app);
+    }
+
+    /// The manual editor with one created partition and its table row open.
+    fn editor_with(spec: crate::core::types::DiskPartitionSpec) -> AppState {
+        let mut app = AppState::new(true);
+        app.disks_mode_index = 1;
+        app.disks_selected_device = Some("/dev/archinstall-rs-test-disk".into());
+        app.disks_partitions = vec![spec];
+        app.popup_kind = Some(PopupKind::ManualPartitionTable);
+        app.popup_open = true;
+        app.popup_items = vec!["created | x".into()];
+        app.popup_visible_indices = vec![0];
+        app.manual_partition_row_meta = vec![crate::core::types::ManualPartitionRowMeta {
+            kind: "created".into(),
+            spec_index: Some(0),
+            free_start: None,
+            free_end: None,
+        }];
+        app
+    }
+
+    fn srv_spec() -> crate::core::types::DiskPartitionSpec {
+        crate::core::types::DiskPartitionSpec {
+            name: Some("/dev/archinstall-rs-test-disk".into()),
+            role: Some("OTHER".into()),
+            fs: Some("xfs".into()),
+            start: Some((1u64 << 30).to_string()),
+            size: Some((512u64 << 20).to_string()),
+            mountpoint: Some("/srv".into()),
+            mount_options: Some("noatime".into()),
+            flags: vec!["msftdata".into()],
+            encrypt: Some(true),
+        }
+    }
+
+    fn fields(
+        p: &crate::core::types::DiskPartitionSpec,
+    ) -> ([Option<String>; 7], Vec<String>, Option<bool>) {
+        (
+            [
+                p.name.clone(),
+                p.role.clone(),
+                p.fs.clone(),
+                p.start.clone(),
+                p.size.clone(),
+                p.mountpoint.clone(),
+                p.mount_options.clone(),
+            ],
+            p.flags.clone(),
+            p.encrypt,
+        )
+    }
+
+    #[test]
+    fn modifying_a_partition_unchanged_keeps_every_field() {
+        let mut app = editor_with(srv_spec());
+        choose_in(&mut app, PopupKind::ManualPartitionTable, 0);
+        choose_in(&mut app, PopupKind::ManualPartitionEdit, 0);
+        // 512 MiB is offered as 512 MiB, not truncated to 0 GiB.
+        assert_eq!(app.popup_kind, Some(PopupKind::ManualPartitionCreate));
+        assert_eq!(app.manual_create_units_index, 2);
+        assert_eq!(app.custom_input_buffer, "512");
+        handle_enter(&mut app);
+        handle_enter(&mut app);
+        let fs_row = app.popup_selected_visible;
+        assert_eq!(app.popup_items[fs_row], "xfs");
+        choose_in(&mut app, PopupKind::ManualPartitionFilesystem, fs_row);
+        assert_eq!(app.popup_selected_visible, 1, "encryption preselects Yes");
+        choose_in(&mut app, PopupKind::ManualPartitionEncrypt, 1);
+        assert_eq!(app.popup_kind, Some(PopupKind::ManualPartitionMountpoint));
+        assert_eq!(app.custom_input_buffer, "/srv");
+        handle_enter(&mut app);
+        assert_eq!(app.disks_partitions.len(), 1);
+        assert_eq!(fields(&app.disks_partitions[0]), fields(&srv_spec()));
+        assert_eq!(app.manual_edit_index, None);
+    }
+
+    #[test]
+    fn creating_root_and_other_asks_whether_to_encrypt() {
+        for (kind, answer) in [(2, 1), (3, 0)] {
+            let mut app = AppState::new(true);
+            app.disks_mode_index = 1;
+            app.disks_selected_device = Some("/dev/archinstall-rs-test-disk".into());
+            app.open_manual_partition_create(1 << 20, 9 << 30);
+            choose_in(&mut app, PopupKind::ManualPartitionKindSelect, kind);
+            handle_enter(&mut app);
+            handle_enter(&mut app);
+            choose_in(&mut app, PopupKind::ManualPartitionFilesystem, 0);
+            assert_eq!(
+                app.popup_selected_visible, 0,
+                "a new partition defaults to No"
+            );
+            choose_in(&mut app, PopupKind::ManualPartitionEncrypt, answer);
+            app.custom_input_buffer = "/data".into();
+            handle_enter(&mut app);
+            assert_eq!(app.disks_partitions.len(), 1);
+            assert_eq!(
+                app.disks_partitions[0].encrypt,
+                Some(answer == 1),
+                "kind {kind}"
+            );
+        }
+
+        // The ESP goes straight to its mountpoint.
+        let mut app = AppState::new(true);
+        app.disks_selected_device = Some("/dev/archinstall-rs-test-disk".into());
+        app.open_manual_partition_create(1 << 20, 9 << 30);
+        choose_in(&mut app, PopupKind::ManualPartitionKindSelect, 0);
+        handle_enter(&mut app);
+        handle_enter(&mut app);
+        choose_in(&mut app, PopupKind::ManualPartitionFilesystem, 0);
+        assert_eq!(app.popup_kind, Some(PopupKind::ManualPartitionMountpoint));
+    }
+
+    #[test]
+    fn turning_an_encrypted_partition_into_swap_drops_the_flag() {
+        let mut app = editor_with(srv_spec());
+        choose_in(&mut app, PopupKind::ManualPartitionTable, 0);
+        choose_in(&mut app, PopupKind::ManualPartitionEdit, 0);
+        app.manual_create_kind_index = 1;
+        handle_enter(&mut app);
+        handle_enter(&mut app);
+        assert_eq!(app.disks_partitions[0].role.as_deref(), Some("SWAP"));
+        assert_eq!(app.disks_partitions[0].encrypt, None);
+    }
+
+    #[test]
+    fn escape_cancels_an_edit_so_the_next_create_appends() {
+        let mut app = editor_with(srv_spec());
+        choose_in(&mut app, PopupKind::ManualPartitionTable, 0);
+        choose_in(&mut app, PopupKind::ManualPartitionEdit, 0);
+        assert_eq!(app.manual_edit_index, Some(0));
+        crate::input::popup::handle_popup_keys(&mut app, crossterm::event::KeyCode::Esc);
+        assert_eq!(app.manual_edit_index, None);
+    }
+
+    #[test]
+    fn exact_size_units_never_rounds() {
+        use super::exact_size_units;
+        assert_eq!(exact_size_units(8 << 30), (3, 8));
+        assert_eq!(exact_size_units(512 << 20), (2, 512));
+        assert_eq!(exact_size_units(1536 << 10), (1, 1536));
+        assert_eq!(exact_size_units(3 << 10), (1, 3));
+        assert_eq!(exact_size_units(1000), (0, 1000));
+    }
+
+    #[test]
+    fn confirming_the_manual_passphrase_does_not_open_a_partition_picker() {
+        let mut app = AppState::new(true);
+        app.disks_mode_index = 1;
+        submit(&mut app, PopupKind::DiskEncryptionPassword, "pass");
+        submit(&mut app, PopupKind::DiskEncryptionPasswordConfirm, "pass");
+        assert!(!app.popup_open, "{:?}", app.popup_kind);
+        assert_eq!(app.disk_encryption_password_confirm, "pass");
     }
 
     #[test]

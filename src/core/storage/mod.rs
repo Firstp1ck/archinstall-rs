@@ -9,9 +9,33 @@ pub struct StoragePlan {
     pub devices: Vec<PlannedDevice>,
     pub mounts: Vec<PlannedMount>,
     pub mode: StorageMode,
+    /// LUKS volumes the user opened before a pre-mounted install. Kept apart from the
+    /// volumes this plan creates: they are never formatted, opened or closed here, so they
+    /// must not reach [`StoragePlan::luks_mapper_names`] (pre-cleanup closes those).
+    pub existing_luks: Vec<ExistingLuksVolume>,
     /// Layered device stacks for LVM, RAID, or multi-layer encryption setups.
     /// Empty for simple partition-based layouts. Command generation is stubbed (Phase 6).
     pub stacks: Vec<DeviceStack>,
+}
+
+/// An open LUKS volume found under a pre-mounted filesystem.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExistingLuksVolume {
+    /// The device-mapper name (`/dev/mapper/<mapper_name>`), checked against
+    /// [`is_safe_existing_mapper_name`] before it is stored.
+    pub mapper_name: String,
+    /// The partition or disk that holds the LUKS header.
+    pub backing_device: String,
+    /// The mount source as findmnt reported it, without a btrfs `[/subvol]` suffix
+    /// (`/dev/mapper/<name>`, or `/dev/dm-<n>` on some systems).
+    pub mount_source: String,
+}
+
+/// A LUKS volume of the plan, created or pre-existing, as the boot setup needs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LuksVolume {
+    pub mapper_name: String,
+    pub backing_device: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -661,6 +685,7 @@ impl StoragePlan {
              mv /mnt/etc/fstab.archinstall-rs /mnt/etc/fstab"
                 .into(),
         );
+        cmds.extend(self.crypttab_commands());
         cmds
     }
 
@@ -893,28 +918,116 @@ impl StoragePlan {
         cmds
     }
 
+    /// Every LUKS volume the installed system has to unlock: the ones this plan creates
+    /// (with the partition that will hold the header) and the pre-mounted ones.
+    pub fn luks_volumes(&self) -> Vec<LuksVolume> {
+        let mut volumes = Vec::new();
+        for device in &self.devices {
+            for part in &device.partitions {
+                if let Some(enc) = &part.encryption {
+                    volumes.push(LuksVolume {
+                        mapper_name: enc.mapper_name.clone(),
+                        backing_device: Self::partition_path(&device.path, part.number),
+                    });
+                }
+            }
+        }
+        for stack in &self.stacks {
+            let mut current = stack.base.clone();
+            for layer in &stack.layers {
+                if let VolumeLayer::Luks(enc) = layer {
+                    volumes.push(LuksVolume {
+                        mapper_name: enc.mapper_name.clone(),
+                        backing_device: current.clone(),
+                    });
+                }
+                current = match layer {
+                    VolumeLayer::Luks(enc) => format!("/dev/mapper/{}", enc.mapper_name),
+                    VolumeLayer::Lvm(lvm) => format!("/dev/{}/{}", lvm.vg_name, lvm.lv_name),
+                    VolumeLayer::Raid(raid) => format!("/dev/md/{}", raid.name),
+                };
+            }
+        }
+        for vol in &self.existing_luks {
+            volumes.push(LuksVolume {
+                mapper_name: vol.mapper_name.clone(),
+                backing_device: vol.backing_device.clone(),
+            });
+        }
+        volumes
+    }
+
+    /// The LUKS volume a mount source lies on, if any. Sources may carry a btrfs
+    /// `[/subvol]` suffix; pre-mounted sources may also be a `/dev/dm-<n>` path.
+    pub fn luks_volume_for_source(&self, source: &str) -> Option<LuksVolume> {
+        let device = source_device(source);
+        if let Some(vol) = self.existing_luks.iter().find(|v| {
+            v.mount_source == device || format!("/dev/mapper/{}", v.mapper_name) == device
+        }) {
+            return Some(LuksVolume {
+                mapper_name: vol.mapper_name.clone(),
+                backing_device: vol.backing_device.clone(),
+            });
+        }
+        if let Some(vol) = self
+            .luks_volumes()
+            .into_iter()
+            .find(|v| format!("/dev/mapper/{}", v.mapper_name) == device)
+        {
+            return Some(vol);
+        }
+        // A stack whose last layer is not LUKS (LVM on LUKS) still lies inside a LUKS volume.
+        self.stacks.iter().find_map(|s| {
+            if s.final_device_path() != device {
+                return None;
+            }
+            let mut current = s.base.clone();
+            let mut found = None;
+            for layer in &s.layers {
+                if let VolumeLayer::Luks(enc) = layer
+                    && found.is_none()
+                {
+                    found = Some(LuksVolume {
+                        mapper_name: enc.mapper_name.clone(),
+                        backing_device: current.clone(),
+                    });
+                }
+                current = match layer {
+                    VolumeLayer::Luks(enc) => format!("/dev/mapper/{}", enc.mapper_name),
+                    VolumeLayer::Lvm(lvm) => format!("/dev/{}/{}", lvm.vg_name, lvm.lv_name),
+                    VolumeLayer::Raid(raid) => format!("/dev/md/{}", raid.name),
+                };
+            }
+            found
+        })
+    }
+
+    fn mount_at(&self, target: &str) -> Option<&PlannedMount> {
+        self.mounts
+            .iter()
+            .find(|m| m.target == target && !m.is_swap)
+    }
+
+    /// The LUKS volume holding the installed system's `/`, if it is encrypted.
+    pub fn root_luks_volume(&self) -> Option<LuksVolume> {
+        self.mount_at("/mnt")
+            .and_then(|m| self.luks_volume_for_source(&m.source))
+    }
+
+    /// Whether `/` lies on LUKS. The initramfs encryption hook and the kernel unlock options
+    /// follow this, not whether any volume is encrypted: other volumes are unlocked by the
+    /// installed system through `/etc/crypttab` after the root is mounted.
+    pub fn root_encrypted(&self) -> bool {
+        self.root_luks_volume().is_some()
+    }
+
     /// Whether `/boot` lies on a LUKS volume of this plan: the volume mounted at `/mnt/boot`,
     /// or the root's when nothing is mounted there (Best-effort on BIOS has no ESP). A boot
     /// loader then has to unlock the volume itself before it can read its own files.
     pub fn boot_dir_encrypted(&self) -> bool {
-        let mount = |target: &str| {
-            self.mounts
-                .iter()
-                .find(|m| m.target == target && !m.is_swap)
-        };
-        let Some(source) = mount("/mnt/boot")
-            .or_else(|| mount("/mnt"))
-            .map(|m| &m.source)
-        else {
-            return false;
-        };
-        self.luks_mapper_names()
-            .iter()
-            .any(|name| *source == format!("/dev/mapper/{name}"))
-            || self.stacks.iter().any(|s| {
-                s.final_device_path() == *source
-                    && s.layers.iter().any(|l| matches!(l, VolumeLayer::Luks(_)))
-            })
+        self.mount_at("/mnt/boot")
+            .or_else(|| self.mount_at("/mnt"))
+            .is_some_and(|m| self.luks_volume_for_source(&m.source).is_some())
     }
 
     pub fn has_encryption(&self) -> bool {
@@ -925,6 +1038,55 @@ impl StoragePlan {
                 .stacks
                 .iter()
                 .any(|s| s.layers.iter().any(|l| matches!(l, VolumeLayer::Luks(_))))
+            || !self.existing_luks.is_empty()
+    }
+
+    /// The LUKS volumes that `/etc/crypttab` must unlock: every volume a filesystem or swap of
+    /// the plan lies on, except the root's (the initramfs unlocks that one from the kernel
+    /// options). One entry per volume, even when several btrfs subvolumes share it.
+    pub fn crypttab_volumes(&self) -> Vec<LuksVolume> {
+        let root = self.root_luks_volume().map(|v| v.mapper_name);
+        let mut out: Vec<LuksVolume> = Vec::new();
+        for mount in &self.mounts {
+            let Some(vol) = self.luks_volume_for_source(&mount.source) else {
+                continue;
+            };
+            if Some(&vol.mapper_name) == root.as_ref()
+                || out.iter().any(|v| v.mapper_name == vol.mapper_name)
+            {
+                continue;
+            }
+            out.push(vol);
+        }
+        out
+    }
+
+    /// Writes `/mnt/etc/crypttab` for [`Self::crypttab_volumes`]; empty when there are none.
+    ///
+    /// The file is built in a temporary file with mode 0600 and renamed over the old one, so
+    /// a retried install never lists a volume twice. Each entry takes the LUKS UUID of the
+    /// backing device and fails the install when it cannot be read: an entry without a UUID
+    /// would stop the installed system at boot. No keyfile: the passphrase is asked at boot.
+    pub fn crypttab_commands(&self) -> Vec<String> {
+        let volumes = self.crypttab_volumes();
+        if volumes.is_empty() {
+            return Vec::new();
+        }
+        let mut script = String::from(
+            "tmp=/mnt/etc/crypttab.archinstall-rs; rm -f \"$tmp\"; \
+             (umask 077 && : > \"$tmp\") || exit 1",
+        );
+        for vol in volumes {
+            let dev = shell_quote(&vol.backing_device);
+            let mapper = shell_quote(&vol.mapper_name);
+            script.push_str(&format!(
+                "; uuid=$(cryptsetup luksUUID {dev}); \
+                 [ -n \"$uuid\" ] || {{ echo \"ERROR: no LUKS UUID for {dev}\" >&2; exit 1; }}; \
+                 printf '%s UUID=%s none luks\\n' {mapper} \"$uuid\" >> \"$tmp\" || exit 1"
+            ));
+        }
+        script.push_str("; chmod 0600 \"$tmp\" && mv -f \"$tmp\" /mnt/etc/crypttab");
+        vec![script]
     }
 }
 
@@ -944,6 +1106,75 @@ pub(crate) fn filesystem_tools_package(fstype: &str) -> Option<&'static str> {
     })
 }
 
+/// The mountpoint as the installed system sees it: a leading `/`, no empty or `.` components
+/// and no trailing `/` (`home//` gives `/home`). `None` for a `..` component, which would let
+/// `/x/../boot` pass a check for `/boot` and still mount there.
+pub fn normalize_mountpoint(mountpoint: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for part in mountpoint.trim().split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            other => parts.push(other),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
+/// Longest mapper name accepted; device-mapper names are limited to 127 bytes.
+const MAX_MAPPER_NAME_LEN: usize = 127;
+
+/// The device-mapper name of a LUKS volume this installer creates for `mountpoint`
+/// (already normalised): `cryptroot` for `/`, else `crypt-` and the path with `/` as `-`
+/// (`/var/log` gives `crypt-var-log`). Bytes outside `[A-Za-z0-9_-]` become `_`, because the
+/// name is used unquoted in kernel options and `/etc/crypttab`.
+pub fn luks_mapper_name_for(mountpoint: &str) -> Result<String, String> {
+    if mountpoint == "/" {
+        return Ok("cryptroot".into());
+    }
+    let path: String = mountpoint
+        .trim_matches('/')
+        .chars()
+        .map(|c| match c {
+            '/' => '-',
+            c if c.is_ascii_alphanumeric() || c == '_' || c == '-' => c,
+            _ => '_',
+        })
+        .collect();
+    if path.is_empty() {
+        return Err(format!(
+            "no LUKS mapper name can be derived from {mountpoint:?}"
+        ));
+    }
+    let name = format!("crypt-{path}");
+    if name.len() > MAX_MAPPER_NAME_LEN {
+        return Err(format!(
+            "the LUKS mapper name for {mountpoint} would be longer than {MAX_MAPPER_NAME_LEN} \
+             bytes; use a shorter mountpoint"
+        ));
+    }
+    Ok(name)
+}
+
+/// Whether a pre-existing mapper name can be written unquoted into kernel options and
+/// `/etc/crypttab`: `[A-Za-z0-9_.-]+`, not starting with `-` or `.`, at most 127 bytes.
+pub fn is_safe_existing_mapper_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_MAPPER_NAME_LEN
+        && !name.starts_with(['-', '.'])
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+/// Mountpoints whose filesystem must not be a LUKS volume of its own. The boot loader or
+/// firmware reads `/boot` and `/efi` before anything is unlocked (an encrypted `/boot` is
+/// supported only as part of the root, see `boot_layout_error`); `/usr` and `/etc` are needed
+/// before `/etc/crypttab` can be processed.
+pub(crate) fn mountpoint_refuses_own_luks(mountpoint: &str) -> bool {
+    matches!(mountpoint, "/boot" | "/efi" | "/usr" | "/etc")
+}
+
 pub(crate) fn spec_size_is_byte_length(size: &str) -> bool {
     let s = size.trim();
     !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
@@ -954,7 +1185,7 @@ fn shell_quote(s: &str) -> String {
 }
 
 /// A btrfs source as findmnt prints it carries the subvolume: `/dev/vda2[/@]`.
-fn source_device(source: &str) -> &str {
+pub(crate) fn source_device(source: &str) -> &str {
     source.split('[').next().unwrap_or(source)
 }
 
@@ -1147,6 +1378,7 @@ mod tests {
             devices: Vec::new(),
             mounts,
             mode: StorageMode::PreMounted,
+            existing_luks: Vec::new(),
             stacks: Vec::new(),
         }
     }

@@ -19,7 +19,9 @@ pub struct SysConfigService;
 impl SysConfigService {
     pub fn build_plan(state: &AppState, storage_plan: &StoragePlan) -> SysConfigPlan {
         let mut cmds: Vec<InstallCmd> = Vec::new();
-        let encrypted = storage_plan.has_encryption();
+        // Only an encrypted root needs the initramfs hook and kernel unlock options; other
+        // volumes are unlocked from /etc/crypttab once the root is mounted.
+        let encrypted = storage_plan.root_encrypted();
         let uki = state.uki_applies();
         let boot_options_script =
             BootloaderService::boot_options_script(encrypted, &storage_plan.root_subvolume());

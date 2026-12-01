@@ -131,6 +131,35 @@ fn target_swapoff_cmd(target: &str) -> String {
     )
 }
 
+/// Close a LUKS mapping left over from an earlier run, but only when the target disk backs
+/// it: a mapping of the same name on another disk belongs to the user (the precheck refuses
+/// that case, and this guard keeps a later change in the open state from closing it).
+fn stale_mapper_close_cmd(target: &str, mapper: &str) -> String {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    format!(
+        "if lsblk -nrpo PATH -- {target} | grep -qxF {path}; then \
+         cryptsetup close {mapper} 2>/dev/null || true; fi",
+        target = quote(target),
+        path = quote(&format!("/dev/mapper/{mapper}")),
+        mapper = quote(mapper),
+    )
+}
+
+/// Planned mapper names that already exist in `/dev/mapper` without being part of the
+/// target's block tree, as `"/dev/mapper/<name>"`.
+fn foreign_planned_mappers(
+    planned: &[String],
+    existing: &[String],
+    tree: &[String],
+) -> Vec<String> {
+    planned
+        .iter()
+        .filter(|name| existing.iter().any(|e| e == *name))
+        .map(|name| format!("/dev/mapper/{name}"))
+        .filter(|path| !tree.iter().any(|p| p == path))
+        .collect()
+}
+
 impl AppState {
     pub fn start_install(&mut self) {
         // Prevent starting a second install while one is already running
@@ -669,11 +698,8 @@ impl AppState {
                 InstallCmd::shell(target_swapoff_cmd(target)),
                 InstallCmd::shell("umount -R /mnt 2>/dev/null || true"),
             ];
-            // Close any stale LUKS mappings from a previous installer run
             for mapper in storage_plan.luks_mapper_names() {
-                cleanup_cmds.push(InstallCmd::shell(format!(
-                    "cryptsetup close {mapper} 2>/dev/null || true"
-                )));
+                cleanup_cmds.push(InstallCmd::shell(stale_mapper_close_cmd(target, &mapper)));
             }
             cleanup_cmds.push(InstallCmd::shell("udevadm settle || true"));
             sections.push(("Pre-cleanup".into(), cleanup_cmds));
@@ -820,7 +846,16 @@ impl AppState {
             };
             Ok(other_mounts_under_mnt(&listing, &tree.paths))
         });
+        let taken_mappers = tree
+            .as_ref()
+            .map(|tree| self.foreign_planned_mappers(&tree.paths))
+            .unwrap_or_default();
         match (tree, under_mnt) {
+            (Ok(_), Ok(_)) if !taken_mappers.is_empty() => Some(format!(
+                "{} already exists and is not on {dev}. The install would open its LUKS \
+                 volume under that name; close it first (cryptsetup close).",
+                taken_mappers.join(", ")
+            )),
             (Ok(tree), Ok(_)) if !tree.foreign.is_empty() => Some(format!(
                 "Device {dev} is in use: {}. Unmount it before installing.",
                 tree.foreign.join(", ")
@@ -839,6 +874,23 @@ impl AppState {
                 ))
             }
         }
+    }
+
+    /// See [`foreign_planned_mappers`]. A plan that does not compile has no mappers to
+    /// check; the install gate reports its errors.
+    fn foreign_planned_mappers(&self, tree_paths: &[String]) -> Vec<String> {
+        let planned = StoragePlanner::compile(self)
+            .map(|plan| plan.luks_mapper_names())
+            .unwrap_or_default();
+        let existing = match &self.existing_mappers_override {
+            Some(names) => names.clone(),
+            None => planned
+                .iter()
+                .filter(|name| std::fs::symlink_metadata(format!("/dev/mapper/{name}")).is_ok())
+                .cloned()
+                .collect(),
+        };
+        foreign_planned_mappers(&planned, &existing, tree_paths)
     }
 
     pub(crate) fn is_uefi(&self) -> bool {
@@ -1703,6 +1755,90 @@ mod tests {
         assert!(!cmd.contains("swapoff -a"), "{cmd}");
     }
 
+    #[test]
+    fn start_install_refuses_a_planned_mapper_name_taken_by_another_disk() {
+        let mut state = ready_auto_state();
+        state.disk_encryption_type_index = 1;
+        state.disk_encryption_password = "pw".into();
+        state.disk_encryption_password_confirm = "pw".into();
+        state.existing_mappers_override = Some(vec!["cryptroot".into()]);
+        state.start_install();
+        assert_eq!(state.popup_kind, Some(crate::core::types::PopupKind::Info));
+        let popup = state.popup_items.join("\n");
+        assert!(
+            popup.contains("/dev/mapper/cryptroot already exists and is not on"),
+            "{popup}"
+        );
+        assert!(!state.install_running);
+    }
+
+    #[test]
+    fn start_install_accepts_a_planned_mapper_left_on_the_target() {
+        let mut state = ready_auto_state();
+        state.disk_encryption_type_index = 1;
+        state.disk_encryption_password = "pw".into();
+        state.disk_encryption_password_confirm = "pw".into();
+        state.existing_mappers_override = Some(vec!["cryptroot".into()]);
+        state.target_lsblk_override = Some(lsblk_tree(
+            r#"[{"name": "x2", "path": "/dev/archinstall-rs-test-disk2", "mountpoints": [null],
+                 "children": [{"name": "cryptroot", "path": "/dev/mapper/cryptroot",
+                               "mountpoints": ["/mnt"]}]}]"#,
+        ));
+        state.start_install();
+        // No refusal: the erase confirmation is next.
+        assert_ne!(state.popup_kind, Some(crate::core::types::PopupKind::Info));
+    }
+
+    #[test]
+    fn foreign_planned_mappers_ignores_absent_and_target_backed_names() {
+        let planned = [
+            "cryptroot".to_string(),
+            "crypt-home".into(),
+            "crypt-srv".into(),
+        ];
+        let existing = ["cryptroot".to_string(), "crypt-home".into(), "other".into()];
+        let tree = [
+            "/dev/vda".to_string(),
+            "/dev/vda2".into(),
+            "/dev/mapper/cryptroot".into(),
+        ];
+        assert_eq!(
+            super::foreign_planned_mappers(&planned, &existing, &tree),
+            ["/dev/mapper/crypt-home"]
+        );
+    }
+
+    #[test]
+    fn stale_mapper_close_runs_only_for_mappers_on_the_target() {
+        let dir = std::env::temp_dir().join(format!("archinstall-rs-e4-{}", std::process::id()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = dir.join("closed");
+        let write = |name: &str, body: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write(
+            "lsblk",
+            "printf '/dev/vda\\n/dev/vda2\\n/dev/mapper/cryptroot\\n'",
+        );
+        write("cryptsetup", &format!("echo \"$*\" >> '{}'", log.display()));
+        for mapper in ["cryptroot", "crypt-home"] {
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(super::stale_mapper_close_cmd("/dev/vda", mapper))
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let closed = std::fs::read_to_string(&log).unwrap_or_default();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(closed, "close cryptroot\n");
+    }
+
     fn ready_auto_state() -> AppState {
         let mut state = AppState::new(true);
         state.firmware_uefi_override = Some(true);
@@ -1712,6 +1848,7 @@ mod tests {
         state.mnt_findmnt_override = Some(String::new());
         // The gate detects Secure Boot again; the override keeps it off the host firmware.
         state.secure_boot_override = Some(crate::core::types::SecureBootState::Disabled);
+        state.existing_mappers_override = Some(Vec::new());
         state.experience_mode_index = 1;
         state.hostname_value = "host".into();
         state.root_password = "pw".into();

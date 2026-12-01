@@ -250,6 +250,7 @@ fn no_storage() -> ai::core::storage::StoragePlan {
         mounts: vec![],
         mode: ai::core::storage::StorageMode::Automatic,
         stacks: vec![],
+        existing_luks: vec![],
     }
 }
 

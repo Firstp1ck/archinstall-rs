@@ -102,6 +102,8 @@ pub struct AppState {
     pub manual_create_fs_index: usize,
     pub manual_create_mountpoint: String,
     pub manual_edit_index: Option<usize>,
+    /// Answer of the "Encrypt with LUKS2?" step for the ROOT/OTHER partition being created.
+    pub manual_create_encrypt: bool,
 
     // Manual Partitioning: per-row metadata for the table (selection handling)
     pub manual_partition_row_meta: Vec<crate::core::types::ManualPartitionRowMeta>,
@@ -157,6 +159,9 @@ pub struct AppState {
     /// `findmnt -rn -o SOURCE,TARGET` output used instead of running findmnt in the same check
     /// (tests only; `None` runs findmnt).
     pub mnt_findmnt_override: Option<String>,
+    /// Names present in `/dev/mapper` used instead of looking there when checking whether a
+    /// planned LUKS mapper name is already taken (tests only; `None` looks in `/dev/mapper`).
+    pub existing_mappers_override: Option<Vec<String>>,
     /// Secure Boot state from the last detection (startup and again at the install gate).
     pub secure_boot_detected: SecureBootState,
     /// When `Some`, detection uses this state instead of probing the firmware (tests).
@@ -487,6 +492,7 @@ impl AppState {
             manual_create_fs_index: 0,
             manual_create_mountpoint: String::new(),
             manual_edit_index: None,
+            manual_create_encrypt: false,
 
             manual_partition_row_meta: Vec::new(),
 
@@ -526,6 +532,7 @@ impl AppState {
             firmware_uefi_override: None,
             target_lsblk_override: None,
             mnt_findmnt_override: None,
+            existing_mappers_override: None,
             secure_boot_detected: SecureBootState::Unknown,
             secure_boot_override: None,
 

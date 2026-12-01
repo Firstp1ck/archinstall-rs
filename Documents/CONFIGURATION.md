@@ -55,6 +55,9 @@ mode = "Best-effort partition layout"
 # wipe = true  # saved for older releases; always true (see the [disks].wipe note above)
 
 [disk_encryption]
+# "LUKS" encrypts the root of the Best-effort layout. Manual layouts mark partitions instead
+# (`encrypt = true` on a ROOT or OTHER entry of the saved partition list); pre-mounted mode
+# uses the LUKS volumes you opened. The passphrase is never saved.
 encryption_type = "None"
 
 [swap]

@@ -93,6 +93,7 @@ pub(crate) fn is_manual_partition_popup(kind: Option<PopupKind>) -> bool {
             | Some(PopupKind::ManualPartitionCreate)
             | Some(PopupKind::ManualPartitionKindSelect)
             | Some(PopupKind::ManualPartitionFilesystem)
+            | Some(PopupKind::ManualPartitionEncrypt)
             | Some(PopupKind::ManualPartitionMountpoint)
             | Some(PopupKind::ManualPartitionEdit)
     )

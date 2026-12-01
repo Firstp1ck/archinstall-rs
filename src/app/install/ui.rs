@@ -147,14 +147,16 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
 
     {
         let mut items: Vec<String> = Vec::new();
-        let enc = if app.disk_encryption_type_index == 1 {
-            "LUKS"
+        let encrypted = app.encrypted_partition_labels();
+        if app.disks_mode_index == 2 {
+            items.push("Pre-mounted: LUKS volumes opened by you".into());
+        } else if encrypted.is_empty() {
+            items.push("Type: None".into());
         } else {
-            "None"
-        };
-        items.push(format!("Type: {enc}"));
-        if let Some(p) = &app.disk_encryption_selected_partition {
-            items.push(format!("Partition: {p}"));
+            items.push("Type: LUKS2".into());
+            for label in encrypted {
+                items.push(format!("Partition: {label}"));
+            }
         }
         let diskenc_items = items;
         push_section_lines(&mut sections, "Disk Encryption", &diskenc_items);

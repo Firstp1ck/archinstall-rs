@@ -14,23 +14,38 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
             .add_modifier(Modifier::BOLD),
     ))];
 
-    if !app.disk_encryption_available() {
-        let mode_name = match app.disks_mode_index {
-            1 => "Manual Partitioning",
-            _ => "Pre-mounted configuration",
-        };
-        info_lines.push(Line::from(format!("Disk mode: {mode_name}")));
-        info_lines.push(Line::from(""));
-        info_lines.push(Line::from("Full-disk encryption (LUKS) is only"));
-        info_lines.push(Line::from("available with Best-effort partition layout."));
-        info_lines.push(Line::from(""));
-        if app.disks_mode_index == 1 {
-            info_lines.push(Line::from("In manual mode, you can enable encryption"));
-            info_lines.push(Line::from("per-partition when creating partitions."));
+    let set_label = |value: &str| {
+        if value.is_empty() {
+            "(not set)"
         } else {
-            info_lines.push(Line::from("In pre-mounted mode, set up encryption"));
-            info_lines.push(Line::from("before mounting your filesystems."));
+            "(set)"
         }
+    };
+    if app.disk_encryption_manual_passphrase() {
+        info_lines.push(Line::from("Disk mode: Manual Partitioning"));
+        let encrypted = app.encrypted_partition_labels();
+        if encrypted.is_empty() {
+            info_lines.push(Line::from("No partition is marked for encryption."));
+        } else {
+            info_lines.push(Line::from("Encrypted with LUKS2:"));
+            for label in encrypted {
+                info_lines.push(Line::from(format!("- {label}")));
+            }
+        }
+        info_lines.push(Line::from(format!(
+            "Password: {}",
+            set_label(&app.disk_encryption_password)
+        )));
+        info_lines.push(Line::from(format!(
+            "Confirm: {}",
+            set_label(&app.disk_encryption_password_confirm)
+        )));
+    } else if !app.disk_encryption_available() {
+        info_lines.push(Line::from("Disk mode: Pre-mounted configuration"));
+        info_lines.push(Line::from(""));
+        info_lines.push(Line::from("Open LUKS volumes yourself before mounting"));
+        info_lines.push(Line::from("them at /mnt; the installer writes"));
+        info_lines.push(Line::from("crypttab and boot options for them."));
     } else {
         let enc_type = if app.disk_encryption_type_index == 1 {
             "LUKS"
