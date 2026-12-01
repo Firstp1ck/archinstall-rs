@@ -182,16 +182,14 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
     ];
     push_section_lines(&mut sections, "Bootloader", &boot_items);
 
-    if app.bootloader_index != 1 {
-        let uki_items = vec![
-            (if app.uki_enabled {
-                "Enabled"
-            } else {
-                "Disabled"
-            })
-            .to_string(),
-        ];
-        push_section_lines(&mut sections, "Unified Kernel Images", &uki_items);
+    let mut secure_boot_items = vec![app.secure_boot_status_text().to_string()];
+    if let Some(note) = app.secure_boot_note() {
+        secure_boot_items.push(note.to_string());
+    }
+    push_section_lines(&mut sections, "Secure Boot", &secure_boot_items);
+
+    if let Some(uki) = app.uki_summary() {
+        push_section_lines(&mut sections, "Unified Kernel Images", &vec![uki]);
     }
 
     {
@@ -513,6 +511,7 @@ fn screen_for_section_name(name: &str) -> Option<crate::core::types::InstallClic
         "Disk Encryption" => ICT::Section(Screen::DiskEncryption),
         "Swap" => ICT::Section(Screen::SwapPartition),
         "Bootloader" => ICT::Section(Screen::Bootloader),
+        "Secure Boot" => ICT::Section(Screen::Bootloader),
         "Unified Kernel Images" => ICT::Section(Screen::UnifiedKernelImages),
         "System" => ICT::Section(Screen::Hostname), // maps to first of system-related
         "User Accounts" => ICT::Section(Screen::UserAccount),

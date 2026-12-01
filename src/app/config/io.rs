@@ -771,7 +771,13 @@ impl AppState {
         // Unified Kernel Images
         self.uki_enabled = cfg.unified_kernel_images.enabled;
         self.update_unified_kernel_images_visibility();
-        self.apply_secure_boot_uki_policy();
+        if self.uki_enabled && !self.is_uefi() {
+            self.last_load_warnings.push(
+                "Unified Kernel Images: enabled = true has no effect. UKI applies to UEFI \
+                 firmware only, and this machine boots in BIOS mode."
+                    .into(),
+            );
+        }
 
         // Kernels
         self.selected_kernels = cfg.kernels.selected.into_iter().collect();

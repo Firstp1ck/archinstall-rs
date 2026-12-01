@@ -187,8 +187,9 @@ impl AppState {
     /// skipped when `erase_confirmed`).
     ///
     /// On legacy BIOS an invalid bootloader (systemd-boot, EFISTUB) is switched to GRUB for
-    /// the checks; the switch is kept only on `Proceed` and reverted otherwise. No popup is
-    /// opened and nothing is started.
+    /// the checks; the switch is kept only on `Proceed` and reverted otherwise. Secure Boot is
+    /// detected again (`secure_boot_override` still wins). No popup is opened and nothing is
+    /// started.
     pub(crate) fn install_gate(&mut self, erase_confirmed: bool) -> InstallGate {
         let original_bootloader_index = self.bootloader_index;
         if !self.is_uefi() && matches!(self.bootloader_index, 0 | 2) {
@@ -199,6 +200,10 @@ impl AppState {
             ));
             self.bootloader_index = 1;
         }
+
+        // Keys can be enrolled from the live system after startup (leaving Setup Mode), so
+        // the Secure Boot refusal uses a fresh reading rather than the startup one.
+        self.detect_secure_boot_state();
 
         let needs_nm_switch =
             self.active_profile().requires_network_manager() && self.network_mode_index != 2;
@@ -510,21 +515,8 @@ impl AppState {
                     .into(),
             );
         }
-        // Limine's UKI entries use `protocol: efi`, which Limine cannot chainload from BIOS,
-        // and the UKI presets build no separate initramfs for a `protocol: linux` entry.
-        if self.bootloader_index == 3 && !self.is_uefi() && self.uki_enabled {
-            issues.push(
-                "Limine on BIOS/legacy cannot boot Unified Kernel Images (they are EFI \
-                 executables). Disable Unified Kernel Images, or choose GRUB."
-                    .into(),
-            );
-        }
-        if self.bootloader_index == 2 && self.is_secure_boot_enabled() && !self.uki_enabled {
-            issues.push(
-                "Secure Boot with Efistub (experimental) requires Unified Kernel Images (UKI). \
-                 Enable UKI or disable Secure Boot."
-                    .into(),
-            );
+        if let Some(issue) = self.secure_boot_issue() {
+            issues.push(issue.into());
         }
 
         // The hostname, timezone and package names are written into target files and
@@ -1311,6 +1303,7 @@ mod tests {
         state.firmware_uefi_override = Some(uefi);
         state.bootloader_index = bootloader;
         state.uki_enabled = uki;
+        state.secure_boot_override = Some(crate::core::types::SecureBootState::Disabled);
         let part = |role: &str, fs: &str, start: &str, size: &str, mp: &str| {
             crate::core::types::DiskPartitionSpec {
                 name: Some("/dev/sda".into()),
@@ -1481,25 +1474,16 @@ mod tests {
     }
 
     #[test]
-    fn limine_on_bios_refuses_uki_and_accepts_plain_kernels() {
-        let bios_uki_issue = |uki: bool| {
-            manual_state_with_esp_at("/boot", 3, uki, false)
+    fn limine_on_bios_accepts_the_uki_flag_because_it_has_no_effect() {
+        // The flag does not apply on BIOS (plain `protocol: linux` entries are installed),
+        // so the former "Limine on BIOS cannot boot UKIs" refusal is gone.
+        for uki in [false, true] {
+            let msg = manual_state_with_esp_at("/boot", 3, uki, false)
                 .validate_install_requirements()
-                .unwrap_or_default()
-                .lines()
-                .find(|l| l.contains("cannot boot Unified Kernel Images"))
-                .map(str::to_string)
-        };
-        let issue = bios_uki_issue(true).expect("Limine BIOS with UKI must be refused");
-        assert!(issue.contains("Disable Unified Kernel Images"), "{issue}");
-        assert_eq!(bios_uki_issue(false), None);
-        let uefi = manual_uefi_state_with_esp_at("/boot", 3, true)
-            .validate_install_requirements()
-            .unwrap_or_default();
-        assert!(
-            !uefi.contains("cannot boot Unified Kernel Images"),
-            "{uefi}"
-        );
+                .unwrap_or_default();
+            assert!(!msg.contains("Unified Kernel Images"), "uki={uki}: {msg}");
+            assert!(!msg.contains("Limine"), "uki={uki}: {msg}");
+        }
     }
 
     #[test]
@@ -1714,6 +1698,8 @@ mod tests {
         state.disks_selected_device = Some("/dev/archinstall-rs-test-disk".into());
         state.target_lsblk_override = Some(lsblk_tree(r#"[]"#));
         state.mnt_findmnt_override = Some(String::new());
+        // The gate detects Secure Boot again; the override keeps it off the host firmware.
+        state.secure_boot_override = Some(crate::core::types::SecureBootState::Disabled);
         state.experience_mode_index = 1;
         state.hostname_value = "host".into();
         state.root_password = "pw".into();

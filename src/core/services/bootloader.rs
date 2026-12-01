@@ -148,13 +148,6 @@ impl BootloaderService {
         }
     }
 
-    /// Returns true when UKI install integration should run (`uki_enabled` and bootloader is not GRUB).
-    ///
-    /// Same rule as UKI TUI visibility (hidden for GRUB).
-    pub(crate) fn uki_requested(state: &AppState) -> bool {
-        state.uki_enabled && state.bootloader_index != 1
-    }
-
     /// `efibootmgr --label` for the first selected kernel (primary entry, not fallback).
     fn efistub_first_primary_label(
         selected_kernels: &std::collections::BTreeSet<String>,
@@ -332,8 +325,7 @@ done"
             format!("arch-chroot /mnt bash -lc '{escaped}'")
         }
         let mut out: Vec<String> = Vec::new();
-        let uki = Self::uki_requested(state)
-            || (state.bootloader_index == 2 && state.is_secure_boot_enabled());
+        let uki = state.uki_applies();
         let ucode = detect_microcode();
 
         if uki {
@@ -461,8 +453,7 @@ HOOK_EOF"
             Self::boot_options_script(encrypted, &storage_plan.root_subvolume());
         // grub-mkconfig's 10_linux adds rootflags=subvol= itself; passing it here would duplicate it.
         let grub_boot_options_script = Self::boot_options_script(encrypted, &Ok(None));
-        let uki = Self::uki_requested(state)
-            || (state.bootloader_index == 2 && state.is_secure_boot_enabled());
+        let uki = state.uki_applies();
         let ucode = detect_microcode();
 
         match state.bootloader_index {

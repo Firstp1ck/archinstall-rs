@@ -31,6 +31,22 @@ pub enum Screen {
     Abort,
 }
 
+/// Firmware Secure Boot state as the installer sees it.
+///
+/// archinstall-rs signs nothing, so only `Enforced` stops an install; BIOS firmware has no
+/// Secure Boot and is always `Disabled`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SecureBootState {
+    /// Secure Boot is on and keys are enrolled: unsigned loaders and kernels are refused.
+    Enforced,
+    /// Secure Boot is off (or the firmware has none).
+    Disabled,
+    /// No keys are enrolled; the firmware boots unsigned images.
+    SetupMode,
+    /// No probe gave an answer.
+    Unknown,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum InstallClickTarget {
     Section(Screen),

@@ -10,9 +10,40 @@ impl AppState {
         self.update_unified_kernel_images_visibility();
     }
 
+    /// Whether a UKI can be used with the current firmware and bootloader: UEFI and a loader
+    /// other than GRUB (systemd-boot, EFISTUB, Limine). A UKI is an EFI executable, so BIOS
+    /// cannot run it, and GRUB here boots plain kernels only.
+    pub fn uki_offered(&self) -> bool {
+        self.is_uefi() && self.bootloader_index != 1
+    }
+
+    /// The one UKI rule: a UKI is built and booted only when it is offered and the flag is
+    /// set. Menu visibility, config load, packages, presets and boot entries all follow it.
+    pub fn uki_applies(&self) -> bool {
+        self.uki_enabled && self.uki_offered()
+    }
+
+    /// Install summary text for UKI; `None` when the flag is off and UKI is not offered.
+    pub fn uki_summary(&self) -> Option<String> {
+        if self.uki_offered() {
+            Some(
+                if self.uki_enabled {
+                    "Enabled"
+                } else {
+                    "Disabled"
+                }
+                .into(),
+            )
+        } else if self.uki_enabled {
+            let why = if self.is_uefi() { "GRUB" } else { "BIOS" };
+            Some(format!("Set, not used ({why})"))
+        } else {
+            None
+        }
+    }
+
     pub fn update_unified_kernel_images_visibility(&mut self) {
-        // Show UKI for all bootloaders except GRUB (index 1)
-        let should_show = self.bootloader_index != 1;
+        let should_show = self.uki_offered();
         let uki_pos = self
             .menu_entries
             .iter()

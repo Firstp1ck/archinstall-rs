@@ -20,7 +20,7 @@ impl SysConfigService {
     pub fn build_plan(state: &AppState, storage_plan: &StoragePlan) -> SysConfigPlan {
         let mut cmds: Vec<InstallCmd> = Vec::new();
         let encrypted = storage_plan.has_encryption();
-        let uki = BootloaderService::uki_requested(state);
+        let uki = state.uki_applies();
         let boot_options_script =
             BootloaderService::boot_options_script(encrypted, &storage_plan.root_subvolume());
 

@@ -859,7 +859,7 @@ pub fn boot_layout_error(state: &AppState, plan: &StoragePlan) -> Option<Validat
     if plan.esp_chroot_mountpoint() != "/efi" {
         return None;
     }
-    let message = match (state.bootloader_index, state.is_uefi(), state.uki_enabled) {
+    let message = match (state.bootloader_index, state.is_uefi(), state.uki_applies()) {
         (0, true, false) | (3, true, false) => format!(
             "{} without UKI requires the ESP mounted at /boot (kernel files must reside on the \
              ESP). Either mount the ESP at /boot, enable Unified Kernel Images, or choose GRUB.",

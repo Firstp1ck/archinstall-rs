@@ -827,28 +827,14 @@ fn bootloader_efistub_luks_uses_shared_cmdline() {
 }
 
 #[test]
-fn secure_boot_efistub_auto_enables_uki_policy() {
+fn secure_boot_override_wins_over_an_earlier_detection() {
+    use ai::core::types::SecureBootState;
     let mut state = make_state();
-    state.bootloader_index = 2; // EFISTUB
-    state.uki_enabled = false;
-    state.secure_boot_override = Some(true);
-    state.apply_secure_boot_uki_policy();
-    assert!(
-        state.uki_enabled,
-        "Secure Boot policy should force UKI for EFISTUB"
-    );
-}
-
-#[test]
-fn secure_boot_override_clears_stale_setup_mode_for_status_text() {
-    let mut state = make_state();
-    state.secure_boot_setup_mode = true;
-    state.secure_boot_override = Some(false);
+    state.firmware_uefi_override = Some(true);
+    state.secure_boot_detected = SecureBootState::SetupMode;
+    state.secure_boot_override = Some(SecureBootState::Disabled);
     state.detect_secure_boot_state();
-    assert!(
-        !state.secure_boot_setup_mode,
-        "override should not leave setup_mode from an earlier detection"
-    );
+    assert_eq!(state.secure_boot_detected, SecureBootState::Disabled);
     assert_eq!(
         state.secure_boot_status_text(),
         "Disabled",
@@ -857,30 +843,38 @@ fn secure_boot_override_clears_stale_setup_mode_for_status_text() {
 }
 
 #[test]
-fn secure_boot_efistub_build_plan_uses_uki_even_if_toggle_was_off() {
-    let mut state = make_state();
-    state.firmware_uefi_override = Some(true);
-    state.disks_selected_device = Some("/dev/sda".into());
-    state.bootloader_index = 2; // EFISTUB
-    state.uki_enabled = false; // simulate stale config before policy
-    state.secure_boot_override = Some(true);
-    let device = "/dev/sda";
-    let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
-        .expect("auto plan should compile");
-    let plan = ai::core::services::bootloader::BootloaderService::build_plan(
-        &state,
-        device,
-        &storage_plan,
-    );
-    let joined = plan.commands.join("\n");
-    assert!(
-        joined.contains("EFI/Linux/arch-linux.efi"),
-        "Secure Boot EFISTUB should use UKI EFI loader path: {joined}"
-    );
-    assert!(
-        !joined.contains("startup.nsh"),
-        "Secure Boot EFISTUB should avoid non-UKI startup.nsh path: {joined}"
-    );
+fn efistub_without_the_uki_flag_is_not_forced_to_uki_by_secure_boot() {
+    // The removed policy turned UKI on for EFISTUB under Secure Boot; enforced Secure Boot is
+    // now refused at the install gate instead, so the plan follows the flag alone.
+    use ai::core::types::SecureBootState;
+    for sb in [
+        SecureBootState::Enforced,
+        SecureBootState::SetupMode,
+        SecureBootState::Unknown,
+    ] {
+        let mut state = make_state();
+        state.firmware_uefi_override = Some(true);
+        state.disks_selected_device = Some("/dev/sda".into());
+        state.bootloader_index = 2; // EFISTUB
+        state.uki_enabled = false;
+        state.secure_boot_override = Some(sb);
+        let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
+            .expect("auto plan should compile");
+        let plan = ai::core::services::bootloader::BootloaderService::build_plan(
+            &state,
+            "/dev/sda",
+            &storage_plan,
+        );
+        let joined = plan.commands.join("\n");
+        assert!(
+            !joined.contains("EFI/Linux/arch-linux.efi"),
+            "{sb:?}: EFISTUB without the flag must not register a UKI: {joined}"
+        );
+        assert!(
+            joined.contains("startup.nsh"),
+            "{sb:?}: EFISTUB without the flag uses the plain kernel path: {joined}"
+        );
+    }
 }
 
 #[test]
@@ -999,6 +993,7 @@ fn bootloader_limine_luks_cmdline() {
 fn uki_pacstrap_includes_systemd_ukify_when_enabled() {
     let mut state = make_state();
     state.disks_selected_device = Some("/dev/sda".into());
+    state.firmware_uefi_override = Some(true); // UKI applies to UEFI only
     state.uki_enabled = true;
     state.bootloader_index = 0; // systemd-boot
     let plan =
@@ -1014,6 +1009,7 @@ fn uki_pacstrap_includes_systemd_ukify_when_enabled() {
 fn uki_pacstrap_omits_systemd_ukify_for_grub() {
     let mut state = make_state();
     state.disks_selected_device = Some("/dev/sda".into());
+    state.firmware_uefi_override = Some(true); // UKI applies to UEFI only
     state.uki_enabled = true;
     state.bootloader_index = 1; // GRUB — UKI not integrated
     let plan =
@@ -1029,6 +1025,7 @@ fn uki_pacstrap_omits_systemd_ukify_for_grub() {
 fn uki_sysconfig_writes_cmdline_and_preset() {
     let mut state = make_state();
     state.disks_selected_device = Some("/dev/sda".into());
+    state.firmware_uefi_override = Some(true); // UKI applies to UEFI only
     state.uki_enabled = true;
     state.bootloader_index = 0;
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
@@ -1057,6 +1054,7 @@ fn uki_sysconfig_writes_cmdline_and_preset() {
 fn uki_sysconfig_runs_mkinitcpio_without_encryption() {
     let mut state = make_state();
     state.disks_selected_device = Some("/dev/sda".into());
+    state.firmware_uefi_override = Some(true); // UKI applies to UEFI only
     state.uki_enabled = true;
     state.bootloader_index = 2; // EFISTUB
     state.disk_encryption_type_index = 0; // none
@@ -1287,6 +1285,7 @@ fn multi_kernel_limine_creates_entries_for_each_kernel() {
 fn multi_kernel_sysconfig_uki_patches_all_presets() {
     let mut state = make_state();
     state.disks_selected_device = Some("/dev/sda".into());
+    state.firmware_uefi_override = Some(true); // UKI applies to UEFI only
     state.uki_enabled = true;
     state.bootloader_index = 0;
     state.selected_kernels.insert("linux-lts".into());
@@ -2463,6 +2462,7 @@ fn efistub_uki_post_hook_copies_the_rebuilt_uki_to_the_removable_media_path() {
     let mut state = make_state(); // UEFI
     state.disks_selected_device = Some("/dev/sda".into());
     state.bootloader_index = 2;
+    state.firmware_uefi_override = Some(true); // UKI applies to UEFI only
     state.uki_enabled = true;
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state).unwrap();
     let esp = storage_plan.esp_chroot_mountpoint().to_string();

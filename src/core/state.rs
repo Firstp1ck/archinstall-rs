@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use crate::common::{InstallLogMsg, InstallOutcome};
 use crate::core::types::{
     AdditionalPackage, CustomRepo, DiskPartitionSpec, Focus, InfoReopen, InstallClickTarget,
-    MenuEntry, NetworkInterfaceConfig, PopupKind, Screen, UserAccount,
+    MenuEntry, NetworkInterfaceConfig, PopupKind, Screen, SecureBootState, UserAccount,
 };
 
 pub struct AppState {
@@ -154,14 +154,10 @@ pub struct AppState {
     /// `findmnt -rn -o SOURCE,TARGET` output used instead of running findmnt in the same check
     /// (tests only; `None` runs findmnt).
     pub mnt_findmnt_override: Option<String>,
-    /// Secure Boot status detected at startup (or forced in tests via override).
-    pub secure_boot_enabled: bool,
-    /// True when Secure Boot status was detected confidently.
-    pub secure_boot_known: bool,
-    /// True when the firmware is in UEFI Setup Mode (no keys enrolled).
-    pub secure_boot_setup_mode: bool,
-    /// Optional test override for Secure Boot state.
-    pub secure_boot_override: Option<bool>,
+    /// Secure Boot state from the last detection (startup and again at the install gate).
+    pub secure_boot_detected: SecureBootState,
+    /// When `Some`, detection uses this state instead of probing the firmware (tests).
+    pub secure_boot_override: Option<SecureBootState>,
 
     // Kernels state
     pub kernels_focus_index: usize, // 0: select, 1: Continue
@@ -531,9 +527,7 @@ impl AppState {
             firmware_uefi_override: None,
             target_lsblk_override: None,
             mnt_findmnt_override: None,
-            secure_boot_enabled: false,
-            secure_boot_known: false,
-            secure_boot_setup_mode: false,
+            secure_boot_detected: SecureBootState::Unknown,
             secure_boot_override: None,
 
             kernels_focus_index: 0,

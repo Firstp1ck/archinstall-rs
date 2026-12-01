@@ -14,7 +14,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
         2 => EFISTUB_MENU_LABEL,
         _ => "Limine",
     };
-    let info_lines = vec![
+    let mut info_lines = vec![
         Line::from(Span::styled(
             "Info",
             Style::default()
@@ -24,6 +24,12 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
         Line::from(format!("Bootloader: {bl}")),
         Line::from(format!("Secure Boot: {}", app.secure_boot_status_text())),
     ];
+    if let Some(note) = app.secure_boot_note() {
+        info_lines.push(Line::from(Span::styled(
+            note,
+            Style::default().fg(Color::Yellow),
+        )));
+    }
 
     let mut desc_lines = vec![Line::from(Span::styled(
         "Description",
@@ -42,13 +48,8 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
         )));
     }
     if app.bootloader_index == 2 {
-        let msg = if app.is_secure_boot_enabled() {
-            "Recommendation: Efistub (experimental) should use UKI. Secure Boot is enabled, so UKI is required."
-        } else {
-            "Recommendation: Efistub (experimental) should use UKI for better firmware compatibility. Secure Boot also requires UKI when enabled."
-        };
         desc_lines.push(Line::from(Span::styled(
-            msg,
+            "Recommendation: Efistub (experimental) should use UKI for better firmware compatibility.",
             Style::default().fg(Color::Yellow),
         )));
     }

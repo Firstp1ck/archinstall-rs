@@ -149,7 +149,7 @@ impl SystemService {
             }
             _ => {}
         }
-        if state.uki_enabled && state.bootloader_index != 1 {
+        if state.uki_applies() {
             package_set.insert("systemd-ukify".into());
         }
 
@@ -250,7 +250,7 @@ impl SystemService {
             missing.len(),
             state.is_uefi(),
             state.bootloader_index,
-            state.uki_enabled && state.bootloader_index != 1,
+            state.uki_applies(),
             state.network_mode_index == 2,
             state.audio_index,
             profile.desktop_envs.len(),
