@@ -1,6 +1,6 @@
 //! Pre-mounted LUKS detection (F10) through a scripted [`BlockProbe`].
 
-use super::{BlockProbe, StoragePlanner, boot_layout_error};
+use super::{BlockProbe, StoragePlanner, boot_layout_error, whole_disk_behind};
 use crate::core::state::AppState;
 use crate::core::storage::{ExistingLuksVolume, StoragePlan, ValidationError};
 use std::collections::HashMap;
@@ -365,4 +365,31 @@ fn boot_inside_the_luks_root_needs_grub() {
         crate::core::services::bootloader::BootloaderService::build_plan(&state, "/dev/vda", &p);
     let cmds = grub.commands.join("\n");
     assert!(cmds.contains("GRUB_ENABLE_CRYPTODISK=y"), "{cmds}");
+}
+
+#[test]
+fn the_bios_grub_disk_is_found_through_luks_and_lvm() {
+    let probe = Probe::default()
+        .part("/dev/vda1", "ext4")
+        .luks("cryptroot", "/dev/vdb2", "LUKS2")
+        .raw(
+            "/dev/mapper/vg-root",
+            r#"{"name": "vg-root", "path": "/dev/mapper/vg-root", "type": "lvm", "fstype": "ext4",
+                "children": [
+                  {"name": "p", "path": "/dev/vdc1", "type": "part", "fstype": "LVM2_member",
+                   "children": [{"name": "d", "path": "/dev/vdc", "type": "disk"}]},
+                  {"name": "p", "path": "/dev/vdd1", "type": "part", "fstype": "LVM2_member",
+                   "children": [{"name": "d", "path": "/dev/vdd", "type": "disk"}]}]}"#,
+        );
+    assert_eq!(
+        whole_disk_behind("/dev/vda1", &probe).as_deref(),
+        Some("/dev/vda")
+    );
+    assert_eq!(
+        whole_disk_behind("/dev/mapper/cryptroot", &probe).as_deref(),
+        Some("/dev/vdb")
+    );
+    // Spread over two disks: no single grub-install target.
+    assert_eq!(whole_disk_behind("/dev/mapper/vg-root", &probe), None);
+    assert_eq!(whole_disk_behind("/dev/missing", &probe), None);
 }

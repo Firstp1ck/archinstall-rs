@@ -942,6 +942,31 @@ impl AncestryNode {
     }
 }
 
+/// The one whole disk under `device` (a partition, a LUKS volume, an LVM volume, ...), or
+/// `None` when the probe fails or the device spans several disks. Reads the inverse tree
+/// because `lsblk -d` leaves PKNAME empty for device-mapper nodes.
+pub(crate) fn whole_disk_behind(device: &str, probe: &dyn BlockProbe) -> Option<String> {
+    let json = probe.ancestry(device).ok()?;
+    let parsed: serde_json::Value = serde_json::from_slice(&json).ok()?;
+    let nodes = parsed.get("blockdevices")?.as_array()?;
+    let mut disks = Vec::new();
+    fn walk(node: &AncestryNode, disks: &mut Vec<String>) {
+        if node.kind == "disk" && !node.path.is_empty() && !disks.contains(&node.path) {
+            disks.push(node.path.clone());
+        }
+        for p in &node.parents {
+            walk(p, disks);
+        }
+    }
+    for n in nodes {
+        walk(&AncestryNode::from_json(n), &mut disks);
+    }
+    match disks.as_slice() {
+        [one] => Some(one.clone()),
+        _ => None,
+    }
+}
+
 /// How the device under a pre-mounted filesystem is built: `Ok(None)` for a plain partition
 /// or disk, `Ok(Some(volume))` for one LUKS volume directly on one, and `Err` for anything the
 /// installer cannot set up to boot (LVM, RAID, other device-mapper targets, nested or detached

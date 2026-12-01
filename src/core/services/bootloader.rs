@@ -265,7 +265,8 @@ done"
             .unwrap_or_default()
     }
 
-    /// Walks from the `/mnt` root block source up to a `TYPE=disk` node (handles partitions, LUKS, LVM).
+    /// Walks from the `/mnt` root block source down to its one `TYPE=disk` node (handles
+    /// partitions, LUKS, LVM); `None` when it cannot be resolved or spans several disks.
     pub fn disk_for_block_device_behind_mnt_root() -> Option<String> {
         let out = Command::new("findmnt")
             .args(["-n", "-o", "SOURCE", "--target", "/mnt"])
@@ -275,9 +276,6 @@ done"
             return None;
         }
         let mut src = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if src.is_empty() {
-            return None;
-        }
         if let Some(idx) = src.find('[') {
             src.truncate(idx);
             src = src.trim().to_string();
@@ -285,31 +283,10 @@ done"
         if !src.starts_with("/dev/") {
             return None;
         }
-
-        let mut dev = src;
-        for _ in 0..32 {
-            let out = Command::new("lsblk")
-                .args(["-ndo", "TYPE,PKNAME", &dev])
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let line = String::from_utf8_lossy(&out.stdout);
-            let mut parts = line.split_whitespace();
-            let typ = parts.next()?;
-            let pkname = parts.next().filter(|s| !s.is_empty());
-            if typ == "disk" {
-                return Some(dev);
-            }
-            let parent = pkname?;
-            dev = if parent.starts_with("/dev/") {
-                parent.to_string()
-            } else {
-                format!("/dev/{parent}")
-            };
-        }
-        None
+        crate::core::storage::planner::whole_disk_behind(
+            &src,
+            &crate::core::storage::planner::HostBlockProbe,
+        )
     }
 
     /// What: Builds `arch-chroot` shell commands for Limine on UEFI and/or BIOS.
