@@ -4,16 +4,8 @@ pub(crate) fn move_diskenc_up(app: &mut AppState) {
     if app.current_screen() != Screen::DiskEncryption || app.focus != Focus::Content {
         return;
     }
-    if !app.disk_encryption_available() {
-        app.diskenc_focus_index = 0;
-        return;
-    }
-    let max = if app.disk_encryption_type_index == 1 {
-        5
-    } else {
-        2
-    };
-    if app.diskenc_focus_index == 0 {
+    let max = app.diskenc_row_count();
+    if app.diskenc_focus_index == 0 || app.diskenc_focus_index >= max {
         app.diskenc_focus_index = max - 1;
     } else {
         app.diskenc_focus_index -= 1;
@@ -23,15 +15,7 @@ pub(crate) fn move_diskenc_down(app: &mut AppState) {
     if app.current_screen() != Screen::DiskEncryption || app.focus != Focus::Content {
         return;
     }
-    if !app.disk_encryption_available() {
-        app.diskenc_focus_index = 0;
-        return;
-    }
-    let max = if app.disk_encryption_type_index == 1 {
-        5
-    } else {
-        2
-    };
+    let max = app.diskenc_row_count();
     app.diskenc_focus_index = (app.diskenc_focus_index + 1) % max;
 }
 pub(crate) fn change_diskenc_value(app: &mut AppState, next: bool) {
@@ -58,30 +42,28 @@ pub(crate) fn change_diskenc_value(app: &mut AppState, next: bool) {
 }
 
 pub(crate) fn handle_enter_diskenc(app: &mut AppState) {
+    if app.disk_encryption_manual_passphrase() {
+        match app.diskenc_focus_index {
+            0 => app.open_disk_encryption_password_input(),
+            1 => app.open_disk_encryption_password_confirm_input(),
+            _ => super::common::advance(app),
+        }
+        return;
+    }
     if !app.disk_encryption_available() {
         super::common::advance(app);
         return;
     }
-    let continue_index = if app.disk_encryption_type_index == 1 {
-        4
-    } else {
-        1
-    };
+    let continue_index = app.diskenc_row_count() - 1;
     if app.diskenc_focus_index == 0 {
         app.open_disk_encryption_type_popup();
     } else if app.disk_encryption_type_index == 1 {
         match app.diskenc_focus_index {
             1 => app.open_disk_encryption_password_input(),
             2 => app.open_disk_encryption_password_confirm_input(),
-            3 => {
-                if app.disks_mode_index == 0 {
-                    app.open_info_popup(
-                        "Best-effort mode encrypts the root partition automatically.".into(),
-                    );
-                } else {
-                    app.open_disk_encryption_partition_list();
-                }
-            }
+            3 => app.open_info_popup(
+                "Best-effort mode encrypts the root partition automatically.".into(),
+            ),
             idx if idx == continue_index => super::common::advance(app),
             _ => {}
         }

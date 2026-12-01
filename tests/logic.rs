@@ -12,6 +12,7 @@ fn no_storage() -> ai::core::storage::StoragePlan {
         devices: vec![],
         mounts: vec![],
         mode: ai::core::storage::StorageMode::Automatic,
+        existing_luks: Vec::new(),
         stacks: vec![],
     }
 }
@@ -2355,6 +2356,7 @@ fn pre_mounted_plan(root_subvol: Option<&str>) -> ai::core::storage::StoragePlan
             },
         ],
         mode: StorageMode::PreMounted,
+        existing_luks: Vec::new(),
         stacks: vec![],
     }
 }

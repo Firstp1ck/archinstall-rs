@@ -105,6 +105,8 @@ pub enum PopupKind {
     ManualPartitionCreate,
     ManualPartitionKindSelect,
     ManualPartitionFilesystem,
+    /// "Encrypt with LUKS2?" for ROOT and OTHER partitions (No / Yes).
+    ManualPartitionEncrypt,
     ManualPartitionMountpoint,
     ManualPartitionEdit,
     // Additional Packages: groups

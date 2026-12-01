@@ -23,7 +23,24 @@ impl StoragePlanner {
     pub fn compile_with_boot_notice(
         state: &AppState,
     ) -> Result<(StoragePlan, Option<ValidationError>), Vec<ValidationError>> {
-        match Self::compile_storage(state) {
+        Self::with_boot_notice(state, Self::compile_storage(state))
+    }
+
+    /// [`Self::compile_with_boot_notice`] without the passphrase check, for the Disks screen
+    /// in manual mode: the passphrase for partitions marked for encryption is entered on the
+    /// Disk Encryption screen, which comes after Disks. `compile` and the install gate still
+    /// require it.
+    pub fn compile_layout_with_boot_notice(
+        state: &AppState,
+    ) -> Result<(StoragePlan, Option<ValidationError>), Vec<ValidationError>> {
+        Self::with_boot_notice(state, Self::compile_layout(state))
+    }
+
+    fn with_boot_notice(
+        state: &AppState,
+        compiled: (Option<StoragePlan>, Vec<ValidationError>),
+    ) -> Result<(StoragePlan, Option<ValidationError>), Vec<ValidationError>> {
+        match compiled {
             (Some(plan), errors) if errors.is_empty() => {
                 let notice = boot_layout_error(state, &plan);
                 Ok((plan, notice))
@@ -298,6 +315,7 @@ impl StoragePlanner {
             devices: vec![device],
             mounts,
             mode: StorageMode::Automatic,
+            existing_luks: Vec::new(),
             stacks: vec![],
         })
     }
@@ -320,6 +338,7 @@ impl StoragePlanner {
 
         // Pre-validate each spec before conversion
         let mut pre_errors = Vec::new();
+        let mut mappers: Vec<(String, String)> = Vec::new();
         for (i, spec) in state.disks_partitions.iter().enumerate() {
             if let Some(spec_device) = &spec.name
                 && spec_device != &device_path
@@ -402,6 +421,33 @@ impl StoragePlanner {
                     pre_errors.push(ValidationError {
                         message: format!("{label} ({role_str}): missing mountpoint"),
                     });
+                } else if super::normalize_mountpoint(mp).is_none() {
+                    pre_errors.push(ValidationError {
+                        message: format!(
+                            "{label} ({role_str}): mountpoint {mp:?} contains \"..\"; give the \
+                             path without it"
+                        ),
+                    });
+                }
+            }
+
+            if spec.encrypt.unwrap_or(false) {
+                match manual_luks_mapper(spec, &role) {
+                    Err(message) => pre_errors.push(ValidationError {
+                        message: format!("{label} ({role_str}): {message}"),
+                    }),
+                    Ok(Some(mapper)) => {
+                        if let Some((other, _)) = mappers.iter().find(|(_, m)| *m == mapper) {
+                            pre_errors.push(ValidationError {
+                                message: format!(
+                                    "{other} and {label} would both use the LUKS mapper name \
+                                     {mapper}; give one of them a different mountpoint"
+                                ),
+                            });
+                        }
+                        mappers.push((label.clone(), mapper));
+                    }
+                    Ok(None) => {}
                 }
             }
         }
@@ -508,19 +554,14 @@ impl StoragePlanner {
                 _ => {}
             }
 
-            let encryption = if spec.encrypt.unwrap_or(false) {
-                let mapper = match role {
-                    PartitionRole::Root => "cryptroot",
-                    PartitionRole::Home => "crypthome",
-                    _ => "cryptdev",
-                };
-                Some(EncryptionSpec {
+            // Pre-validation rejected every encrypted spec without a usable mapper name.
+            let encryption = match manual_luks_mapper(spec, &role) {
+                Ok(Some(mapper_name)) if spec.encrypt.unwrap_or(false) => Some(EncryptionSpec {
                     method: EncryptionMethod::Luks2,
-                    mapper_name: mapper.into(),
+                    mapper_name,
                     passphrase: state.disk_encryption_password.clone(),
-                })
-            } else {
-                None
+                }),
+                _ => None,
             };
 
             let is_btrfs_root = role == PartitionRole::Root && fs == "btrfs";
@@ -599,20 +640,11 @@ impl StoragePlanner {
                     mounts.extend(subvol_mounts);
                 }
                 _ => {
-                    let mountpoint = spec.mountpoint.as_deref().unwrap_or(match role {
-                        PartitionRole::Esp => "/boot",
-                        PartitionRole::Root => "/",
-                        PartitionRole::Home => "/home",
-                        PartitionRole::Var => "/var",
-                        _ => "/mnt/unknown",
-                    });
-
+                    let mountpoint = manual_spec_mountpoint(spec, &role);
                     let target = if mountpoint == "/" {
                         "/mnt".into()
-                    } else if mountpoint.starts_with('/') {
-                        format!("/mnt{mountpoint}")
                     } else {
-                        format!("/mnt/{mountpoint}")
+                        format!("/mnt{mountpoint}")
                     };
 
                     let mount_fstype = if fs == "fat32" || fs == "fat16" || fs == "fat12" {
@@ -668,6 +700,7 @@ impl StoragePlanner {
             devices: vec![device],
             mounts,
             mode: StorageMode::Manual,
+            existing_luks: Vec::new(),
             stacks: vec![],
         })
     }
@@ -686,16 +719,17 @@ impl StoragePlanner {
             .filter(|out| out.status.success())
             .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
             .unwrap_or_default();
-        Self::pre_mounted_plan_from(state, findmnt.as_deref(), &swapon)
+        Self::pre_mounted_plan_from(state, findmnt.as_deref(), &swapon, &HostBlockProbe)
     }
 
     /// The pre-mounted plan from `findmnt -J -R --target /mnt` output (`None` when findmnt
-    /// failed) and `swapon --raw --noheadings` output; separate from the probes so tests can
-    /// feed real tool output.
+    /// failed), `swapon --raw --noheadings` output and the block-device probes in `probe`;
+    /// separate from the probes so tests can feed real tool output.
     pub(crate) fn pre_mounted_plan_from(
         state: &AppState,
         findmnt_json: Option<&[u8]>,
         swapon: &str,
+        probe: &dyn BlockProbe,
     ) -> Result<StoragePlan, Vec<ValidationError>> {
         let mut mounts = Vec::new();
         let Some(findmnt_json) = findmnt_json else {
@@ -711,8 +745,13 @@ impl StoragePlanner {
             collect_findmnt_mounts(filesystems, &mut mounts);
         }
 
+        let mut swap_files = Vec::new();
         for line in swapon.lines() {
-            if let Some(device) = line.split_whitespace().next() {
+            let mut cols = line.split_whitespace();
+            if let Some(device) = cols.next() {
+                if cols.next() == Some("file") {
+                    swap_files.push(device.to_string());
+                }
                 mounts.push(PlannedMount {
                     source: device.to_string(),
                     target: String::new(),
@@ -756,6 +795,8 @@ impl StoragePlanner {
             });
         }
 
+        let existing_luks = pre_mounted_luks_volumes(&mounts, &swap_files, probe, &mut errors);
+
         if !errors.is_empty() {
             return Err(errors);
         }
@@ -778,9 +819,346 @@ impl StoragePlanner {
             devices: vec![],
             mounts,
             mode: StorageMode::PreMounted,
+            existing_luks,
             stacks: vec![],
         })
     }
+}
+
+/// Block-device probes the pre-mounted planner needs; tests feed recorded tool output.
+pub(crate) trait BlockProbe {
+    /// `lsblk -J -s -o NAME,PATH,TYPE,FSTYPE -- <device>`: the device and, as its
+    /// `children`, the devices it is built on.
+    fn ancestry(&self, device: &str) -> Result<Vec<u8>, String>;
+    /// `cryptsetup status <mapper>` output.
+    fn crypt_status(&self, mapper: &str) -> Result<String, String>;
+}
+
+/// The live system's `lsblk` and `cryptsetup`; read-only queries.
+pub(crate) struct HostBlockProbe;
+
+impl BlockProbe for HostBlockProbe {
+    fn ancestry(&self, device: &str) -> Result<Vec<u8>, String> {
+        run_probe(
+            "lsblk",
+            &["-J", "-s", "-o", "NAME,PATH,TYPE,FSTYPE", "--", device],
+        )
+    }
+
+    fn crypt_status(&self, mapper: &str) -> Result<String, String> {
+        run_probe("cryptsetup", &["status", "--", mapper])
+            .map(|out| String::from_utf8_lossy(&out).into_owned())
+    }
+}
+
+fn run_probe(program: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|e| format!("{program}: {e}"))?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(format!(
+            "{program} {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// One node of `lsblk -J -s` output.
+struct AncestryNode {
+    name: String,
+    path: String,
+    kind: String,
+    fstype: String,
+    parents: Vec<AncestryNode>,
+}
+
+impl AncestryNode {
+    fn from_json(v: &serde_json::Value) -> Self {
+        let text = |key: &str| {
+            v.get(key)
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        AncestryNode {
+            name: text("name"),
+            path: text("path"),
+            kind: text("type"),
+            fstype: text("fstype"),
+            parents: v
+                .get("children")
+                .and_then(|c| c.as_array())
+                .map(|c| c.iter().map(Self::from_json).collect())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// A plain disk, or a partition directly on a disk.
+    fn is_plain(&self) -> bool {
+        match self.kind.as_str() {
+            "disk" => self.parents.is_empty(),
+            "part" => {
+                self.parents.len() == 1
+                    && self.parents[0].kind == "disk"
+                    && self.parents[0].parents.is_empty()
+            }
+            _ => false,
+        }
+    }
+
+    /// What makes this tree unsupported, for the refusal message.
+    fn unsupported_layer(&self) -> String {
+        let mut kinds = Vec::new();
+        fn walk(node: &AncestryNode, kinds: &mut Vec<String>) {
+            kinds.push(node.kind.clone());
+            for p in &node.parents {
+                walk(p, kinds);
+            }
+        }
+        walk(self, &mut kinds);
+        let crypts = kinds.iter().filter(|k| *k == "crypt").count();
+        if kinds.iter().any(|k| k == "lvm") {
+            "LVM".into()
+        } else if kinds.iter().any(|k| k.starts_with("raid") || k == "linear") {
+            "software RAID".into()
+        } else if kinds.iter().any(|k| k == "mpath") {
+            "multipath".into()
+        } else if crypts > 1 {
+            "nested encryption".into()
+        } else if self.parents.len() > 1 || self.parents.iter().any(|p| p.parents.len() > 1) {
+            "a device built on several devices".into()
+        } else {
+            let other = kinds
+                .iter()
+                .find(|k| !matches!(k.as_str(), "disk" | "part" | "crypt"))
+                .cloned()
+                .unwrap_or_else(|| self.kind.clone());
+            format!("a {other:?} device")
+        }
+    }
+}
+
+/// How the device under a pre-mounted filesystem is built: `Ok(None)` for a plain partition
+/// or disk, `Ok(Some(volume))` for one LUKS volume directly on one, and `Err` for anything the
+/// installer cannot set up to boot (LVM, RAID, other device-mapper targets, nested or detached
+/// header encryption) or could not inspect. Every probe failure refuses: an unknown stack
+/// installed as if it were plain would leave a system that cannot mount its root.
+fn classify_pre_mounted_device(
+    device: &str,
+    probe: &dyn BlockProbe,
+) -> Result<Option<ExistingLuksVolume>, String> {
+    let json = probe
+        .ancestry(device)
+        .map_err(|e| format!("could not read how {device} is built ({e})"))?;
+    let parsed: serde_json::Value = serde_json::from_slice(&json)
+        .map_err(|e| format!("could not read how {device} is built (lsblk output: {e})"))?;
+    let nodes = parsed
+        .get("blockdevices")
+        .and_then(|v| v.as_array())
+        .filter(|a| a.len() == 1)
+        .ok_or_else(|| format!("could not read how {device} is built (lsblk listed no device)"))?;
+    let top = AncestryNode::from_json(&nodes[0]);
+    if top.is_plain() {
+        return Ok(None);
+    }
+    let unsupported = || {
+        format!(
+            "{device} is on {}, which pre-mounted installs do not support (only a plain \
+             partition or disk, or one LUKS volume directly on one)",
+            top.unsupported_layer()
+        )
+    };
+    if top.kind != "crypt" || top.parents.len() != 1 || !top.parents[0].is_plain() {
+        return Err(unsupported());
+    }
+    let backing = &top.parents[0];
+    let mapper = top.name.clone();
+    if !is_safe_existing_mapper_name(&mapper) {
+        return Err(format!(
+            "{device} is the LUKS volume {mapper:?}, whose name is not usable in kernel options \
+             and /etc/crypttab; reopen it under a name of letters, digits, '_', '.' and '-' \
+             that does not start with '-' or '.'"
+        ));
+    }
+    let status = probe
+        .crypt_status(&mapper)
+        .map_err(|e| format!("could not inspect the encrypted volume {mapper} ({e})"))?;
+    let field = |key: &str| {
+        status.lines().find_map(|l| {
+            let (k, v) = l.trim().split_once(':')?;
+            (k.trim() == key).then(|| v.trim().to_string())
+        })
+    };
+    let kind = field("type").unwrap_or_default();
+    if kind != "LUKS1" && kind != "LUKS2" {
+        return Err(format!(
+            "{device} is the encrypted volume {mapper} of type {:?}; only LUKS1 and LUKS2 \
+             volumes can be unlocked at boot",
+            if kind.is_empty() {
+                "unknown"
+            } else {
+                kind.as_str()
+            }
+        ));
+    }
+    // A detached header leaves no LUKS signature on the backing device, and the boot-time
+    // unlock (kernel options, crypttab) has no way to find the header.
+    if field("header").is_some() || backing.fstype != "crypto_LUKS" {
+        return Err(format!(
+            "the LUKS volume {mapper} under {device} uses a detached header, which the \
+             installed system cannot unlock at boot"
+        ));
+    }
+    if field("device").as_deref() != Some(backing.path.as_str()) {
+        return Err(format!(
+            "could not confirm the device under the LUKS volume {mapper}: lsblk names {}, \
+             cryptsetup names {}",
+            backing.path,
+            field("device").unwrap_or_else(|| "nothing".into())
+        ));
+    }
+    Ok(Some(ExistingLuksVolume {
+        mapper_name: mapper,
+        backing_device: backing.path.clone(),
+        mount_source: device.to_string(),
+    }))
+}
+
+/// The LUKS volumes under the pre-mounted filesystems and swap, adding a refusal to `errors`
+/// for every mount the installed system could not unlock or boot from. Swap files and
+/// pseudo filesystems (no `/dev/` source) have no block ancestry and are skipped.
+fn pre_mounted_luks_volumes(
+    mounts: &[PlannedMount],
+    swap_files: &[String],
+    probe: &dyn BlockProbe,
+    errors: &mut Vec<ValidationError>,
+) -> Vec<ExistingLuksVolume> {
+    let mut error = |message: String| errors.push(ValidationError { message });
+    let mut classified: Vec<(&PlannedMount, Option<ExistingLuksVolume>)> = Vec::new();
+    for mount in mounts {
+        let device = super::source_device(&mount.source);
+        if !device.starts_with("/dev/") || swap_files.iter().any(|f| f == device) {
+            continue;
+        }
+        match classify_pre_mounted_device(device, probe) {
+            Ok(vol) => classified.push((mount, vol)),
+            Err(message) => error(format!(
+                "{}: {message}",
+                if mount.is_swap {
+                    "swap".to_string()
+                } else {
+                    mount_label(&mount.target)
+                }
+            )),
+        }
+    }
+    let root_mapper = classified
+        .iter()
+        .find(|(m, _)| m.target == "/mnt" && !m.is_swap)
+        .and_then(|(_, v)| v.as_ref().map(|v| v.mapper_name.clone()));
+    let mut volumes: Vec<ExistingLuksVolume> = Vec::new();
+    for (mount, vol) in classified {
+        let Some(vol) = vol else { continue };
+        let at = mount_label(&mount.target);
+        if mount.is_swap {
+            error(format!(
+                "swap on {} lies on the LUKS volume {}; encrypted swap is not supported. Turn \
+                 that swap off before installing.",
+                mount.source, vol.mapper_name
+            ));
+            continue;
+        }
+        if mount.fstype == "vfat" && (mount.target == "/mnt/boot" || mount.target == "/mnt/efi")
+            || mount.target == "/mnt/efi"
+        {
+            error(format!(
+                "{at} lies on the LUKS volume {}; the firmware reads the EFI system partition \
+                 before anything is unlocked, so it must not be encrypted",
+                vol.mapper_name
+            ));
+            continue;
+        }
+        let own_volume = root_mapper.as_deref() != Some(vol.mapper_name.as_str());
+        if own_volume && super::mountpoint_refuses_own_luks(&at) {
+            error(format!(
+                "{at} lies on its own LUKS volume {}; it is needed before encrypted volumes \
+                 other than the root are unlocked. Put it on the root filesystem or leave it \
+                 unencrypted.",
+                vol.mapper_name
+            ));
+            continue;
+        }
+        if !volumes.iter().any(|v| v.mapper_name == vol.mapper_name) {
+            volumes.push(vol);
+        }
+    }
+    volumes
+}
+
+/// `/mnt/home` as `/home`, `/mnt` as `/`.
+fn mount_label(target: &str) -> String {
+    match target.strip_prefix("/mnt") {
+        Some("") | None => "/".into(),
+        Some(rest) => rest.to_string(),
+    }
+}
+
+/// The normalised mountpoint of a manual spec, with the role's default when none is set.
+/// A mountpoint with a `..` component is rejected during pre-validation; it is passed through
+/// unchanged here only so this function stays total.
+fn manual_spec_mountpoint(
+    spec: &crate::core::types::DiskPartitionSpec,
+    role: &PartitionRole,
+) -> String {
+    let raw = spec.mountpoint.as_deref().unwrap_or(match role {
+        PartitionRole::Esp => "/boot",
+        PartitionRole::Root => "/",
+        PartitionRole::Home => "/home",
+        PartitionRole::Var => "/var",
+        _ => "/mnt/unknown",
+    });
+    super::normalize_mountpoint(raw).unwrap_or_else(|| raw.to_string())
+}
+
+/// The mapper name an encrypted manual spec gets, `Ok(None)` when it is not encrypted, or why
+/// it cannot be encrypted: the ESP, BIOS boot and swap partitions never are (swap encryption
+/// is not supported), nor a partition at `/boot`, `/efi`, `/usr` or `/etc`. Configurations are
+/// checked here as well as the editor, which offers the choice only for ROOT and OTHER.
+fn manual_luks_mapper(
+    spec: &crate::core::types::DiskPartitionSpec,
+    role: &PartitionRole,
+) -> Result<Option<String>, String> {
+    if !spec.encrypt.unwrap_or(false) {
+        return Ok(None);
+    }
+    match role {
+        PartitionRole::Esp => {
+            return Err(
+                "the boot (EFI system) partition cannot be encrypted: the firmware \
+                        reads it before anything is unlocked"
+                    .into(),
+            );
+        }
+        PartitionRole::BiosBoot => {
+            return Err("the BIOS boot partition cannot be encrypted".into());
+        }
+        PartitionRole::Swap => {
+            return Err("encrypted swap is not supported; turn encryption off for it".into());
+        }
+        _ => {}
+    }
+    let mountpoint = manual_spec_mountpoint(spec, role);
+    if super::mountpoint_refuses_own_luks(&mountpoint) {
+        return Err(format!(
+            "a partition mounted at {mountpoint} cannot be encrypted on its own (it is needed \
+             before encrypted volumes are unlocked); turn encryption off for it"
+        ));
+    }
+    super::luks_mapper_name_for(&mountpoint).map(Some)
 }
 
 /// Recursively collect mount entries from findmnt JSON output into PlannedMount list.
@@ -853,14 +1231,36 @@ pub fn luks_requested(state: &AppState) -> bool {
 /// these through `compile`; the Disks screen shows them as a notice
 /// (`compile_with_boot_notice`).
 pub fn boot_layout_error(state: &AppState, plan: &StoragePlan) -> Option<ValidationError> {
+    // The ESP and Limine rules name a concrete fix for the chosen loader, so they win over
+    // the generic encrypted-/boot rule when both apply.
+    loader_layout_error(state, plan)
+        .or_else(|| encrypted_boot_error(state, plan))
+        .map(|message| ValidationError { message })
+}
+
+/// Only GRUB unlocks LUKS itself (cryptodisk), so a `/boot` inside an encrypted volume needs
+/// it. On BIOS the install gate switches systemd-boot and EFISTUB to GRUB, so only Limine is
+/// left to refuse there.
+fn encrypted_boot_error(state: &AppState, plan: &StoragePlan) -> Option<String> {
+    let loader_switched_to_grub = !state.is_uefi() && matches!(state.bootloader_index, 0 | 2);
+    (plan.boot_dir_encrypted() && state.bootloader_index != 1 && !loader_switched_to_grub).then(
+        || {
+            "/boot lies inside an encrypted volume, and only GRUB can unlock it before loading \
+             the kernel. Choose GRUB, or mount an unencrypted partition at /boot."
+                .into()
+        },
+    )
+}
+
+fn loader_layout_error(state: &AppState, plan: &StoragePlan) -> Option<String> {
     if state.bootloader_index == 3 && !state.is_uefi() {
-        return limine_bios_layout_error(plan).map(|message| ValidationError { message });
+        return limine_bios_layout_error(plan);
     }
     if plan.esp_chroot_mountpoint() != "/efi" {
         return None;
     }
-    let message = match (state.bootloader_index, state.is_uefi(), state.uki_enabled) {
-        (0, true, false) | (3, true, false) => format!(
+    match (state.bootloader_index, state.is_uefi(), state.uki_enabled) {
+        (0, true, false) | (3, true, false) => Some(format!(
             "{} without UKI requires the ESP mounted at /boot (kernel files must reside on the \
              ESP). Either mount the ESP at /boot, enable Unified Kernel Images, or choose GRUB.",
             if state.bootloader_index == 0 {
@@ -868,14 +1268,15 @@ pub fn boot_layout_error(state: &AppState, plan: &StoragePlan) -> Option<Validat
             } else {
                 "Limine"
             }
-        ),
-        (2, true, false) => "Efistub (experimental) without UKI requires the ESP mounted at /boot \
+        )),
+        (2, true, false) => Some(
+            "Efistub (experimental) without UKI requires the ESP mounted at /boot \
              (kernel files must reside on the ESP). Either mount the ESP at /boot, or enable \
              Unified Kernel Images."
-            .to_string(),
-        _ => return None,
-    };
-    Some(ValidationError { message })
+                .to_string(),
+        ),
+        _ => None,
+    }
 }
 
 /// Limine on BIOS loads `limine.conf`, `limine-bios.sys` and the kernels from `/boot`, and
@@ -983,11 +1384,10 @@ pub fn luks_credentials_error(state: &AppState) -> Option<ValidationError> {
     }
     let confirmed = !state.disk_encryption_password.is_empty()
         && state.disk_encryption_password == state.disk_encryption_password_confirm;
-    // The Disk Encryption screen only accepts input in automatic mode, so pointing a
-    // manual-mode user there would send them to a screen they cannot use.
     let message = if state.disks_mode_index == 1 && !confirmed {
-        "Manual partitions marked for encryption need a LUKS passphrase, but manual mode \
-         cannot set one yet. Remove the encrypt flag or use automatic partitioning."
+        "Manual partitions marked for encryption need a LUKS passphrase (one for all of \
+         them). Enter and confirm it on the Disk Encryption screen (configs never store it, \
+         so re-enter it after loading a config)."
     } else if state.disk_encryption_password.is_empty() {
         "LUKS passphrase is not set. Enter and confirm it on the Disk Encryption screen \
          (configs never store it, so re-enter it after loading a config)."
@@ -1150,6 +1550,7 @@ mod tests {
             devices: vec![device],
             mounts,
             mode: StorageMode::Automatic,
+            existing_luks: Vec::new(),
             stacks: vec![],
         }
     }
@@ -1255,6 +1656,7 @@ mod tests {
             devices: vec![device],
             mounts,
             mode: StorageMode::Automatic,
+            existing_luks: Vec::new(),
             stacks: vec![],
         }
     }
@@ -1590,6 +1992,7 @@ mod tests {
                 subvolume: None,
             }],
             mode: StorageMode::Automatic,
+            existing_luks: Vec::new(),
             stacks: vec![],
         };
 
@@ -1654,6 +2057,25 @@ mod tests {
         )
     }
 
+    /// Every device is a partition directly on a disk (`/dev/vdaN` on `/dev/vda`).
+    pub(super) struct PlainDisks;
+
+    impl BlockProbe for PlainDisks {
+        fn ancestry(&self, device: &str) -> Result<Vec<u8>, String> {
+            let disk = device.trim_end_matches(|c: char| c.is_ascii_digit());
+            Ok(format!(
+                r#"{{"blockdevices": [{{"name": "x", "path": "{device}", "type": "part",
+                    "fstype": "ext4", "children": [{{"name": "y", "path": "{disk}",
+                    "type": "disk", "fstype": null}}]}}]}}"#
+            )
+            .into_bytes())
+        }
+
+        fn crypt_status(&self, mapper: &str) -> Result<String, String> {
+            Err(format!("{mapper} is not active"))
+        }
+    }
+
     fn uefi_state() -> crate::core::state::AppState {
         let mut state = crate::core::state::AppState::new(true);
         state.firmware_uefi_override = Some(true);
@@ -1668,6 +2090,7 @@ mod tests {
             &state,
             Some(findmnt_json("ext4").as_bytes()),
             "/dev/vda4 partition 2G 0B -2\n",
+            &PlainDisks,
         )
         .expect("plan");
         let targets: Vec<&str> = plan.mounts.iter().map(|m| m.target.as_str()).collect();
@@ -1681,14 +2104,15 @@ mod tests {
     #[test]
     fn pre_mounted_plan_reports_a_failed_findmnt_and_a_missing_fat_esp() {
         let state = uefi_state();
-        let err = StoragePlanner::pre_mounted_plan_from(&state, None, "").unwrap_err();
+        let err = StoragePlanner::pre_mounted_plan_from(&state, None, "", &PlainDisks).unwrap_err();
         assert!(err[0].message.contains("findmnt failed"), "{err:?}");
 
         let no_fat = r#"{"filesystems": [{"target": "/mnt", "source": "/dev/vda3",
             "fstype": "ext4", "options": "rw", "children": [{"target": "/mnt/boot",
             "source": "/dev/vda1", "fstype": "ext4", "options": "rw"}]}]}"#;
         let err =
-            StoragePlanner::pre_mounted_plan_from(&state, Some(no_fat.as_bytes()), "").unwrap_err();
+            StoragePlanner::pre_mounted_plan_from(&state, Some(no_fat.as_bytes()), "", &PlainDisks)
+                .unwrap_err();
         assert!(
             err.iter().any(|e| e.message.contains("no FAT (vfat) ESP")),
             "{err:?}"
@@ -2544,6 +2968,7 @@ mod tests {
             devices: vec![],
             mounts,
             mode: StorageMode::PreMounted,
+            existing_luks: Vec::new(),
             stacks: vec![],
         }
     }
@@ -3049,6 +3474,7 @@ mod tests {
                 },
             ],
             mode: StorageMode::Manual,
+            existing_luks: Vec::new(),
             stacks: vec![root_stack, home_stack, swap_stack],
         };
 
@@ -3145,6 +3571,7 @@ mod tests {
                 subvolume: None,
             }],
             mode: StorageMode::Manual,
+            existing_luks: Vec::new(),
             stacks: vec![raid_stack],
         };
 
@@ -3377,6 +3804,7 @@ mod tests {
                 subvolume: None,
             }],
             mode: StorageMode::Manual,
+            existing_luks: Vec::new(),
             stacks: vec![
                 DeviceStack {
                     base: "/dev/sda2".into(),
@@ -3424,6 +3852,7 @@ mod tests {
                 subvolume: None,
             }],
             mode: StorageMode::Manual,
+            existing_luks: Vec::new(),
             stacks: vec![DeviceStack {
                 base: "/dev/sda2".into(),
                 layers: vec![VolumeLayer::Luks(EncryptionSpec {
@@ -3807,6 +4236,7 @@ mod tests {
             &uefi_state(),
             Some(findmnt_json("xfs").as_bytes()),
             "/dev/vda4 partition 2G 0B -2\n",
+            &PlainDisks,
         )
         .expect("pre-mounted plan");
         assert_eq!(
@@ -3905,8 +4335,13 @@ mod tests {
             state.firmware_uefi_override = Some(false);
             state.bootloader_index = 3;
             state.swap_enabled = false;
-            let plan = StoragePlanner::pre_mounted_plan_from(&state, Some(json.as_bytes()), "")
-                .expect("pre-mounted plan");
+            let plan = StoragePlanner::pre_mounted_plan_from(
+                &state,
+                Some(json.as_bytes()),
+                "",
+                &PlainDisks,
+            )
+            .expect("pre-mounted plan");
             boot_layout_error(&state, &plan).map(|e| e.message)
         };
         assert_eq!(premounted("vfat"), None);

@@ -120,22 +120,26 @@ impl BootloaderService {
         let need_root_uuid = need_uuid("rootuuid", "$rootdev");
         let need_luks_uuid = need_uuid("luksuuid", "$underlying");
         if encrypted {
+            // The plan says `/` is on LUKS, so a failed lookup must fail the install: the
+            // old fallback to `root=UUID=` wrote options without the unlock, and the system
+            // could not find its root at boot. Some systems report the root as /dev/dm-<n>;
+            // the unlock options need the mapper name.
             format!(
                 "{strip_subvol}; \
+                 case \"$rootdev\" in (/dev/dm-*) \
+                   dmname=$(cat \"/sys/class/block/${{rootdev#/dev/}}/dm/name\" 2>/dev/null || true); \
+                   [ -n \"$dmname\" ] || {{ echo \"archinstall-rs: no device-mapper name for $rootdev\" >&2; exit 1; }}; \
+                   rootdev=\"/dev/mapper/$dmname\";; \
+                 esac; \
                  mapper=$(basename \"$rootdev\"); \
-                 if cryptsetup status \"$mapper\" >/dev/null 2>&1; then \
-                   underlying=$(cryptsetup status \"$mapper\" | awk '/device:/{{print $2}}'); \
-                   luksuuid=$(blkid -s UUID -o value \"$underlying\" || true); \
-                   {need_luks_uuid}; \
-                   if grep -qP '^HOOKS=.*\\bsystemd\\b' /etc/mkinitcpio.conf; then \
-                     echo \"rd.luks.name=$luksuuid=$mapper root=$rootdev rw{rootflags}\"; \
-                   else \
-                     echo \"cryptdevice=UUID=$luksuuid:$mapper root=$rootdev rw{rootflags}\"; \
-                   fi; \
+                 status=$(cryptsetup status \"$mapper\") || {{ echo \"archinstall-rs: $rootdev is not an open LUKS volume, but the root was planned on one\" >&2; exit 1; }}; \
+                 underlying=$(printf '%s\\n' \"$status\" | awk '/device:/{{print $2}}'); \
+                 luksuuid=$(blkid -s UUID -o value \"$underlying\" || true); \
+                 {need_luks_uuid}; \
+                 if grep -qP '^HOOKS=.*\\bsystemd\\b' /etc/mkinitcpio.conf; then \
+                   echo \"rd.luks.name=$luksuuid=$mapper root=$rootdev rw{rootflags}\"; \
                  else \
-                   rootuuid=$(blkid -s UUID -o value \"$rootdev\" || true); \
-                   {need_root_uuid}; \
-                   echo \"root=UUID=$rootuuid rw{rootflags}\"; \
+                   echo \"cryptdevice=UUID=$luksuuid:$mapper root=$rootdev rw{rootflags}\"; \
                  fi"
             )
         } else {
@@ -439,7 +443,8 @@ HOOK_EOF"
         storage_plan: &StoragePlan,
     ) -> BootloaderPlan {
         let mut cmds: Vec<String> = Vec::new();
-        let encrypted = storage_plan.has_encryption();
+        // The root's unlock options; GRUB's cryptodisk follows `boot_dir_encrypted` instead.
+        let encrypted = storage_plan.root_encrypted();
 
         fn chroot_cmd(inner: &str) -> String {
             let escaped = inner.replace("'", "'\\''");
@@ -853,10 +858,10 @@ mod tests {
         );
 
         let luks = BootloaderService::boot_options_script(true, &Ok(Some("@".into())));
-        // rd.luks.name, cryptdevice and the not-actually-encrypted fallback branch.
+        // rd.luks.name and cryptdevice; an encrypted root has no unencrypted fallback (E6).
         assert_eq!(
             luks.matches(" rw rootflags=subvol=@\"").count(),
-            3,
+            2,
             "{luks}"
         );
         assert!(!luks.contains(" rw\""), "{luks}");

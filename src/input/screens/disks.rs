@@ -33,7 +33,9 @@ pub(crate) fn handle_enter_disks(app: &mut AppState) {
         if app.disks_mode_index == 2 {
             app.refresh_pre_mounted_probe_cache();
         }
-        if prev_mode == 0 && app.disks_mode_index != 0 {
+        // The passphrase belongs to the volumes of one mode (the automatic root or the
+        // partitions marked in manual mode), so any mode change clears it.
+        if prev_mode != app.disks_mode_index {
             app.disk_encryption_type_index = 0;
             app.disk_encryption_password.clear();
             app.disk_encryption_password_confirm.clear();
@@ -68,11 +70,11 @@ pub(crate) fn handle_enter_disks(app: &mut AppState) {
             app.open_btrfs_subvolume_preset_popup();
         }
     } else if app.disks_focus_index == DISKS_ROW_CONTINUE {
-        // Validate storage plan before advancing from the Disks screen. Only manual and
-        // pre-mounted modes reach this; neither takes a passphrase on a later screen, so a
-        // credential error belongs here where the encrypt flag can be changed.
+        // Validate the layout before advancing from the Disks screen. Only manual and
+        // pre-mounted modes reach this. The passphrase is not checked here: manual mode sets
+        // it on the Disk Encryption screen, which comes next, and pre-mounted mode needs none.
         if app.disks_mode_index == 1 || app.disks_mode_index == 2 {
-            match StoragePlanner::compile_with_boot_notice(app) {
+            match StoragePlanner::compile_layout_with_boot_notice(app) {
                 Ok((_, notice)) => {
                     super::common::advance(app);
                     if let Some(notice) = notice {
@@ -147,6 +149,7 @@ mod tests {
                 mount("/dev/vda1", target, "vfat"),
             ],
             mode: StorageMode::PreMounted,
+            existing_luks: Vec::new(),
             stacks: vec![],
         }
     }

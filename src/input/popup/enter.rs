@@ -64,16 +64,23 @@ fn finalize_manual_partition(app: &mut AppState) {
         Some(mp.to_string())
     };
 
-    // Save partition spec (update if editing, else append)
-    let spec = crate::core::types::DiskPartitionSpec {
-        name: app.disks_selected_device.clone(),
-        role: Some(role.to_string()),
-        fs,
-        start: Some(format!("{start_b}")),
-        size: Some(format!("{final_size}")),
-        mountpoint,
-        ..Default::default()
-    };
+    // An edit starts from the stored spec, so fields this flow does not ask for
+    // (mount_options, flags) survive. Kinds without the encryption step are never
+    // encrypted, so an edit that turns ROOT into SWAP drops the flag instead of keeping a
+    // layout the planner refuses.
+    let mut spec = app.edited_partition().cloned().unwrap_or_default();
+    spec.name = app.disks_selected_device.clone();
+    spec.role = Some(role.to_string());
+    spec.fs = fs;
+    spec.start = Some(format!("{start_b}"));
+    spec.size = Some(format!("{final_size}"));
+    spec.mountpoint = mountpoint;
+    if AppState::manual_kind_offers_encryption(app.manual_create_kind_index) {
+        spec.encrypt = Some(app.manual_create_encrypt);
+    } else {
+        spec.encrypt = None;
+    }
+    app.manual_create_encrypt = false;
     if let Some(edit_idx) = app.manual_edit_index.take() {
         if let Some(existing) = app.disks_partitions.get_mut(edit_idx) {
             *existing = spec;
@@ -87,6 +94,17 @@ fn finalize_manual_partition(app: &mut AppState) {
     // After creation, reset selection and go back to the ManualPartitionTable for the selected device
     app.manual_create_selected_size_bytes = 0;
     app.open_manual_partition_table_for_selected();
+}
+
+/// `(units index, quantity)` for the size popup: the largest of GiB, MiB, KiB and bytes that
+/// expresses `bytes` exactly.
+fn exact_size_units(bytes: u64) -> (usize, u64) {
+    const UNITS: [(usize, u64); 3] = [(3, 1 << 30), (2, 1 << 20), (1, 1 << 10)];
+    UNITS
+        .iter()
+        .find(|(_, mult)| bytes != 0 && bytes.is_multiple_of(*mult))
+        .map(|&(idx, mult)| (idx, bytes / mult))
+        .unwrap_or((0, bytes))
 }
 
 pub(crate) fn handle_enter(app: &mut AppState) -> bool {
@@ -649,23 +667,20 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                             "BIOS_BOOT" => 4,
                             _ => 3,
                         };
-                        // Preload size in GiB
+                        // Preload the size in the largest unit that holds it exactly, so
+                        // confirming unchanged keeps the size (512 MiB is not 0 GiB).
                         if let (Some(start), Some(size)) = (spec.start, spec.size)
                             && let (Ok(st), Ok(sz)) = (start.parse::<u64>(), size.parse::<u64>())
                         {
                             app.manual_create_free_start_bytes = st;
                             app.manual_create_free_end_bytes = st.saturating_add(sz);
                             app.manual_create_selected_size_bytes = sz;
-                            app.custom_input_buffer = format!("{}", sz / (1024 * 1024 * 1024));
+                            let (units, qty) = exact_size_units(sz);
+                            app.manual_create_units_index = units;
+                            app.custom_input_buffer = qty.to_string();
                         }
-                        // Filesystem and mountpoint
-                        if let Some(fs) = spec.fs {
-                            app.manual_create_fs_options = vec![fs.clone()];
-                            app.manual_create_fs_index = 0;
-                        }
-                        if let Some(mp) = spec.mountpoint {
-                            app.manual_create_mountpoint = mp;
-                        }
+                        // The filesystem, encryption and mountpoint steps preselect the
+                        // edited spec's values (`AppState::edited_partition`).
                         app.open_manual_partition_size_units();
                     }
                 } else {
@@ -722,11 +737,10 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
             if let Some(&global_idx) = app.popup_visible_indices.get(app.popup_selected_visible) {
                 app.manual_create_fs_index = global_idx;
                 app.close_popup();
-                // BOOT/ROOT/OTHER mountpoints
-                if app.manual_create_kind_index == 0
-                    || app.manual_create_kind_index == 2
-                    || app.manual_create_kind_index == 3
-                {
+                if AppState::manual_kind_offers_encryption(app.manual_create_kind_index) {
+                    // ROOT/OTHER: encryption first, then the mountpoint.
+                    app.open_manual_partition_encrypt();
+                } else if app.manual_create_kind_index == 0 {
                     app.open_manual_partition_mountpoint();
                 }
                 // If SWAP or BOOT without mountpoint step, finalize
@@ -734,6 +748,13 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                     // finalize directly
                     finalize_manual_partition(app);
                 }
+            }
+        }
+        Some(PopupKind::ManualPartitionEncrypt) => {
+            if let Some(&global_idx) = app.popup_visible_indices.get(app.popup_selected_visible) {
+                app.manual_create_encrypt = global_idx == 1;
+                app.close_popup();
+                app.open_manual_partition_mountpoint();
             }
         }
         Some(PopupKind::ManualPartitionMountpoint) => {
@@ -787,11 +808,11 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
             } else {
                 app.info_message.clear();
                 app.close_popup();
+                // Manual mode encrypts the partitions marked in the partition editor; there is
+                // nothing to pick here.
                 if app.disks_mode_index == 0 {
                     app.disk_encryption_selected_partition =
                         Some("Root partition (automatic)".into());
-                } else {
-                    app.open_disk_encryption_partition_list();
                 }
             }
         }

@@ -17,6 +17,60 @@ impl AppState {
         self.disks_mode_index == 0
     }
 
+    /// Manual mode: the screen takes the one passphrase for the partitions marked
+    /// "Encrypt with LUKS2?" in the partition editor.
+    pub(crate) fn disk_encryption_manual_passphrase(&self) -> bool {
+        self.disks_mode_index == 1
+    }
+
+    /// Focusable rows of the Disk Encryption screen, `[ Continue ]` last.
+    /// Best-effort: type (+ password, confirm, partition with LUKS); manual: password,
+    /// confirm; pre-mounted: nothing to set.
+    pub(crate) fn diskenc_row_count(&self) -> usize {
+        if self.disk_encryption_manual_passphrase() {
+            3
+        } else if !self.disk_encryption_available() {
+            1
+        } else if self.disk_encryption_type_index == 1 {
+            5
+        } else {
+            2
+        }
+    }
+
+    /// What will be encrypted, for the summary and info panels: the automatic root, or each
+    /// manual partition marked for encryption as `<mountpoint> (<mapper>)`. Empty when
+    /// nothing is encrypted. Pre-mounted volumes are the user's own and listed by the
+    /// pre-mounted probe instead.
+    pub(crate) fn encrypted_partition_labels(&self) -> Vec<String> {
+        match self.disks_mode_index {
+            0 if self.disk_encryption_type_index == 1 => {
+                vec!["Root partition (automatic, cryptroot)".into()]
+            }
+            1 => self
+                .disks_partitions
+                .iter()
+                .filter(|spec| spec.encrypt.unwrap_or(false))
+                .filter(|spec| match (&spec.name, &self.disks_selected_device) {
+                    (Some(spec_device), Some(selected)) => spec_device == selected,
+                    _ => true,
+                })
+                .map(|spec| {
+                    let mp = spec
+                        .mountpoint
+                        .as_deref()
+                        .and_then(crate::core::storage::normalize_mountpoint)
+                        .unwrap_or_else(|| "?".into());
+                    match crate::core::storage::luks_mapper_name_for(&mp) {
+                        Ok(mapper) => format!("{mp} ({mapper})"),
+                        Err(_) => mp,
+                    }
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn open_disk_encryption_type_popup(&mut self) {
         self.popup_kind = Some(super::PopupKind::DiskEncryptionType);
         self.popup_items = vec!["None".into(), "LUKS".into()];
@@ -112,37 +166,23 @@ pub fn draw_disk_encryption(frame: &mut ratatui::Frame, app: &mut AppState, area
 
     let mut lines: Vec<Line> = vec![Line::from(title), Line::from("")];
 
-    if !app.disk_encryption_available() {
-        let mode_name = match app.disks_mode_index {
-            1 => "Manual Partitioning",
-            _ => "Pre-mounted configuration",
-        };
+    if app.disk_encryption_manual_passphrase() {
+        draw_manual_passphrase(frame, app, area, lines);
+        return;
+    }
 
+    if !app.disk_encryption_available() {
         let notice_style = Style::default().fg(Color::DarkGray);
         lines.push(Line::from(Span::styled(
-            format!("Disk encryption is not available for {mode_name}."),
+            "Pre-mounted configuration: nothing to set here.",
             notice_style,
         )));
         lines.push(Line::from(""));
-        if app.disks_mode_index == 1 {
-            lines.push(Line::from(Span::styled(
-                "For manual partitioning, set encryption per-partition",
-                notice_style,
-            )));
-            lines.push(Line::from(Span::styled(
-                "when creating partitions in the Disk Partitioning screen.",
-                notice_style,
-            )));
-        } else {
-            lines.push(Line::from(Span::styled(
-                "For pre-mounted mode, configure encryption before",
-                notice_style,
-            )));
-            lines.push(Line::from(Span::styled(
-                "mounting your filesystems at /mnt.",
-                notice_style,
-            )));
-        }
+        lines.push(Line::from(Span::styled(
+            "Open LUKS volumes before mounting them at /mnt; the installed system asks for \
+             their passphrase at boot.",
+            notice_style,
+        )));
 
         lines.push(Line::from(""));
         let continue_style =
@@ -371,6 +411,81 @@ pub fn draw_disk_encryption(frame: &mut ratatui::Frame, app: &mut AppState, area
                     _ => " Desicion Menu ",
                 }),
         )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(content, area);
+}
+
+/// Manual mode: passphrase and confirmation for every partition marked for encryption.
+fn draw_manual_passphrase(
+    frame: &mut ratatui::Frame,
+    app: &AppState,
+    area: Rect,
+    mut lines: Vec<Line<'static>>,
+) {
+    let focused = matches!(app.focus, super::Focus::Content);
+    let row_style = |idx: usize| {
+        if focused && app.diskenc_focus_index == idx {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        }
+    };
+    let bullet = |idx: usize| {
+        if app.diskenc_focus_index == idx {
+            "▶ "
+        } else {
+            "  "
+        }
+    };
+    let notice_style = Style::default().fg(Color::DarkGray);
+
+    let marked = app.encrypted_partition_labels();
+    if marked.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No partition is marked for encryption. Mark ROOT or OTHER partitions with \
+             \"Encrypt with LUKS2?\" in the Disk Partitioning editor.",
+            notice_style,
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "Encrypted with LUKS2 (one passphrase for all, asked at boot):",
+            notice_style,
+        )));
+        for label in marked {
+            lines.push(Line::from(Span::styled(
+                format!("  - {label}"),
+                notice_style,
+            )));
+        }
+    }
+    lines.push(Line::from(""));
+
+    for (idx, label, value) in [
+        (0, "Password: ", &app.disk_encryption_password),
+        (
+            1,
+            "Confirm Password: ",
+            &app.disk_encryption_password_confirm,
+        ),
+    ] {
+        let style = row_style(idx);
+        lines.push(Line::from(vec![
+            Span::styled(bullet(idx), style),
+            Span::styled(label, style),
+            Span::styled("*".repeat(value.chars().count()), style),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled("[ Continue ]", row_style(2))));
+
+    let content = Paragraph::new(lines)
+        .block(Block::default().borders(Borders::ALL).title(if focused {
+            " Desicion Menu (focused) "
+        } else {
+            " Desicion Menu "
+        }))
         .wrap(Wrap { trim: false });
     frame.render_widget(content, area);
 }
