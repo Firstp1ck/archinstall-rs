@@ -1,18 +1,20 @@
 //! Boot rules: the one UKI compatibility rule (F18) and the enforced Secure Boot refusal (F19).
-//! Every state here is set through `firmware_uefi_override` and `secure_boot_override`, so the
-//! results do not depend on the host's firmware.
+//! Every state here is set through `firmware_uefi_override` and `secure_boot_override`, or the
+//! scripted firmware in `secure_boot::fake`, so the results do not depend on the host's firmware.
 
 use super::flow::InstallGate;
 use crate::app::AppState;
+use crate::app::secure_boot::fake::{self, FakeFirmware};
 use crate::app::secure_boot::{
-    SECURE_BOOT_ENFORCED_ISSUE, parse_bootctl_secure_boot, parse_mokutil_secure_boot,
+    BOOTCTL_STATUS, EfivarsDir, MOKUTIL_SB_STATE, SECURE_BOOT_ENFORCED_ISSUE, SETUP_MODE_EFIVAR,
+    efivar_bool, parse_bootctl_secure_boot, parse_mokutil_secure_boot, probe_firmware,
     state_from_efivars,
 };
 use crate::core::services::bootloader::BootloaderService;
 use crate::core::services::sysconfig::SysConfigService;
 use crate::core::services::system::SystemService;
 use crate::core::storage::planner::StoragePlanner;
-use crate::core::types::{Focus, Screen, SecureBootState};
+use crate::core::types::{Focus, PopupKind, Screen, SecureBootState};
 
 const LOADERS: [(usize, &str); 4] = [
     (0, "systemd-boot"),
@@ -78,11 +80,69 @@ fn the_gate_refuses_only_enforced_secure_boot_for_every_loader() {
 
 #[test]
 fn the_gate_detects_secure_boot_again_before_validation() {
-    let mut state = ready_state(true, 0, SecureBootState::Disabled);
-    // A stale startup reading; the gate replaces it with a fresh detection.
-    state.secure_boot_detected = SecureBootState::Unknown;
-    assert_eq!(state.install_gate(true), InstallGate::Proceed);
-    assert_eq!(state.secure_boot_detected, SecureBootState::Disabled);
+    // Keys enrolled after startup: the startup reading is stale and only a fresh probe sees
+    // Enforced. The fake answers only detection; `secure_boot_state()` never consults it.
+    for stale in [SecureBootState::Disabled, SecureBootState::SetupMode] {
+        let mut state = ready_state(true, 0, stale);
+        state.secure_boot_override = None;
+        state.secure_boot_detected = stale;
+        fake::install(FakeFirmware::with_efivars(1, 0));
+        let gate = state.install_gate(true);
+        fake::take();
+        let InstallGate::Blocked(msg) = gate else {
+            panic!("stale {stale:?}: expected a refusal, got {gate:?}");
+        };
+        assert!(msg.contains(SECURE_BOOT_ENFORCED_ISSUE), "{msg}");
+        assert_eq!(state.secure_boot_detected, SecureBootState::Enforced);
+    }
+}
+
+#[test]
+fn enforced_secure_boot_is_refused_before_the_network_manager_switch_is_offered() {
+    let desktop = |sb| {
+        let mut state = ready_state(true, 0, sb);
+        state.experience_mode_index = 0;
+        state.selected_desktop_envs = ["KDE Plasma".to_string()].into_iter().collect();
+        state.network_mode_index = 0;
+        assert!(state.active_profile().requires_network_manager());
+        state
+    };
+    let mut state = desktop(SecureBootState::Enforced);
+    let gate = state.install_gate(true);
+    assert!(
+        matches!(&gate, InstallGate::Blocked(msg) if msg.contains(SECURE_BOOT_ENFORCED_ISSUE)),
+        "{gate:?}"
+    );
+    state.start_install();
+    assert_eq!(state.popup_kind, Some(PopupKind::Info));
+    assert!(
+        state
+            .popup_items
+            .join("\n")
+            .contains("Secure Boot is enforced"),
+        "{:?}",
+        state.popup_items
+    );
+    assert_eq!(state.network_mode_index, 0, "the network mode is unchanged");
+
+    // Without Secure Boot the switch is still offered first.
+    let mut state = desktop(SecureBootState::Disabled);
+    assert_eq!(state.install_gate(true), InstallGate::NeedsNetworkManager);
+}
+
+#[test]
+fn detection_and_the_effective_state_agree_on_bios() {
+    for sb in STATES {
+        let mut state = ready_state(false, 1, sb);
+        state.secure_boot_detected = SecureBootState::Unknown;
+        state.detect_secure_boot_state();
+        assert_eq!(
+            state.secure_boot_detected,
+            SecureBootState::Disabled,
+            "{sb:?}"
+        );
+        assert_eq!(state.secure_boot_detected, state.secure_boot_state());
+    }
 }
 
 #[test]
@@ -111,7 +171,8 @@ fn status_text_and_notes_for_each_state() {
     };
     let (enforced, note) = text(SecureBootState::Enforced);
     assert!(enforced.starts_with("Enforced"), "{enforced}");
-    assert_eq!(note, Some(SECURE_BOOT_ENFORCED_ISSUE));
+    assert!(enforced.contains("install refused"), "{enforced}");
+    assert_eq!(note, Some("Disable it in the firmware settings."));
     assert_eq!(text(SecureBootState::Disabled), ("Disabled", None));
     let (setup, note) = text(SecureBootState::SetupMode);
     assert!(setup.starts_with("Setup Mode"), "{setup}");
@@ -139,6 +200,80 @@ fn setup_mode_wins_over_the_secure_boot_variable() {
         Some(SecureBootState::Disabled)
     );
     assert_eq!(state_from_efivars(None, None), None);
+}
+
+#[test]
+fn efivars_with_one_variable_missing() {
+    // A readable SecureBoot=1 without SetupMode fails closed.
+    assert_eq!(
+        state_from_efivars(Some(true), None),
+        Some(SecureBootState::Enforced)
+    );
+    assert_eq!(
+        state_from_efivars(None, Some(true)),
+        Some(SecureBootState::SetupMode)
+    );
+    assert_eq!(state_from_efivars(None, Some(false)), None);
+}
+
+#[test]
+fn only_a_five_byte_zero_or_one_efivar_is_a_boolean() {
+    assert_eq!(efivar_bool(&[6, 0, 0, 0, 1]), Some(true));
+    assert_eq!(efivar_bool(&[6, 0, 0, 0, 0]), Some(false));
+    assert_eq!(efivar_bool(&[6, 0, 0, 0]), None, "truncated");
+    assert_eq!(efivar_bool(&[]), None, "empty");
+    assert_eq!(efivar_bool(&[6, 0, 0, 0, 1, 0]), None, "oversized");
+    assert_eq!(efivar_bool(&[6, 0, 0, 0, 2]), None, "value 2");
+
+    // A malformed SecureBoot variable falls through to bootctl instead of reading Disabled.
+    let mut fw = FakeFirmware::with_efivars(2, 0).with_output(
+        "bootctl",
+        "Secure Boot: enabled (user)\n",
+        true,
+    );
+    fw.efivars.insert(SETUP_MODE_EFIVAR, vec![6, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        probe_firmware(&mut fw, false, &mut Vec::new()),
+        (SecureBootState::Enforced, "bootctl")
+    );
+}
+
+#[test]
+fn bootctl_output_counts_when_bootctl_exits_non_zero() {
+    // `bootctl status` exits 1 on a live ISO without a mounted ESP but still prints the
+    // firmware section.
+    let stdout = "System:\n      Firmware: UEFI 2.70\n   Secure Boot: enabled (user)\n\
+                  Couldn't find EFI system partition.\n";
+    let mut state = AppState::new(true);
+    state.firmware_uefi_override = Some(true);
+    fake::install(FakeFirmware::default().with_output("bootctl", stdout, false));
+    state.detect_secure_boot_state();
+    let fw = fake::take();
+    assert_eq!(state.secure_boot_detected, SecureBootState::Enforced);
+    assert_eq!(fw.ran, vec![BOOTCTL_STATUS]);
+
+    // mokutil likewise, after bootctl gave no Secure Boot line.
+    let mut fw = FakeFirmware::default()
+        .with_output("bootctl", "Couldn't find EFI system partition.\n", false)
+        .with_output("mokutil", "SecureBoot enabled\n", false);
+    assert_eq!(
+        probe_firmware(&mut fw, false, &mut Vec::new()),
+        (SecureBootState::Enforced, "mokutil")
+    );
+    assert_eq!(fw.ran, vec![BOOTCTL_STATUS, MOKUTIL_SB_STATE]);
+}
+
+#[test]
+fn probe_commands_run_in_the_c_locale() {
+    let mut fw = FakeFirmware::default();
+    assert_eq!(
+        probe_firmware(&mut fw, false, &mut Vec::new()),
+        (SecureBootState::Unknown, "no probe answered")
+    );
+    assert_eq!(fw.ran.len(), 2);
+    for cmd in &fw.ran {
+        assert!(cmd.env.contains(&("LC_ALL", "C")), "{cmd:?}");
+    }
 }
 
 #[test]
@@ -180,13 +315,49 @@ fn bootctl_and_mokutil_output_is_classified() {
 }
 
 #[test]
-fn dry_run_detection_does_not_mount_efivarfs() {
-    use crate::app::secure_boot::EFIVARFS_MOUNT_ATTEMPTS;
-    let mut state = AppState::new(true);
-    state.firmware_uefi_override = Some(true);
-    EFIVARFS_MOUNT_ATTEMPTS.with(|n| n.set(0));
-    state.detect_secure_boot_state();
-    assert_eq!(EFIVARFS_MOUNT_ATTEMPTS.with(|n| n.get()), 0);
+fn only_a_real_install_mounts_an_empty_efivars_directory() {
+    let detect = |dry_run: bool, dir: EfivarsDir| {
+        let mut state = AppState::new(dry_run);
+        state.firmware_uefi_override = Some(true);
+        let mut fw = FakeFirmware::with_efivars(0, 0);
+        fw.dir = dir;
+        fake::install(fw);
+        state.detect_secure_boot_state();
+        assert_eq!(state.secure_boot_detected, SecureBootState::Disabled);
+        fake::take().mount_attempts
+    };
+    assert_eq!(detect(true, EfivarsDir::Empty), 0, "dry-run never mounts");
+    assert_eq!(detect(false, EfivarsDir::Empty), 1);
+    assert_eq!(detect(false, EfivarsDir::Unreadable("EACCES".into())), 1);
+    assert_eq!(detect(false, EfivarsDir::Populated), 0);
+    assert_eq!(detect(false, EfivarsDir::Missing), 0);
+}
+
+#[test]
+fn a_failed_efivarfs_mount_is_logged_and_detection_continues() {
+    let mut fw = FakeFirmware::default().with_output("bootctl", "Secure Boot: disabled\n", false);
+    fw.dir = EfivarsDir::Empty;
+    fw.mount_result = Err("mount exited with 32: permission denied".into());
+    let mut log = Vec::new();
+    assert_eq!(
+        probe_firmware(&mut fw, true, &mut log),
+        (SecureBootState::Disabled, "bootctl")
+    );
+    assert!(
+        log.iter()
+            .any(|l| l.contains("mounting efivarfs failed") && l.contains("permission denied")),
+        "{log:?}"
+    );
+
+    let mut fw = FakeFirmware::default();
+    fw.dir = EfivarsDir::Unreadable("Permission denied (os error 13)".into());
+    let mut log = Vec::new();
+    probe_firmware(&mut fw, true, &mut log);
+    assert!(
+        log.iter()
+            .any(|l| l.contains("cannot list") && l.contains("os error 13")),
+        "{log:?}"
+    );
 }
 
 // F18: the one UKI rule.
@@ -386,7 +557,104 @@ fn the_review_lists_secure_boot_and_an_unused_uki_flag() {
     let text = review_text(&mut state);
     assert!(text.contains("Secure Boot"), "{text}");
     assert!(text.contains("Unknown"), "{text}");
-    assert!(text.contains("could not be detected"), "{text}");
+    assert!(text.contains("If enforced,"), "{text}");
+}
+
+/// The review's click targets and the header text on their rows, as drawn by the whole app at
+/// `width`x`height`. Targets below the bottom row are left out.
+fn review_targets(
+    state: &mut AppState,
+    width: u16,
+    height: u16,
+) -> Vec<(String, crate::core::types::InstallClickTarget)> {
+    use crate::core::types::InstallClickTarget;
+    state.selected_index = state
+        .menu_entries
+        .iter()
+        .position(|e| e.screen == Screen::Install)
+        .expect("install entry");
+    let backend = ratatui::backend::TestBackend::new(width, height);
+    let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+    terminal
+        .draw(|f| crate::render::draw(f, state))
+        .expect("draw");
+    let buf = terminal.backend().buffer();
+    state
+        .install_click_targets
+        .iter()
+        .filter(|(r, t)| {
+            !matches!(t, InstallClickTarget::InstallButton) && r.y < buf.area.height - 1
+        })
+        .map(|(r, t)| {
+            let text: String = (r.x..r.x + r.width)
+                .map(|x| buf[(x, r.y)].symbol().to_string())
+                .collect();
+            (text.trim().to_string(), *t)
+        })
+        .collect()
+}
+
+/// Section headers the review draws; a narrow column may wrap one, so a row holds a prefix.
+const REVIEW_HEADERS: [&str; 17] = [
+    "Locales",
+    "Mirrors & Repositories",
+    "Disks",
+    "Disk Encryption",
+    "Swap",
+    "Bootloader",
+    "Secure Boot",
+    "Unified Kernel Images",
+    "System",
+    "User Accounts",
+    "Experience Packages",
+    "Experience Mode",
+    "Graphic Drivers",
+    "Kernels",
+    "Network",
+    "Additional Packages",
+    "Experience",
+];
+
+/// Each review click target sits on the row that shows its header, for each Secure Boot
+/// state. At 120x30 the review columns are about 14 cells wide, so the Secure Boot lines
+/// (and most others) wrap.
+#[test]
+fn review_click_targets_land_on_their_headers() {
+    let cases = [
+        (true, SecureBootState::Enforced),
+        (true, SecureBootState::Unknown),
+        (true, SecureBootState::SetupMode),
+        (false, SecureBootState::Disabled),
+    ];
+    for (width, height) in [(120, 30), (120, 40), (160, 40)] {
+        for (uefi, sb) in cases {
+            let mut state = ready_state(uefi, if uefi { 0 } else { 1 }, sb);
+            let targets = review_targets(&mut state, width, height);
+            let size = format!("{width}x{height} {sb:?}");
+            for (text, target) in &targets {
+                assert!(
+                    !text.is_empty() && REVIEW_HEADERS.iter().any(|h| h.starts_with(text.as_str())),
+                    "{size}: target {target:?} points at {text:?}, not a header: {targets:?}"
+                );
+            }
+            if height < 40 {
+                continue;
+            }
+            // Tall enough that the Secure Boot section and the one after it are on screen.
+            let sb_at = targets
+                .iter()
+                .position(|(text, _)| text == "Secure Boot")
+                .unwrap_or_else(|| panic!("{size}: no Secure Boot header: {targets:?}"));
+            let next = &targets
+                .get(sb_at + 1)
+                .unwrap_or_else(|| panic!("{size}: no header after Secure Boot: {targets:?}"))
+                .0;
+            assert!(
+                ["Unified", "System"].iter().any(|h| next.starts_with(h)),
+                "{size}: the target after Secure Boot points at {next:?}"
+            );
+        }
+    }
 }
 
 #[test]

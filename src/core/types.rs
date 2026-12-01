@@ -47,7 +47,7 @@ pub enum SecureBootState {
     Unknown,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InstallClickTarget {
     Section(Screen),
     InstallButton,

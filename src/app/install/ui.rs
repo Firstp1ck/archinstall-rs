@@ -320,7 +320,14 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
         ])
         .split(inner);
 
-    let section_heights: Vec<usize> = sections.iter().map(|(_, s)| s.len()).collect();
+    // Columns are narrow (about 14 cells at 120x30), so most lines wrap. Heights are counted
+    // as rendered; counting source lines would place the click targets of every section below
+    // a wrapped line on the wrong row.
+    let narrowest = cols.iter().map(|c| c.width).min().unwrap_or(0);
+    let section_heights: Vec<usize> = sections
+        .iter()
+        .map(|(_, s)| rendered_height(s, narrowest) as usize)
+        .collect();
     let total_lines: usize = section_heights.iter().sum();
     let target1: usize = total_lines / 3;
     let target2: usize = (2 * total_lines) / 3;
@@ -377,7 +384,7 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
                         header_meta.push((header_rect, target, 0, line_idx, display));
                     }
                 }
-                cur_y_left += sec.len() as u16;
+                cur_y_left += rendered_height(&sec, inner_left.width);
                 left_lines.extend(sec);
             }
             1 => {
@@ -392,7 +399,7 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
                         header_meta.push((header_rect, target, 1, line_idx, display));
                     }
                 }
-                cur_y_mid += sec.len() as u16;
+                cur_y_mid += rendered_height(&sec, inner_mid.width);
                 middle_lines.extend(sec);
             }
             _ => {
@@ -411,7 +418,7 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
                         header_meta.push((header_rect, target, 2, line_idx, display));
                     }
                 }
-                cur_y_right += sec.len() as u16;
+                cur_y_right += rendered_height(&sec, inner_right.width);
                 right_lines.extend(sec);
             }
         }
@@ -533,6 +540,16 @@ fn screen_for_section_name(
         _ => return None,
     };
     Some(t)
+}
+
+/// Rows `lines` take when rendered with `Wrap { trim: false }` in a column `width` cells wide.
+fn rendered_height(lines: &[Line], width: u16) -> u16 {
+    if width == 0 {
+        return lines.len() as u16;
+    }
+    Paragraph::new(lines.to_vec())
+        .wrap(Wrap { trim: false })
+        .line_count(width) as u16
 }
 
 fn push_section_lines(sections: &mut Vec<(String, Vec<Line>)>, name: &str, items: &Vec<String>) {

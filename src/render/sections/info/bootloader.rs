@@ -41,13 +41,15 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
     desc_lines.push(Line::from(
         "Efistub (experimental, UEFI only) registers the kernel or a UKI directly with the firmware. Some firmware ignores cmdline options for direct kernel boot; use Unified Kernel Images in that case.",
     ));
-    if app.bootloader_index == 2 && !app.uki_enabled {
+    // UKI advice only where the UKI screen exists (UEFI firmware); on BIOS the flag has no effect.
+    let efistub_with_uki_screen = app.bootloader_index == 2 && app.uki_offered();
+    if efistub_with_uki_screen && !app.uki_applies() {
         desc_lines.push(Line::from(Span::styled(
             "Note: Without UKI, Efistub has no UEFI standard fallback path (EFI/BOOT/BOOTX64.EFI). Consider enabling Unified Kernel Images for maximum firmware compatibility.",
             Style::default().fg(Color::Yellow),
         )));
     }
-    if app.bootloader_index == 2 {
+    if efistub_with_uki_screen {
         desc_lines.push(Line::from(Span::styled(
             "Recommendation: Efistub (experimental) should use UKI for better firmware compatibility.",
             Style::default().fg(Color::Yellow),
@@ -72,4 +74,47 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
         .block(Block::default().borders(Borders::ALL).title(" Info "))
         .wrap(Wrap { trim: true });
     frame.render_widget(info, chunks[1]);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::AppState;
+    use crate::core::types::SecureBootState;
+
+    fn info_text(uefi: bool, uki: bool) -> String {
+        let mut app = AppState::new(true);
+        app.firmware_uefi_override = Some(uefi);
+        app.secure_boot_override = Some(SecureBootState::Disabled);
+        app.bootloader_index = 2;
+        app.uki_enabled = uki;
+        let backend = ratatui::backend::TestBackend::new(200, 40);
+        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|f| super::render(f, &mut app, f.area()))
+            .expect("draw");
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn efistub_uki_advice_only_where_the_uki_screen_exists() {
+        let uefi_without = info_text(true, false);
+        assert!(uefi_without.contains("Consider enabling Unified Kernel"));
+        assert!(uefi_without.contains("Recommendation: Efistub"));
+        let uefi_with = info_text(true, true);
+        assert!(!uefi_with.contains("Consider enabling Unified Kernel"));
+        assert!(uefi_with.contains("Recommendation: Efistub"));
+        for uki in [false, true] {
+            let bios = info_text(false, uki);
+            assert!(!bios.contains("Consider enabling Unified Kernel"), "{bios}");
+            assert!(!bios.contains("Recommendation: Efistub"), "{bios}");
+        }
+    }
 }

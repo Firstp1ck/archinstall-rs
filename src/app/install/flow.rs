@@ -205,8 +205,11 @@ impl AppState {
         // the Secure Boot refusal uses a fresh reading rather than the startup one.
         self.detect_secure_boot_state();
 
-        let needs_nm_switch =
-            self.active_profile().requires_network_manager() && self.network_mode_index != 2;
+        // Enforced Secure Boot refuses the install whatever the network, so the NetworkManager
+        // switch (which changes the network mode) is not offered first.
+        let needs_nm_switch = self.secure_boot_issue().is_none()
+            && self.active_profile().requires_network_manager()
+            && self.network_mode_index != 2;
         // Validation probes the host (findmnt, lsblk), so it only runs when NetworkManager
         // does not stop the install first, as before.
         let validation = if needs_nm_switch {
@@ -1202,6 +1205,8 @@ mod tests {
 
     fn luks_state() -> AppState {
         let mut state = AppState::new(true);
+        state.firmware_uefi_override = Some(true);
+        state.secure_boot_override = Some(crate::core::types::SecureBootState::Disabled);
         state.disks_selected_device = Some("/dev/sda".into());
         state.disk_encryption_type_index = 1;
         state
@@ -1695,6 +1700,7 @@ mod tests {
 
     fn ready_auto_state() -> AppState {
         let mut state = AppState::new(true);
+        state.firmware_uefi_override = Some(true);
         state.disks_selected_device = Some("/dev/archinstall-rs-test-disk".into());
         state.target_lsblk_override = Some(lsblk_tree(r#"[]"#));
         state.mnt_findmnt_override = Some(String::new());

@@ -802,6 +802,7 @@ fn bootloader_efistub_creates_efibootmgr_entry() {
 #[test]
 fn bootloader_efistub_luks_uses_shared_cmdline() {
     let mut state = make_state();
+    state.firmware_uefi_override = Some(true);
     state.disks_selected_device = Some("/dev/sda".into());
     state.disk_encryption_type_index = 1; // LUKS
     set_luks_passphrase(&mut state);
@@ -1200,6 +1201,7 @@ fn pre_mounted_limine_uefi_empty_target_still_installs() {
 #[test]
 fn multi_kernel_efistub_creates_entries_for_each_kernel() {
     let mut state = make_state();
+    state.firmware_uefi_override = Some(true);
     state.disks_selected_device = Some("/dev/sda".into());
     state.bootloader_index = 2; // EFISTUB
     state.selected_kernels.insert("linux-lts".into());
@@ -2553,6 +2555,7 @@ fn efistub_without_uki_fails_when_no_firmware_entry_is_created() {
     // Earlier releases warned and completed; the only remaining path, startup.nsh, needs a
     // UEFI shell, so the installed system did not boot.
     let mut state = make_state(); // UEFI
+    state.firmware_uefi_override = Some(true);
     state.disks_selected_device = Some("/dev/sda".into());
     state.bootloader_index = 2;
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state).unwrap();
