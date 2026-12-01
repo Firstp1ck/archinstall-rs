@@ -1,0 +1,143 @@
+# An unsigned custom repository served from the live ISO, with one of its packages.
+#
+# Audit F32: custom repositories were written into the target's pacman.conf, but pacstrap and
+# the database refresh used the live system's /etc/pacman.conf, so their packages could not be
+# installed, and the target's pacman.conf and mirrorlist were written before pacstrap, so
+# pacman left its own copies as .pacnew files. Now one effective pacman.conf drives the
+# refresh and pacstrap (-C), and it and the mirrorlist replace pacman's copies after pacstrap.
+#
+# pre_install builds a minimal `any` package by hand (bsdtar, no makepkg), adds it to a
+# repository with repo-add and serves it on 127.0.0.1:8080. pacstrap runs on the ISO, and the
+# later arch-chroot steps share its network, so the server is reachable for the whole install.
+#
+# Owner: fix/p1-repos (F32). Status: see the README table.
+
+config = '''
+[[additional_packages]]
+repo = "vmhrepo"
+name = "vmh-hello"
+version = "1.0-1"
+description = "VM harness test package"
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+
+[[mirrors.custom_repos]]
+name = "vmhrepo"
+url = "http://127.0.0.1:8080/$repo"
+signature = "Never"
+
+[disks]
+mode = "Manual Partitioning"
+label = "gpt"
+wipe = true
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "systemd-boot"
+
+[system]
+hostname = "vmhrepo"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+
+[scenario]
+base = "baseline-ext4-sdboot"
+description = "Unsigned custom repository on 127.0.0.1 with one of its packages"
+owner = "fix/p1-repos"
+status = "validated"
+
+[install]
+pre_install = '''
+work=/root/vmhrepo-build
+repo=/root/vmhrepo-srv/vmhrepo
+rm -rf "$work" /root/vmhrepo-srv
+mkdir -p "$work/usr/share/vmh-hello" "$repo"
+echo "installed from vmhrepo" > "$work/usr/share/vmh-hello/marker"
+cat > "$work/.PKGINFO" <<PKGINFO
+pkgname = vmh-hello
+pkgbase = vmh-hello
+pkgver = 1.0-1
+pkgdesc = VM harness test package
+url = https://example.invalid/
+builddate = $(date +%s)
+packager = VM harness <vmh@example.invalid>
+size = 23
+arch = any
+license = MIT
+PKGINFO
+(cd "$work" && bsdtar --zstd -cf "$repo/vmh-hello-1.0-1-any.pkg.tar.zst" .PKGINFO usr)
+repo-add -q "$repo/vmhrepo.db.tar.gz" "$repo/vmh-hello-1.0-1-any.pkg.tar.zst"
+setsid python -m http.server 8080 --bind 127.0.0.1 --directory /root/vmhrepo-srv \
+  > /root/vmhrepo-http.log 2>&1 < /dev/null &
+for _ in $(seq 50); do
+  curl -sfo /dev/null http://127.0.0.1:8080/vmhrepo/vmhrepo.db && exit 0
+  sleep 0.2
+done
+echo "the test repository is not served" >&2
+exit 1
+'''
+
+[[assert]]
+name = "the custom package is installed"
+cmd = "sh -c 'pacman -Q vmh-hello | cat'"
+equals = "vmh-hello 1.0-1"
+
+[[assert]]
+name = "its file is on disk"
+cmd = "cat /usr/share/vmh-hello/marker"
+equals = "installed from vmhrepo"
+
+[[assert]]
+name = "the target pacman.conf has exactly the selected repositories, custom last"
+cmd = "sh -c 'pacman-conf --repo-list | paste -sd,'"
+equals = "core,extra,vmhrepo"
+
+[[assert]]
+name = "the custom section keeps its server and SigLevel"
+cmd = "sh -c 'pacman-conf --repo vmhrepo | paste -sd,'"
+contains = "Server = http://127.0.0.1:8080/vmhrepo"
+
+[[assert]]
+name = "the custom section is unsigned"
+cmd = "sh -c 'pacman-conf --repo vmhrepo | grep ^SigLevel | paste -sd,'"
+equals = "SigLevel = PackageNever,SigLevel = DatabaseNever"
+
+[[assert]]
+name = "pacman left no .pacnew file"
+cmd = "sh -c 'find /etc -name \\*.pacnew | paste -sd,'"
+equals = ""
