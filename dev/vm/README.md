@@ -179,6 +179,7 @@ task owns it and whether it has been validated.
 | `premounted-btrfs-luks-sdboot` | F10: pre-mounted btrfs `@` on a LUKS2 root opened in `pre_install`, ESP at /boot, systemd-boot; sd-encrypt, `rd.luks.name=…=cryptroot` and `rootflags=subvol=@`, no crypttab line, the volume stays open after the install | fix/p1-storage | validated; pre-fix binaries treat the root as plain and add no unlock |
 | `premounted-btrfs-luks-grub-bios` | F10/E10: BIOS, pre-mounted btrfs `@` on LUKS2 holding `/boot`; GRUB gets cryptodisk and loads `/@/boot/vmlinuz-linux` from the container | fix/p1-storage | validated; pre-fix binaries refuse at Install (no whole disk found behind dm-crypt) |
 | `premounted-lvm-root-refused` | F10: a pre-mounted root on LVM is refused in the pre-mounted probe (`expect_refusal`, nothing installed) | fix/p1-storage | validated; pre-fix binaries install onto LVM as if it were plain |
+| `premounted-luks-root-sdboot-uki-at-efi` | S round 1, fix 1: pre-mounted ext4 root on LUKS2 with `/boot` inside it, ESP at /efi, systemd-boot + UKI; boots through systemd-stub with `rd.luks.name=…=cryptroot` | fix/p1-storage | validated (`3f688bd`); `e7284ff` refuses at Install ("only GRUB can unlock it") |
 | `credentials-special-chars` | F05, F22: `$(…)`, `` ` ``, `\`, `"`, `'`, `:`, `q`, `/` and spaces in passwords, execution canary | F05, F22 | validated |
 
 ### Writing a scenario
