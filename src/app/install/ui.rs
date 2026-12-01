@@ -9,6 +9,7 @@ use crate::app::{AppState, Focus, Screen};
 pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
     // Reset click targets for this render
     app.install_click_targets.clear();
+    let uki_offered = app.uki_offered();
     // If installation is running (or has progress data), render a two-pane progress UI
     if app.install_running || !app.install_section_titles.is_empty() {
         // Make left pane wider (40 cols) and right pane narrower during installation
@@ -370,7 +371,7 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
                 {
                     let header_rect =
                         Rect::new(inner_left.x, inner_left.y + cur_y_left, inner_left.width, 1);
-                    if let Some(target) = screen_for_section_name(&name) {
+                    if let Some(target) = screen_for_section_name(&name, uki_offered) {
                         let line_idx = left_lines.len();
                         let display = name.clone();
                         header_meta.push((header_rect, target, 0, line_idx, display));
@@ -385,7 +386,7 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
                 {
                     let header_rect =
                         Rect::new(inner_mid.x, inner_mid.y + cur_y_mid, inner_mid.width, 1);
-                    if let Some(target) = screen_for_section_name(&name) {
+                    if let Some(target) = screen_for_section_name(&name, uki_offered) {
                         let line_idx = middle_lines.len();
                         let display = name.clone();
                         header_meta.push((header_rect, target, 1, line_idx, display));
@@ -404,7 +405,7 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
                         inner_right.width,
                         1,
                     );
-                    if let Some(target) = screen_for_section_name(&name) {
+                    if let Some(target) = screen_for_section_name(&name, uki_offered) {
                         let line_idx = right_lines.len();
                         let display = name.clone();
                         header_meta.push((header_rect, target, 2, line_idx, display));
@@ -502,7 +503,12 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
     ));
 }
 
-fn screen_for_section_name(name: &str) -> Option<crate::core::types::InstallClickTarget> {
+/// `uki_offered` is false when the UKI screen is not in the menu (BIOS or GRUB); its summary
+/// line then explains why the flag is unused, and the Bootloader screen is where that changes.
+fn screen_for_section_name(
+    name: &str,
+    uki_offered: bool,
+) -> Option<crate::core::types::InstallClickTarget> {
     use crate::core::types::InstallClickTarget as ICT;
     let t = match name {
         "Locales" => ICT::Section(Screen::Locales),
@@ -512,7 +518,8 @@ fn screen_for_section_name(name: &str) -> Option<crate::core::types::InstallClic
         "Swap" => ICT::Section(Screen::SwapPartition),
         "Bootloader" => ICT::Section(Screen::Bootloader),
         "Secure Boot" => ICT::Section(Screen::Bootloader),
-        "Unified Kernel Images" => ICT::Section(Screen::UnifiedKernelImages),
+        "Unified Kernel Images" if uki_offered => ICT::Section(Screen::UnifiedKernelImages),
+        "Unified Kernel Images" => ICT::Section(Screen::Bootloader),
         "System" => ICT::Section(Screen::Hostname), // maps to first of system-related
         "User Accounts" => ICT::Section(Screen::UserAccount),
         "Experience" => ICT::Section(Screen::ExperienceMode),
@@ -563,4 +570,23 @@ fn push_type_package_lines(out: &mut Vec<Line>, active: &TypePackages) {
         )));
     }
     out.push(Line::from(""));
+}
+
+#[cfg(test)]
+mod section_target_tests {
+    use super::screen_for_section_name;
+    use crate::app::Screen;
+    use crate::core::types::InstallClickTarget as ICT;
+
+    #[test]
+    fn an_unused_uki_summary_leads_to_the_bootloader_screen() {
+        assert!(matches!(
+            screen_for_section_name("Unified Kernel Images", true),
+            Some(ICT::Section(Screen::UnifiedKernelImages))
+        ));
+        assert!(matches!(
+            screen_for_section_name("Unified Kernel Images", false),
+            Some(ICT::Section(Screen::Bootloader))
+        ));
+    }
 }
