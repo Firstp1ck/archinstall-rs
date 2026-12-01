@@ -25,21 +25,17 @@ pub(crate) fn handle_space(app: &mut AppState) -> bool {
             }
         }
         Some(PopupKind::OptionalRepos) => {
-            if let Some(&global_idx) = app.popup_visible_indices.get(app.popup_selected_visible) {
-                if app.optional_repos_selected.contains(&global_idx) {
-                    app.optional_repos_selected.remove(&global_idx);
-                    if let Some(label) = app.optional_repos_options.get(global_idx)
-                        && label == "AUR"
-                    {
-                        app.aur_selected = false;
+            if let Some(&global_idx) = app.popup_visible_indices.get(app.popup_selected_visible)
+                && let Some(repo) = crate::core::repos::OptionalRepo::from_index(global_idx)
+            {
+                use crate::core::repos::OptionalRepo;
+                if app.optional_repos.remove(&repo) {
+                    if repo == OptionalRepo::Aur {
                         app.aur_helper_index = None;
                     }
                 } else {
-                    app.optional_repos_selected.insert(global_idx);
-                    if let Some(label) = app.optional_repos_options.get(global_idx)
-                        && label == "AUR"
-                    {
-                        app.aur_selected = true;
+                    app.optional_repos.insert(repo);
+                    if repo == OptionalRepo::Aur {
                         // Immediately prompt for helper selection
                         app.open_aur_helper_popup();
                     }

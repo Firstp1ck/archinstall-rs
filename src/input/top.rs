@@ -108,6 +108,11 @@ pub fn handle_event(app: &mut AppState, ev: Event) -> bool {
             KeyCode::Right | KeyCode::Char('l') => change_value(app, true),
             KeyCode::Backspace | KeyCode::Delete => {
                 if app.focus == Focus::Content
+                    && app.current_screen() == Screen::MirrorsRepos
+                    && app.mirrors_focus_index == 3
+                {
+                    app.remove_selected_custom_repo();
+                } else if app.focus == Focus::Content
                     && app.current_screen() == Screen::AdditionalPackages
                     && !app.additional_packages.is_empty()
                     && app.addpkgs_selected_index < app.additional_packages.len()

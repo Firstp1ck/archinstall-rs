@@ -20,6 +20,7 @@ pub mod kernels;
 pub mod locales;
 pub mod mirrors;
 pub mod network_configuration;
+pub mod repos;
 pub mod root_password;
 mod save_configuration;
 pub mod secure_boot;

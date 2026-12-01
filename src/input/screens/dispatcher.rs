@@ -116,6 +116,7 @@ pub(crate) fn change_value(app: &mut AppState, next: bool) {
         Screen::SaveConfiguration => save_config::change_config_value(app, next),
         Screen::AdditionalPackages => addpkgs::change_addpkgs_value(app, next),
         Screen::Timezone => timezone::change_timezone_value(app, next),
+        Screen::MirrorsRepos => mirrors::change_mirrors_value(app, next),
         _ => {}
     }
 }

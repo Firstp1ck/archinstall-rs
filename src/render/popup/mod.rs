@@ -108,6 +108,7 @@ pub fn draw_popup(frame: &mut Frame, app: &mut AppState) {
         Some(PopupKind::MirrorsCustomRepoUrl) => " Custom repo: URL ",
         Some(PopupKind::MirrorsCustomRepoSig) => " Custom repo: signature (Enter) ",
         Some(PopupKind::MirrorsCustomRepoSignOpt) => " Custom repo: sign option (Enter) ",
+        Some(PopupKind::MirrorsCustomRepoKey) => " Custom repo: key fingerprint (40 hex digits) ",
         Some(PopupKind::OptionalRepos) => " Optional repositories (space to toggle) ",
         Some(PopupKind::HostnameInput) => " Enter Hostname ",
         Some(PopupKind::AdditionalPackageInput) => " Add package (Enter to add) ",
@@ -182,6 +183,9 @@ pub fn draw_popup(frame: &mut Frame, app: &mut AppState) {
                 | PopupKind::NetworkIP
                 | PopupKind::NetworkGateway
                 | PopupKind::NetworkDNS
+                | PopupKind::MirrorsCustomRepoName
+                | PopupKind::MirrorsCustomRepoUrl
+                | PopupKind::MirrorsCustomRepoKey
         )
     ) {
         text_input::draw(frame, app, popup_rect, title_text);

@@ -117,6 +117,16 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                 Some(InfoReopen::UserPassword) => app.open_user_password_input(),
                 Some(InfoReopen::UserPasswordConfirm) => app.open_user_password_confirm_input(),
                 Some(InfoReopen::RootPasswordConfirm) => app.open_root_password_confirm_input(),
+                // The rejected text stays in the field so it can be corrected.
+                Some(InfoReopen::CustomRepoName) => {
+                    app.show_custom_repo_text(PopupKind::MirrorsCustomRepoName)
+                }
+                Some(InfoReopen::CustomRepoUrl) => {
+                    app.show_custom_repo_text(PopupKind::MirrorsCustomRepoUrl)
+                }
+                Some(InfoReopen::CustomRepoKey) => {
+                    app.show_custom_repo_text(PopupKind::MirrorsCustomRepoKey)
+                }
                 Some(InfoReopen::DiskEncryptionPassword) => {
                     app.open_disk_encryption_password_input()
                 }
@@ -171,23 +181,14 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                         .iter()
                         .any(|p| p.name.eq_ignore_ascii_case("dhcp"));
                     if !has_dhcp {
-                        if let Some((repo, pkg_name, version, description)) =
-                            app.validate_package("dhcp")
-                        {
-                            app.additional_packages.push(crate::app::AdditionalPackage {
-                                name: pkg_name,
-                                repo,
-                                version,
-                                description,
-                            });
-                        } else {
-                            app.additional_packages.push(crate::app::AdditionalPackage {
-                                name: "dhcp".into(),
-                                repo: String::new(),
-                                version: String::new(),
-                                description: String::from("DHCP client"),
-                            });
-                        }
+                        let lookup = app.lookup_package("dhcp");
+                        app.additional_packages.push(
+                            crate::app::additional_packages::additional_package_from(
+                                "dhcp",
+                                &lookup,
+                                "DHCP client",
+                            ),
+                        );
                     }
                     app.open_info_popup("Interface added with DHCP".into());
                 }
@@ -353,28 +354,48 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
         }
         Some(PopupKind::AdditionalPackageInput) => {
             let name = app.custom_input_buffer.trim().to_string();
-            if !name.is_empty() {
-                if let Some((repo, pkg_name, version, description)) = app.validate_package(&name) {
-                    if let Some(reason) = app.check_additional_pkg_conflicts(&pkg_name) {
-                        app.info_reopen = Some(InfoReopen::AdditionalPackage);
-                        app.open_info_popup(format!("Package '{pkg_name}' not added: {reason}."));
-                        app.custom_input_buffer.clear();
-                        return false;
-                    }
-                    app.additional_packages.push(crate::app::AdditionalPackage {
-                        name: pkg_name,
-                        repo,
-                        version,
-                        description,
-                    });
-                    app.addpkgs_selected_index = app.additional_packages.len().saturating_sub(1);
-                    app.info_message.clear();
-                } else {
-                    app.info_reopen = Some(InfoReopen::AdditionalPackage);
-                    app.open_info_popup("Package does not exist".into());
-                }
-            }
             app.custom_input_buffer.clear();
+            if name.is_empty() {
+                return false;
+            }
+            let refuse = |app: &mut AppState, msg: String| {
+                app.info_reopen = Some(InfoReopen::AdditionalPackage);
+                app.open_info_popup(msg);
+            };
+            if let Some(e) = crate::core::identifiers::package_name_error(&name) {
+                refuse(app, format!("{e}."));
+                return false;
+            }
+            if app.additional_packages.iter().any(|p| p.name == name) {
+                refuse(app, format!("Package '{name}' is already in the list."));
+                return false;
+            }
+            if let Some(reason) = app.check_additional_pkg_conflicts(&name) {
+                refuse(app, format!("Package '{name}' not added: {reason}."));
+                return false;
+            }
+            let lookup = app.lookup_package(&name);
+            if !lookup.is_accepted() {
+                refuse(
+                    app,
+                    format!(
+                        "No package or group named '{name}' in the repositories of the \
+                         effective pacman.conf (the live system's databases and the selected \
+                         repositories)."
+                    ),
+                );
+                return false;
+            }
+            app.additional_packages
+                .push(crate::app::additional_packages::additional_package_from(
+                    &name, &lookup, "",
+                ));
+            app.addpkgs_selected_index = app.additional_packages.len().saturating_sub(1);
+            app.info_message.clear();
+            if let crate::core::repos::PackageLookup::Unverified { note } = lookup {
+                app.info_reopen = Some(InfoReopen::AdditionalPackage);
+                app.open_info_popup(format!("Package '{name}' added, {note}."));
+            }
         }
         Some(PopupKind::AdditionalPackageGroupSelect) => {
             if app.popup_packages_focus {
@@ -521,22 +542,38 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
             app.custom_input_buffer.clear();
         }
         Some(PopupKind::MirrorsCustomRepoName) => {
-            if !app.custom_input_buffer.trim().is_empty() {
-                app.draft_repo_name = app.custom_input_buffer.trim().to_string();
-                app.open_mirrors_custom_repo_url();
+            let name = app.custom_input_buffer.trim().to_string();
+            let sections = app.host_pacman_sections();
+            let earlier: Vec<&str> = app.custom_repos.iter().map(|r| r.name.as_str()).collect();
+            match crate::core::repos::custom_repo_name_error(&name, &sections, &earlier) {
+                Some(e) => {
+                    app.info_reopen = Some(InfoReopen::CustomRepoName);
+                    app.open_info_popup(format!("{e}."));
+                }
+                None => {
+                    app.draft_repo_name = name;
+                    app.open_mirrors_custom_repo_url();
+                }
             }
         }
         Some(PopupKind::MirrorsCustomRepoUrl) => {
-            if !app.custom_input_buffer.trim().is_empty() {
-                app.draft_repo_url = app.custom_input_buffer.trim().to_string();
-                app.open_mirrors_custom_repo_sig();
+            let url = app.custom_input_buffer.trim().to_string();
+            match crate::core::repos::custom_repo_url_error(&url) {
+                Some(e) => {
+                    app.info_reopen = Some(InfoReopen::CustomRepoUrl);
+                    app.open_info_popup(format!("{e}."));
+                }
+                None => {
+                    app.draft_repo_url = url;
+                    app.open_mirrors_custom_repo_sig();
+                }
             }
         }
         Some(PopupKind::MirrorsCustomRepoSig) => {
             if let Some(&global_idx) = app.popup_visible_indices.get(app.popup_selected_visible) {
                 app.draft_repo_sig_index = global_idx;
                 if app.draft_repo_sig_index == 0 {
-                    app.finalize_custom_repo();
+                    app.finalize_custom_repo(None);
                 } else {
                     app.open_mirrors_custom_repo_signopt();
                 }
@@ -545,7 +582,16 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
         Some(PopupKind::MirrorsCustomRepoSignOpt) => {
             if let Some(&global_idx) = app.popup_visible_indices.get(app.popup_selected_visible) {
                 app.draft_repo_signopt_index = global_idx;
-                app.finalize_custom_repo();
+                app.open_mirrors_custom_repo_key();
+            }
+        }
+        Some(PopupKind::MirrorsCustomRepoKey) => {
+            match crate::core::repos::normalize_fingerprint(&app.custom_input_buffer) {
+                Err(e) => {
+                    app.info_reopen = Some(InfoReopen::CustomRepoKey);
+                    app.open_info_popup(format!("{e}."));
+                }
+                Ok(fpr) => app.finalize_custom_repo(Some(fpr)),
             }
         }
         Some(PopupKind::DisksDeviceList) => {

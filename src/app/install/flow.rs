@@ -474,6 +474,9 @@ impl AppState {
         if self.mirrors_regions_selected.is_empty() && self.mirrors_custom_servers.is_empty() {
             issues.push("Mirrors & Repositories: select a region or add a custom server.".into());
         }
+        // Custom repositories end up in the effective pacman.conf; packages are not looked up
+        // here (no database refresh before the user confirms the install).
+        issues.extend(self.repository_errors());
 
         // Disk partitioning target device must be selected (pre-mounted mode skips partitioning
         // but BIOS GRUB still needs a whole-disk target for grub-install --target=i386-pc).
@@ -1171,6 +1174,7 @@ mod tests {
     fn no_install_section_puts_a_secret_in_a_shell_step() {
         for dry_run in [false, true] {
             let mut state = AppState::new(dry_run);
+            state.pacman_host_override = Some(crate::app::repos::test_pacman_host());
             state.disks_selected_device = Some("/dev/sda".into());
             state.firmware_uefi_override = Some(true);
             state.root_password = HOSTILE_PW.into();
@@ -1711,6 +1715,7 @@ mod tests {
 
     fn ready_auto_state() -> AppState {
         let mut state = AppState::new(true);
+        state.pacman_host_override = Some(crate::app::repos::test_pacman_host());
         state.disks_selected_device = Some("/dev/archinstall-rs-test-disk".into());
         state.target_lsblk_override = Some(lsblk_tree(r#"[]"#));
         state.mnt_findmnt_override = Some(String::new());
@@ -1958,6 +1963,26 @@ mod tests {
             super::wipe_confirm_message("/dev/sda", 1).contains("its 1 existing partition and")
         );
         assert!(super::wipe_confirm_message("/dev/sda", 2).contains("all 2 existing partitions"));
+    }
+
+    #[test]
+    fn install_gate_blocks_custom_repositories_that_break_the_rules() {
+        let mut state = ready_auto_state();
+        state.custom_repos.push(crate::core::types::CustomRepo {
+            name: "vendor".into(),
+            url: "file:///srv/repo".into(),
+            signature: crate::core::types::RepoSignature::Required,
+            sign_option: None,
+            key_fingerprint: None,
+        });
+        let msg = state.validate_install_requirements().expect("blocked");
+        assert!(msg.contains("file://"), "{msg}");
+        assert!(msg.contains("key fingerprint"), "{msg}");
+
+        state.custom_repos[0].url = "https://vendor.example/$repo/$arch".into();
+        state.custom_repos[0].key_fingerprint =
+            Some("0123456789ABCDEF0123456789ABCDEF01234567".into());
+        assert!(state.validate_install_requirements().is_none());
     }
 
     #[test]
