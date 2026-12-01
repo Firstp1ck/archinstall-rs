@@ -684,14 +684,6 @@ impl AppState {
             }
         };
 
-        let locales = self
-            .build_locales_plan()
-            .into_iter()
-            .map(InstallCmd::shell)
-            .collect::<Vec<_>>();
-        if !locales.is_empty() {
-            sections.push(("Locales".into(), locales));
-        }
         // Pre-cleanup to avoid device busy if re-running installer or previous mounts exist.
         // Skip for pre-mounted mode — the user's mounts must stay intact.
         if storage_plan.mode != crate::core::storage::StorageMode::PreMounted {
@@ -900,10 +892,6 @@ impl AppState {
         std::path::Path::new("/sys/firmware/efi").exists()
     }
 
-    fn build_locales_plan(&self) -> Vec<String> {
-        // TODO(v0.3.0): Implement locales pre-install steps as needed.
-        Vec::new()
-    }
     fn build_mirrors_plan(&self) -> Vec<String> {
         let mut cmds: Vec<String> = Vec::new();
 

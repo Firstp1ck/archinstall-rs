@@ -5,11 +5,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 impl AppState {
-    #[allow(dead_code)]
-    pub fn init_kernels(&mut self) {
-        // TODO: Implement kernels screen initialization and actions if needed.
-    }
-
     pub fn kernels_summary(&self) -> String {
         if self.selected_kernels.is_empty() {
             "none".into()
