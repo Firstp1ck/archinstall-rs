@@ -101,9 +101,12 @@ Branch `fix/p1-followups` (from `main` at `9c0d225`), one PR. Workers branch fro
    refresh (`pacman --config`), `pacstrap -C … -K /mnt`, and the dry-run preview. The same file is
    installed as the target's `/etc/pacman.conf`. Dry-run writes nothing outside a private temporary
    file.
-3. Package validation at the install gate resolves packages against the effective configuration.
-   When the selection adds sections the host has no databases for, the gate refreshes those
-   databases first (bounded by a timeout) or reports clearly that it could not.
+3. The install gate does not validate packages and gets no network refresh. The package lookup
+   (Additional Packages input, the dry-run "not found" note) uses the effective configuration with
+   the live system's databases and exact names (package or group, no regex). A name it cannot find
+   is accepted with a visible note when the selection adds repositories the live system has no
+   databases for (testing, custom, or multilib absent on the host), and refused otherwise; pacstrap
+   then fails clearly if it really does not exist.
 4. Custom repositories: the name must be a valid pacman section name (`[A-Za-z0-9_.-]`, not
    `options`, not an official repository name, unique); the server URL must be a single
    `http(s)://` or `ftp://` URL without whitespace (`file://` is refused: the installed system
@@ -123,6 +126,36 @@ implemented, ALSA wording, unattended-mode version, repository behavior after F3
 `Documents/` (not release notes, not `Documents/Plans/`). Remove the empty `init_*` stubs whose
 features exist. Update USAGE/CONFIGURATION for every user-visible change above, the VM README
 scenario table, and the `TODO_SUMMARY.md` rows for F09, F10, F18, F19, F32.
+
+## Accepted edge cases (Neon plan search, verified)
+
+Workstream S = storage (F09, F10), B = boot (F18, F19), R = repositories (F32).
+
+| # | WS | Edge case and required handling |
+| --- | --- | --- |
+| E1 | R | `TrustedAll` is not a pacman value: emit `TrustAll`, keep loading `TrustedAll` as an alias. `Optional` emits `Optional` (package and database optional), not `PackageRequired`. Every generated config is parsed by the real `pacman-conf --config` in a test. |
+| E2 | R | No refresh at the gate (see F32.3). Package lookup never writes the live pacman databases from the TUI. Unit tests never run host `pacman` (seam). |
+| E3 | R | Lookups are exact: package names with `+`/`.` and groups (`xfce4`, `gnome`) resolve. Additional Packages input uses the effective configuration. |
+| E4 | S | Manual mappers: refuse (before the erase confirmation) when `/dev/mapper/<planned name>` already exists and is not backed by the target disk; pre-cleanup closes only mappers backed by the target. |
+| E5 | S | Pre-mounted sources are normalised (`[/@]` subvolume suffix stripped) before ancestry probes and comparisons. Pre-mounted LUKS volumes are stored apart from created ones, never feed `luks_mapper_names()`/pre-cleanup, and `boot_dir_encrypted()`/`root_encrypted()` see both. |
+| E6 | S | When the root is encrypted, the generated options script fails (`exit 1`) instead of falling back to `root=UUID=` if `cryptsetup status` fails; `/dev/dm-N` sources resolve to the mapper name; pre-mounted mapper names must match `[A-Za-z0-9_.-]+` (not starting with `-`/`.`), else refused. |
+| E7 | S | Pre-mounted ancestry allowlist: unencrypted `part->disk`/`disk`, or exactly one `crypt` directly over `part->disk`/`disk`. Refuse `lvm`, any `raid*`/`linear`, `mpath`, other dm, nested crypt, several parents. Each `crypt` is confirmed through a `cryptsetup status` seam: type LUKS1/LUKS2, no detached header, backing device equals the lsblk child. Any probe error refuses (fail closed). |
+| E8 | S | `/etc/crypttab` is written fresh each run (temp file, mode 0600, rename), one line per distinct non-root LUKS volume, never the root's mapper, `[ -n "$uuid" ] \|\| exit 1` per entry. Encrypting a partition at `/usr` or `/etc` is refused (manual and pre-mounted). |
+| E9 | S | Disks `[ Continue ]` in manual mode does not demand the passphrase (it is set on the next screen); `StoragePlanner::compile` and the install gate still do. |
+| E10 | S | Pre-mounted: an ESP or `/efi` inside LUKS is refused; `/boot` inside LUKS only with GRUB and not as the ESP. Non-block swap (zram, swapfiles) and pseudo filesystems are skipped by the ancestry probe; LUKS-backed swap is refused. |
+| E11 | R | Ordering: live key import before the host refresh; after pacstrap and before SysConfig, keys go into the target keyring from the live keyring (`pacman-key --export … \| arch-chroot /mnt pacman-key --add -`, then `--lsign-key`), no second keyserver fetch. The pacstrap retry path also uses `-C`. The effective config lives in a root-only private directory for the whole install and is installed into the target after pacstrap (no `.pacnew`). |
+| E12 | B | Secure Boot override becomes a typed state (`Enforced`, `Disabled`, `SetupMode`, `Unknown`) so every state is testable through the gate; BIOS is never "enforced"; status text puts Setup Mode before Enabled; bootctl `disabled (setup)` sets Setup Mode; gate tests do not depend on the host's firmware. Dry-run does not mount efivarfs. |
+| E13 | S | Manual mode: confirming the passphrase never opens the partition list; Install summary and Disk Encryption info derive LUKS from the plan's encrypted partitions; changing disk mode clears the passphrase. |
+| E14 | S | Planner refuses `encrypt=true` on BOOT, BIOS_BOOT and SWAP (loaded configs too). Mountpoints are normalised before the `/boot`, `/efi`, `/usr`, `/etc` checks. Mapper formula: `/` gives `cryptroot`; any other mountpoint gives `crypt-` + trimmed path with `/` as `-` (`/home` gives `crypt-home`, `/var/log` gives `crypt-var-log`), sanitised, non-empty, at most 127 bytes; collisions refused. (Replaces the examples in F09.4.) |
+| E15 | S | Edit flow: size preload picks an exact unit (no 512 MiB becoming 0 GiB), the filesystem popup preselects the current filesystem, the OTHER mountpoint is not reset to `/mnt`, Esc during an edit clears the edit index. |
+| E16 | R | Section-aware transform: testing sections sit directly before their base section; an optional section active on the host but not selected is commented out; only the header and its own `Include`/`Server` lines are uncommented. Name blocklist covers every official, staging, unstable and legacy name, `options`, and any section already in the base config; names may not start with `-`/`.`. URLs: non-empty host, no whitespace, control characters or `#`; `$repo`/`$arch` allowed. |
+| E17 | R | Custom repo name/URL/server and the new fingerprint popups render as text inputs. Fingerprints are normalised (spaces removed, upper-case) before the 40-hex check. Custom repositories can be removed in the Mirrors screen so a loaded repo without fingerprint can be fixed in the TUI; `key_fingerprint` is `#[serde(default)]`. |
+| E18 | B | Changing the bootloader with Left/Right also refreshes UKI visibility; the summary shows UKI as "set, not used (BIOS/GRUB)" when it does not apply; `planner.rs` and both `bootloader.rs` copies route through the one rule. |
+| E19 | S | `dev/vm/guest/drive.py` handles the new "Encrypt with LUKS2?" popup (`encrypt` field per partition, default No), skips the Encryption Type row in manual mode, and skips the Disk Encryption screen in pre-mounted mode while keeping the boot-phase unlock. Existing manual scenarios still pass. New popup kind is in the manual-popup and hide-search lists. |
+| E20 | R | AUR is one typed ID; a config with `aur_helper` but no `AUR` in `optional_repos` selects AUR, the summary shows the helper, and a re-save keeps it. |
+
+Deferred (pre-existing, outside these items): pre-mounted Limine on BIOS where `/boot` and `/` are on
+different disks installs stage 1 to the root's disk (Neon item 21). Recorded as a known limitation.
 
 ## Checklist
 
@@ -145,3 +178,7 @@ scenario table, and the `TODO_SUMMARY.md` rows for F09, F10, F18, F19, F32.
 | 15 | F32: custom repo name/URL/fingerprint validation; key import live and target | unit tests; VM installs a package from an unsigned custom repo served in the live system (key import from a keyserver is unit-tested only) |
 | 16 | Docs and stubs reconciled | review |
 | 17 | Full gate green on the final tree | command output |
+| 18 | VM: manual unencrypted root + encrypted /home boots (no initramfs hook needed, crypttab unlock) | VM |
+| 19 | VM: manual encrypted root (+ encrypted data volume) boots | VM |
+| 20 | VM: pre-mounted btrfs-on-LUKS root boots (UEFI); BIOS GRUB with /boot inside it boots (cryptodisk with `[/@]` source) | VM |
+| 21 | E1-E20 each have a test or VM check | tests |
