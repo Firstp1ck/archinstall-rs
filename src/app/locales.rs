@@ -182,28 +182,9 @@ impl AppState {
         // Note: On the Arch ISO, most locales are commented out. We still want
         // to present them as selectable options, so we parse commented lines too.
         if let Ok(text) = std::fs::read_to_string("/etc/locale.gen") {
-            let mut set = std::collections::BTreeSet::new();
-            let mut map = std::collections::BTreeMap::new();
-            for raw_line in text.lines() {
-                let trimmed = raw_line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                // Strip optional leading '#'
-                let l = trimmed.trim_start_matches('#').trim();
-                if l.is_empty() {
-                    continue;
-                }
-                let mut parts = l.split_whitespace();
-                if let Some(locale_spec) = parts.next() {
-                    set.insert(locale_spec.to_string());
-                    if let Some(charmap) = parts.next() {
-                        map.insert(locale_spec.to_string(), charmap.to_string());
-                    }
-                }
-            }
-            self.locale_language_options = set.into_iter().collect();
-            self.locale_language_to_encoding = map;
+            let (languages, charsets) = parse_locale_gen(&text);
+            self.locale_language_options = languages;
+            self.locale_language_to_encoding = charsets;
         }
 
         // Encodings
@@ -236,6 +217,52 @@ impl AppState {
         self.locales_loaded = true;
         Ok(())
     }
+}
+
+/// Reads the `<locale> <charset>` entries of a `locale.gen` file, commented or not.
+///
+/// On the Arch ISO almost every entry is commented out, so commented lines count too. The
+/// file's own description is also commented, so a line counts only when it has exactly two
+/// fields shaped like a locale name (`en_US.UTF-8`, `sr_RS@latin`, `C.UTF-8`) and a charmap
+/// name (`UTF-8`, `ISO-8859-15`). Returns the sorted locale names and each one's charset.
+pub(crate) fn parse_locale_gen(
+    text: &str,
+) -> (Vec<String>, std::collections::BTreeMap<String, String>) {
+    fn is_locale_name(s: &str) -> bool {
+        let (base, modifier) = s.split_once('@').unwrap_or((s, ""));
+        let (lang_territory, codeset) = base.split_once('.').unwrap_or((base, ""));
+        let (lang, territory) = lang_territory
+            .split_once('_')
+            .unwrap_or((lang_territory, ""));
+        let word = |w: &str| w.chars().all(|c| c.is_ascii_alphanumeric());
+        !lang.is_empty()
+            && lang.chars().all(|c| c.is_ascii_alphabetic())
+            && (lang == "C" || lang.chars().all(|c| c.is_ascii_lowercase()))
+            && word(territory)
+            && codeset
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && word(modifier)
+    }
+    fn is_charmap_name(s: &str) -> bool {
+        !s.is_empty()
+            && s.chars().any(|c| c.is_ascii_alphanumeric())
+            && s.chars().all(|c| {
+                c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.' | ':')
+            })
+    }
+    let mut charsets = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let entry = line.trim().trim_start_matches('#').trim();
+        let fields: Vec<&str> = entry.split_whitespace().collect();
+        if let [locale, charset] = fields[..]
+            && is_locale_name(locale)
+            && is_charmap_name(charset)
+        {
+            charsets.insert(locale.to_string(), charset.to_string());
+        }
+    }
+    (charsets.keys().cloned().collect(), charsets)
 }
 
 pub fn draw_locales(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
@@ -317,4 +344,56 @@ pub fn draw_locales(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
         .block(Block::default().borders(Borders::ALL).title(title))
         .wrap(Wrap { trim: false });
     frame.render_widget(content, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_locale_gen;
+
+    #[test]
+    fn locale_gen_parser_skips_the_file_description() {
+        let text = "# Configuration file for locale-gen\n#\n# Each line is of the form:\n#\n\
+                    #     <locale> <charset>\n#\n#  where <locale> is one of the locales\n\
+                    #  The locale-gen command will generate all the locales,\n\
+                    #  placing them in /usr/lib/locale.\n\
+                    #aa_DJ.UTF-8 UTF-8  \n#aa_DJ ISO-8859-1  \nde_DE.UTF-8 UTF-8\n\
+                    #sr_RS@latin UTF-8  \n#C.UTF-8 UTF-8\n#ja_JP.EUC-JP EUC-JP  \n";
+        let (languages, charsets) = parse_locale_gen(text);
+        assert_eq!(
+            languages,
+            [
+                "C.UTF-8",
+                "aa_DJ",
+                "aa_DJ.UTF-8",
+                "de_DE.UTF-8",
+                "ja_JP.EUC-JP",
+                "sr_RS@latin"
+            ]
+        );
+        assert_eq!(charsets["aa_DJ"], "ISO-8859-1");
+        assert_eq!(charsets["ja_JP.EUC-JP"], "EUC-JP");
+    }
+
+    #[test]
+    fn locale_gen_parser_reads_the_host_file_without_description_words() {
+        let Ok(text) = std::fs::read_to_string("/etc/locale.gen") else {
+            return;
+        };
+        let (languages, _) = parse_locale_gen(&text);
+        for word in [
+            "Configuration",
+            "Each",
+            "where",
+            "The",
+            "A",
+            "placing",
+            "and",
+            "lists",
+        ] {
+            assert!(
+                !languages.iter().any(|l| l == word),
+                "{word} parsed as a locale"
+            );
+        }
+    }
 }

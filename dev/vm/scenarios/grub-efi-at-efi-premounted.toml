@@ -1,0 +1,114 @@
+# Pre-mounted mode on UEFI with the ESP mounted at /efi (not /boot), ext4 root, GRUB,
+# Minimal experience. The pre-install hook partitions and mounts the virtual disk before the
+# TUI starts, exactly as a user would for pre-mounted mode.
+#
+# Covers: F04 -- GRUB writes its config to /boot/grub/grub.cfg (explicit
+# --boot-directory=/boot) while the EFI binary lives on the ESP at /efi, and the system boots.
+#
+# Owner: F04. Status: validated with F04: install, boot to login and all asserts pass. A
+# pre-F04 binary stops the install at `grub-mkconfig -o /efi/grub/grub.cfg` (no such file).
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Pre-mounted configuration"
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "grub"
+
+[system]
+hostname = "vmhgrub"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+description = "Pre-mounted ext4 root, ESP at /efi, GRUB (UEFI)"
+owner = "F04"
+status = "validated"
+firmware = "uefi"
+install_timeout = 2400
+boot_timeout = 240
+
+[credentials]
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+
+[install]
+disk_mode = "premounted"
+target_disk = "/dev/vda"
+pre_install = '''
+parted -s /dev/vda mklabel gpt \
+  mkpart ESP fat32 1MiB 1025MiB set 1 esp on \
+  mkpart root ext4 1025MiB 100%
+udevadm settle
+mkfs.fat -F 32 /dev/vda1
+mkfs.ext4 -F -q /dev/vda2
+mount /dev/vda2 /mnt
+mount --mkdir /dev/vda1 /mnt/efi
+'''
+
+[[assert]]
+name = "root filesystem is ext4"
+cmd = "findmnt -no FSTYPE /"
+equals = "ext4"
+
+[[assert]]
+name = "the vfat ESP is mounted at /efi"
+cmd = "findmnt -no TARGET -t vfat"
+equals = "/efi"
+
+[[assert]]
+name = "GRUB config at /boot/grub/grub.cfg"
+cmd = "test -s /boot/grub/grub.cfg"
+expect_rc = 0
+
+[[assert]]
+name = "GRUB EFI binary on the ESP"
+cmd = "find /efi/EFI -iname 'grubx64.efi' | grep -q ."
+expect_rc = 0
+
+[[assert]]
+name = "firmware has a GRUB boot entry"
+cmd = "efibootmgr | grep -qi grub"
+expect_rc = 0

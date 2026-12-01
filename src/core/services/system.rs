@@ -1,4 +1,5 @@
 use crate::core::state::AppState;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug)]
 pub struct SystemPlan {
@@ -106,15 +107,13 @@ impl SystemService {
         SystemPlan::new(cmds)
     }
 
-    pub fn build_pacstrap_plan(state: &AppState) -> SystemPlan {
-        let mut cmds: Vec<String> = Vec::new();
-        // TODO(v0.3.0+): Add AUR helper support.
-        // Update DB to use new mirrors (force refresh)
-        cmds.push("pacman -Syy --noconfirm --noprogressbar --color never".into());
-
-        use std::collections::BTreeSet;
+    /// Every package pacstrap installs from the selections in `state`. `build_pacstrap_plan`
+    /// adds the storage plan's filesystem tools, which are fixed names.
+    ///
+    /// The install gate checks these names before anything runs, because they are joined
+    /// into the pacstrap command line.
+    pub fn pacstrap_packages(state: &AppState) -> BTreeSet<String> {
         let mut package_set: BTreeSet<String> = BTreeSet::new();
-        let mut missing: Vec<String> = Vec::new();
 
         // Essentials
         for p in [
@@ -158,6 +157,9 @@ impl SystemService {
         if state.network_mode_index == 2 {
             package_set.insert("networkmanager".into());
         }
+        if crate::core::services::network::NetworkService::copies_wifi(state) {
+            package_set.insert("iwd".into());
+        }
 
         // Audio
         match state.audio_index {
@@ -173,56 +175,8 @@ impl SystemService {
             _ => {}
         }
 
-        // Polkit for Hyprland or Sway
-        if state
-            .selected_desktop_envs
-            .iter()
-            .any(|e| e == "Hyprland" || e == "Sway")
-        {
-            package_set.insert("polkit".into());
-        }
-
-        // Login manager (if set and not none)
-        if let Some(lm) = state.selected_login_manager.clone()
-            && !lm.is_empty()
-            && lm != "none"
-        {
-            package_set.insert(lm);
-        }
-
-        // Desktop environment packages (only for selected environments)
-        for env in state.selected_desktop_envs.iter() {
-            if let Some(set) = state.selected_env_packages.get(env) {
-                for p in set.iter() {
-                    package_set.insert(p.clone());
-                }
-            }
-        }
-
-        // Server packages (only for selected server types)
-        for srv in state.selected_server_types.iter() {
-            if let Some(set) = state.selected_server_packages.get(srv) {
-                for p in set.iter() {
-                    package_set.insert(p.clone());
-                }
-            }
-        }
-
-        // Xorg packages (only for selected xorg types)
-        for xorg in state.selected_xorg_types.iter() {
-            if let Some(set) = state.selected_xorg_packages.get(xorg) {
-                for p in set.iter() {
-                    package_set.insert(p.clone());
-                }
-            }
-        }
-
-        // Graphics drivers (skip for Minimal experience)
-        if state.experience_mode_index != 1 {
-            for d in state.selected_graphic_drivers.iter() {
-                package_set.insert(d.clone());
-            }
-        }
+        let profile = state.active_profile();
+        package_set.extend(profile.packages());
 
         // CPU microcode (detect via /proc/cpuinfo)
         // Prefer exact vendor markers when available; fall back to substring match
@@ -242,50 +196,51 @@ impl SystemService {
             package_set.insert(ap.name.clone());
         }
 
-        // Convert to vec for validation
+        package_set
+    }
+
+    pub fn build_pacstrap_plan(
+        state: &AppState,
+        storage_plan: &crate::core::storage::StoragePlan,
+    ) -> SystemPlan {
+        let mut cmds: Vec<String> = Vec::new();
+        // Update DB to use new mirrors (force refresh)
+        cmds.push("pacman -Syy --noconfirm --noprogressbar --color never".into());
+
+        let mut package_set = Self::pacstrap_packages(state);
+        package_set.extend(
+            storage_plan
+                .filesystem_tools_packages()
+                .into_iter()
+                .map(String::from),
+        );
+        let profile = state.active_profile();
         let packages: Vec<String> = package_set.into_iter().collect();
         let packages_len = packages.len();
-
-        if state.dry_run {
-            // Validate packages in dry-run to show accurate preview and missing ones
-            let mut final_pkgs: Vec<String> = Vec::new();
-            for p in packages {
-                if let Some((_repo, name, _ver, _desc)) = state.validate_package(&p) {
-                    final_pkgs.push(name);
-                } else {
-                    missing.push(p);
-                }
-            }
-
-            if !missing.is_empty() {
-                let mut echo = String::from("echo 'Missing packages (skipped):");
-                for m in &missing {
-                    echo.push(' ');
-                    echo.push('"');
-                    echo.push_str(m);
-                    echo.push('"');
-                }
-                echo.push('\'');
-                cmds.push(echo);
-            }
-
-            if !final_pkgs.is_empty() {
-                let joined = final_pkgs.join(" ");
-                // Retry pacstrap up to 2 times on transient fetch errors using different mirrors
-                // Apply PACMAN flags inline (safe under `script`) to suppress progress bar output
-                cmds.push(format!(
-                    "PACMAN=\"pacman --noconfirm --noprogressbar --color never\" pacstrap -K /mnt {joined} || (pacman -Syy --noconfirm --noprogressbar --color never && PACMAN=\"pacman --noconfirm --noprogressbar --color never\" pacstrap -K /mnt {joined} )"
-                ));
-            }
+        // A dry run previews exactly what a live install runs. Packages this host's
+        // repositories lack are reported, not dropped: the target's repositories may differ.
+        let missing: Vec<String> = if state.dry_run {
+            packages
+                .iter()
+                .filter(|p| state.validate_package(p).is_none())
+                .cloned()
+                .collect()
         } else {
-            // In non-dry-run mode, skip pre-validation to reduce TUI lag; let pacstrap handle errors
-            if !packages.is_empty() {
-                let joined = packages.join(" ");
-                // Apply PACMAN flags inline (safe under `script`) to suppress progress bar output
-                cmds.push(format!(
-                    "PACMAN=\"pacman --noconfirm --noprogressbar --color never\" pacstrap -K /mnt {joined} || (pacman -Syy --noconfirm --noprogressbar --color never && PACMAN=\"pacman --noconfirm --noprogressbar --color never\" pacstrap -K /mnt {joined} )"
-                ));
-            }
+            Vec::new()
+        };
+        if !missing.is_empty() {
+            cmds.push(format!(
+                "echo 'Not found in this host'\\''s repositories (pacstrap may fail): {}'",
+                missing.join(" ")
+            ));
+        }
+        if !packages.is_empty() {
+            let joined = packages.join(" ");
+            // One retry after a forced database refresh, for transient mirror errors. The
+            // PACMAN flags suppress progress bars, which `script` would otherwise record.
+            cmds.push(format!(
+                "PACMAN=\"pacman --noconfirm --noprogressbar --color never\" pacstrap -K /mnt {joined} || (pacman -Syy --noconfirm --noprogressbar --color never && PACMAN=\"pacman --noconfirm --noprogressbar --color never\" pacstrap -K /mnt {joined} )"
+            ));
         }
 
         // Debug summary
@@ -298,10 +253,10 @@ impl SystemService {
             state.uki_enabled && state.bootloader_index != 1,
             state.network_mode_index == 2,
             state.audio_index,
-            state.selected_desktop_envs.len(),
-            state.selected_server_types.len(),
-            state.selected_xorg_types.len(),
-            state.selected_graphic_drivers.len(),
+            profile.desktop_envs.len(),
+            profile.server_types.len(),
+            profile.xorg_types.len(),
+            profile.graphic_drivers.len(),
             state.additional_packages.len()
         ));
 

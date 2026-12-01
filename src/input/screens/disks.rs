@@ -1,10 +1,14 @@
+use crate::app::disks::{
+    DISKS_ROW_BTRFS_PRESET, DISKS_ROW_CONTINUE, DISKS_ROW_COUNT, DISKS_ROW_ROOT_FS,
+};
 use crate::app::{AppState, Focus, Screen};
 use crate::core::storage::planner::StoragePlanner;
+use crate::core::storage::{StoragePlan, ValidationError};
 
 pub(crate) fn move_disks_up(app: &mut AppState) {
     if app.current_screen() == Screen::Disks && app.focus == Focus::Content {
         if app.disks_focus_index == 0 {
-            app.disks_focus_index = 4;
+            app.disks_focus_index = DISKS_ROW_COUNT - 1;
         } else {
             app.disks_focus_index -= 1;
         }
@@ -12,7 +16,7 @@ pub(crate) fn move_disks_up(app: &mut AppState) {
 }
 pub(crate) fn move_disks_down(app: &mut AppState) {
     if app.current_screen() == Screen::Disks && app.focus == Focus::Content {
-        app.disks_focus_index = (app.disks_focus_index + 1) % 5;
+        app.disks_focus_index = (app.disks_focus_index + 1) % DISKS_ROW_COUNT;
     }
 }
 pub(crate) fn change_disks_value(app: &mut AppState, _next: bool) {
@@ -39,24 +43,10 @@ pub(crate) fn handle_enter_disks(app: &mut AppState) {
         if app.disks_mode_index == 0 || app.disks_mode_index == 1 {
             app.open_disks_device_list();
         } else if app.disks_mode_index == 2 {
-            match StoragePlanner::compile(app) {
-                Ok(plan) => {
-                    let mount_summary: Vec<String> = plan
-                        .mounts
-                        .iter()
-                        .map(|m| {
-                            if m.is_swap {
-                                format!("  swap: {}", m.source)
-                            } else {
-                                format!("  {} -> {} ({})", m.source, m.target, m.fstype)
-                            }
-                        })
-                        .collect();
-                    app.open_info_popup(format!(
-                        "Pre-mounted mode: detected {} mount(s):\n{}",
-                        plan.mounts.len(),
-                        mount_summary.join("\n")
-                    ));
+            match StoragePlanner::compile_with_boot_notice(app) {
+                Ok((plan, notice)) => {
+                    let summary = pre_mounted_summary(&plan, notice.as_ref());
+                    app.open_info_popup(summary);
                 }
                 Err(errors) => {
                     let msg = errors
@@ -68,31 +58,218 @@ pub(crate) fn handle_enter_disks(app: &mut AppState) {
                 }
             }
         }
-    } else if app.disks_focus_index == 3 {
-        let has_btrfs_root = app.disks_partitions.iter().any(|p| {
-            p.role
-                .as_deref()
-                .map(|r| r.eq_ignore_ascii_case("ROOT"))
-                .unwrap_or(false)
-                && p.fs.as_deref() == Some("btrfs")
-        });
-        // Match `preset_available` in `draw_disks` (src/app/disks.rs).
-        if app.disks_mode_index == 0 || (app.disks_mode_index == 1 && has_btrfs_root) {
+    } else if app.disks_focus_index == DISKS_ROW_ROOT_FS {
+        // Manual mode sets the filesystem per partition; pre-mounted mode creates none.
+        if app.disks_mode_index == 0 {
+            app.open_auto_root_filesystem_popup();
+        }
+    } else if app.disks_focus_index == DISKS_ROW_BTRFS_PRESET {
+        if app.btrfs_preset_available() {
             app.open_btrfs_subvolume_preset_popup();
         }
-    } else if app.disks_focus_index == 4 {
-        // Validate storage plan before advancing from the Disks screen
-        if (app.disks_mode_index == 1 || app.disks_mode_index == 2)
-            && let Err(errors) = StoragePlanner::compile(app)
-        {
-            let msg = errors
-                .iter()
-                .map(|e| e.message.as_str())
-                .collect::<Vec<_>>()
-                .join("\n- ");
-            app.open_info_popup(format!("Partition layout issues:\n- {msg}"));
+    } else if app.disks_focus_index == DISKS_ROW_CONTINUE {
+        // Validate storage plan before advancing from the Disks screen. Only manual and
+        // pre-mounted modes reach this; neither takes a passphrase on a later screen, so a
+        // credential error belongs here where the encrypt flag can be changed.
+        if app.disks_mode_index == 1 || app.disks_mode_index == 2 {
+            match StoragePlanner::compile_with_boot_notice(app) {
+                Ok((_, notice)) => {
+                    super::common::advance(app);
+                    if let Some(notice) = notice {
+                        app.open_info_popup(boot_notice_text(&notice));
+                    }
+                }
+                Err(errors) => {
+                    let msg = errors
+                        .into_iter()
+                        .map(|e| e.message)
+                        .collect::<Vec<_>>()
+                        .join("\n- ");
+                    app.open_info_popup(format!("Partition layout issues:\n- {msg}"));
+                }
+            }
             return;
         }
         super::common::advance(app);
+    }
+}
+
+fn boot_notice_text(notice: &ValidationError) -> String {
+    format!(
+        "Note for the current Bootloader/UKI selection:\n{}\nInstall refuses this combination \
+         until the selection or the ESP mountpoint changes.",
+        notice.message
+    )
+}
+
+fn pre_mounted_summary(plan: &StoragePlan, notice: Option<&ValidationError>) -> String {
+    let mount_summary: Vec<String> = plan
+        .mounts
+        .iter()
+        .map(|m| {
+            if m.is_swap {
+                format!("  swap: {}", m.source)
+            } else {
+                format!("  {} -> {} ({})", m.source, m.target, m.fstype)
+            }
+        })
+        .collect();
+    let mut text = format!(
+        "Pre-mounted mode: detected {} mount(s):\n{}",
+        plan.mounts.len(),
+        mount_summary.join("\n")
+    );
+    if let Some(notice) = notice {
+        text.push_str("\n\n");
+        text.push_str(&boot_notice_text(notice));
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::storage::{PlannedMount, StorageMode};
+
+    fn plan_with_esp_at(target: &str) -> StoragePlan {
+        let mount = |source: &str, target: &str, fstype: &str| PlannedMount {
+            source: source.into(),
+            target: target.into(),
+            fstype: fstype.into(),
+            options: vec![],
+            is_swap: false,
+            subvolume: None,
+        };
+        StoragePlan {
+            devices: vec![],
+            mounts: vec![
+                mount("/dev/vda2", "/mnt", "ext4"),
+                mount("/dev/vda1", target, "vfat"),
+            ],
+            mode: StorageMode::PreMounted,
+            stacks: vec![],
+        }
+    }
+
+    #[test]
+    fn pre_mounted_summary_lists_mounts_and_appends_the_boot_notice() {
+        let plan = plan_with_esp_at("/mnt/efi");
+        let mut state = AppState::new(true);
+        state.firmware_uefi_override = Some(true);
+        let notice = crate::core::storage::planner::boot_layout_error(&state, &plan)
+            .expect("default systemd-boot without UKI conflicts with an ESP at /efi");
+        let text = pre_mounted_summary(&plan, Some(&notice));
+        assert!(
+            text.starts_with("Pre-mounted mode: detected 2 mount(s):"),
+            "{text}"
+        );
+        assert!(text.contains("/dev/vda1 -> /mnt/efi (vfat)"), "{text}");
+        assert!(text.contains("systemd-boot without UKI"), "{text}");
+        assert!(!text.contains("validation failed"), "{text}");
+
+        state.bootloader_index = 1;
+        assert!(crate::core::storage::planner::boot_layout_error(&state, &plan).is_none());
+        let plain = pre_mounted_summary(&plan, None);
+        assert!(!plain.contains("Note for"), "{plain}");
+    }
+
+    fn auto_state() -> AppState {
+        let mut state = AppState::new(true);
+        state.disks_mode_index = 0;
+        state
+    }
+
+    /// Picks `fs` in the open root-filesystem popup the way a user does: move, then Enter.
+    fn choose_in_popup(state: &mut AppState, fs: crate::core::storage::AutoRootFilesystem) {
+        use crate::core::storage::AutoRootFilesystem;
+        use crossterm::event::KeyCode;
+        let row = AutoRootFilesystem::ALL
+            .iter()
+            .position(|f| *f == fs)
+            .unwrap();
+        while state.popup_selected_visible < row {
+            crate::input::popup::handle_popup_keys(state, KeyCode::Down);
+        }
+        crate::input::popup::handle_popup_keys(state, KeyCode::Enter);
+    }
+
+    #[test]
+    fn root_filesystem_row_selects_the_auto_root_in_automatic_mode_only() {
+        use crate::core::storage::AutoRootFilesystem;
+        let mut state = auto_state();
+        state.auto_root_filesystem = AutoRootFilesystem::Ext4;
+        state.disks_focus_index = DISKS_ROW_ROOT_FS;
+        handle_enter_disks(&mut state);
+        assert_eq!(
+            state.popup_kind,
+            Some(crate::core::types::PopupKind::AutoRootFilesystem)
+        );
+        assert_eq!(state.popup_items, ["btrfs", "ext4", "xfs"]);
+        assert_eq!(
+            state.popup_selected_visible, 1,
+            "opens on the current choice"
+        );
+        choose_in_popup(&mut state, AutoRootFilesystem::Xfs);
+        assert!(!state.popup_open);
+        assert_eq!(state.auto_root_filesystem, AutoRootFilesystem::Xfs);
+
+        for mode in [1, 2] {
+            let mut state = auto_state();
+            state.disks_mode_index = mode;
+            state.disks_focus_index = DISKS_ROW_ROOT_FS;
+            handle_enter_disks(&mut state);
+            assert!(!state.popup_open, "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn btrfs_subvolume_row_needs_a_btrfs_root() {
+        use crate::core::storage::AutoRootFilesystem;
+        for (fs, available) in [
+            (AutoRootFilesystem::Btrfs, true),
+            (AutoRootFilesystem::Ext4, false),
+            (AutoRootFilesystem::Xfs, false),
+        ] {
+            let mut state = auto_state();
+            state.auto_root_filesystem = fs;
+            assert_eq!(state.btrfs_preset_available(), available, "{fs:?}");
+            state.disks_focus_index = DISKS_ROW_BTRFS_PRESET;
+            handle_enter_disks(&mut state);
+            assert_eq!(state.popup_open, available, "{fs:?}");
+        }
+
+        // Manual mode follows its ROOT partition, not the automatic choice.
+        let mut state = auto_state();
+        state.disks_mode_index = 1;
+        state.auto_root_filesystem = AutoRootFilesystem::Btrfs;
+        assert!(!state.btrfs_preset_available());
+        state
+            .disks_partitions
+            .push(crate::core::types::DiskPartitionSpec {
+                role: Some("ROOT".into()),
+                fs: Some("btrfs".into()),
+                ..Default::default()
+            });
+        state.auto_root_filesystem = AutoRootFilesystem::Xfs;
+        assert!(state.btrfs_preset_available());
+    }
+
+    #[test]
+    fn focus_cycles_through_every_disks_row() {
+        let mut state = auto_state();
+        state.focus = Focus::Content;
+        while state.current_screen() != Screen::Disks {
+            state.selected_index += 1;
+        }
+        let mut seen = vec![state.disks_focus_index];
+        for _ in 1..DISKS_ROW_COUNT {
+            move_disks_down(&mut state);
+            seen.push(state.disks_focus_index);
+        }
+        assert_eq!(seen, (0..DISKS_ROW_COUNT).collect::<Vec<_>>());
+        move_disks_down(&mut state);
+        assert_eq!(state.disks_focus_index, 0);
+        move_disks_up(&mut state);
+        assert_eq!(state.disks_focus_index, DISKS_ROW_CONTINUE);
     }
 }

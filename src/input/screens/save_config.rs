@@ -25,8 +25,11 @@ pub(crate) fn change_config_value(_app: &mut AppState, _next: bool) {}
 pub(crate) fn handle_enter_config(app: &mut AppState) {
     match app.config_focus_index {
         0 => {
-            app.save_config();
-            app.open_info_popup("Configuration saved.".into());
+            let message = match app.save_config() {
+                Ok(path) => format!("Configuration saved to {}.", path.display()),
+                Err(e) => format!("Configuration not saved: {e}"),
+            };
+            app.open_info_popup(message);
         }
         1 => {
             app.open_config_load_popup();

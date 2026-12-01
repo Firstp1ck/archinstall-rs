@@ -1,0 +1,71 @@
+# A loaded configuration whose hostname carries shell syntax must be refused before anything
+# is erased.
+#
+# Audit F26: the hostname popup only checked for ASCII, and a loaded configuration skipped even
+# that, so `vmh;reboot` went into `printf ... > /etc/hostname` inside arch-chroot. The install
+# gate now checks the hostname, timezone and every package name pacstrap receives.
+#
+# Owner: fix/misc follow-ups (F26). Status: see the README table.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Manual Partitioning"
+label = "gpt"
+wipe = true
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "systemd-boot"
+
+[system]
+hostname = "vmh;reboot"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+base = "baseline-ext4-sdboot"
+description = "Loaded hostname with shell syntax is refused before erasing"
+owner = "fix/misc"
+status = "validated"
+
+[install]
+expect_refusal = "Hostname must be at most 64"

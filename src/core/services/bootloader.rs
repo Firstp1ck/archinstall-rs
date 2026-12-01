@@ -1,6 +1,23 @@
 use crate::core::state::AppState;
-use crate::core::storage::StoragePlan;
+use crate::core::storage::{StoragePlan, ValidationError};
 use std::process::Command;
+
+/// `--boot-directory` for every `grub-install`; grub.cfg is written to `<dir>/grub/grub.cfg`.
+const GRUB_BOOT_DIR: &str = "/boot";
+/// Sets `GRUB_ENABLE_CRYPTODISK=y` in /etc/default/grub, replacing the commented default
+/// line Arch ships or appending it.
+const GRUB_ENABLE_CRYPTODISK_CMD: &str = "sed -i -E 's/^#?[[:space:]]*GRUB_ENABLE_CRYPTODISK=.*/GRUB_ENABLE_CRYPTODISK=y/' /etc/default/grub && \
+{ grep -qx 'GRUB_ENABLE_CRYPTODISK=y' /etc/default/grub || echo 'GRUB_ENABLE_CRYPTODISK=y' >> /etc/default/grub; }";
+
+/// Target-side script that copies EFISTUB kernels to the ESP and rewrites `startup.nsh`;
+/// run once at install time and by the `archinstall-efistub` mkinitcpio post hook.
+pub const EFISTUB_REFRESH_HELPER: &str = "/usr/local/sbin/archinstall-efistub-refresh";
+/// mkinitcpio runs executables in this directory after each image it builds.
+pub const MKINITCPIO_POST_DIR: &str = "/etc/initcpio/post";
+/// Post hook that reruns [`EFISTUB_REFRESH_HELPER`] (EFISTUB without UKI).
+pub const EFISTUB_POST_HOOK: &str = "archinstall-efistub";
+/// Post hook that copies the UKI to `EFI/BOOT/BOOTX64.EFI` (EFISTUB with UKI).
+pub const UKI_FALLBACK_POST_HOOK: &str = "archinstall-uki-fallback";
 
 #[derive(Clone, Debug)]
 pub struct BootloaderPlan {
@@ -49,6 +66,16 @@ pub(crate) fn detect_microcode() -> Option<&'static str> {
     }
 }
 
+/// systemd-boot entry line that loads CPU microcode before the initramfs.
+///
+/// The entry is written by an unquoted heredoc, where `\n` stays two literal
+/// characters; systemd-boot then looks for an initrd named `amd-ucode.img\ninitrd ...`
+/// and the entry fails with "Error preparing initrd: Not found". The line must end in a
+/// real newline.
+fn systemd_boot_ucode_line(ucode: Option<&str>) -> String {
+    ucode.map(|u| format!("initrd  /{u}\n")).unwrap_or_default()
+}
+
 pub struct BootloaderService;
 
 impl BootloaderService {
@@ -57,14 +84,41 @@ impl BootloaderService {
     /// Inputs:
     /// - `encrypted`: When true, resolves LUKS mapper + UUID and emits `rd.luks.name=…` or
     ///   `cryptdevice=UUID=…` based on `/etc/mkinitcpio.conf` hooks; otherwise emits `root=UUID=… rw`.
+    /// - `root_subvolume`: Result of [`StoragePlan::root_subvolume`]. `Ok(Some(name))` appends
+    ///   `rootflags=subvol=<name>` once to every variant; `Ok(None)` leaves the options unchanged.
     ///
     /// Output:
     /// - A shell script body (no surrounding quotes) suitable for `OPTS=$(…)` substitution.
+    ///   For `Err` (unsafe subvolume name) the snippet prints an error to stderr and exits
+    ///   non-zero, so callers must propagate the substitution's status (`OPTS=$(…) || exit 1`).
     ///
     /// Details:
     /// - Strips btrfs `[@subvol]` suffixes from `findmnt` output before `blkid`/`cryptsetup`.
-    pub(crate) fn boot_options_script(encrypted: bool) -> String {
-        let strip_subvol = "rootdev=$(findmnt -n -o SOURCE /); rootdev=\"${rootdev%%\\[*}\"";
+    /// - Without `rootflags` (and without `btrfs subvolume set-default`) the kernel mounts the
+    ///   btrfs top level, which has no `/sbin/init` when the system lives in a subvolume.
+    pub(crate) fn boot_options_script(
+        encrypted: bool,
+        root_subvolume: &Result<Option<String>, ValidationError>,
+    ) -> String {
+        let rootflags = match root_subvolume {
+            Ok(Some(name)) => format!(" rootflags=subvol={name}"),
+            Ok(None) => String::new(),
+            // The name is not repeated here: it is exactly what is unsafe to put in the script.
+            Err(_) => {
+                return "echo 'archinstall-rs: unsafe btrfs root subvolume name; refusing to write kernel options' >&2; exit 1".into();
+            }
+        };
+        // Each lookup must produce a value: an empty one would write `root=UUID= rw`, a kernel
+        // line that cannot find its root, while the install reported success.
+        let strip_subvol = "rootdev=$(findmnt -n -o SOURCE /); rootdev=\"${rootdev%%\\[*}\"; \
+             [ -n \"$rootdev\" ] || { echo 'archinstall-rs: no device is mounted at /' >&2; exit 1; }";
+        let need_uuid = |var: &str, dev: &str| {
+            format!(
+                "[ -n \"${var}\" ] || {{ echo \"archinstall-rs: no UUID for {dev}\" >&2; exit 1; }}"
+            )
+        };
+        let need_root_uuid = need_uuid("rootuuid", "$rootdev");
+        let need_luks_uuid = need_uuid("luksuuid", "$underlying");
         if encrypted {
             format!(
                 "{strip_subvol}; \
@@ -72,21 +126,24 @@ impl BootloaderService {
                  if cryptsetup status \"$mapper\" >/dev/null 2>&1; then \
                    underlying=$(cryptsetup status \"$mapper\" | awk '/device:/{{print $2}}'); \
                    luksuuid=$(blkid -s UUID -o value \"$underlying\" || true); \
+                   {need_luks_uuid}; \
                    if grep -qP '^HOOKS=.*\\bsystemd\\b' /etc/mkinitcpio.conf; then \
-                     echo \"rd.luks.name=$luksuuid=$mapper root=$rootdev rw\"; \
+                     echo \"rd.luks.name=$luksuuid=$mapper root=$rootdev rw{rootflags}\"; \
                    else \
-                     echo \"cryptdevice=UUID=$luksuuid:$mapper root=$rootdev rw\"; \
+                     echo \"cryptdevice=UUID=$luksuuid:$mapper root=$rootdev rw{rootflags}\"; \
                    fi; \
                  else \
                    rootuuid=$(blkid -s UUID -o value \"$rootdev\" || true); \
-                   echo \"root=UUID=$rootuuid rw\"; \
+                   {need_root_uuid}; \
+                   echo \"root=UUID=$rootuuid rw{rootflags}\"; \
                  fi"
             )
         } else {
             format!(
                 "{strip_subvol}; \
                  rootuuid=$(blkid -s UUID -o value \"$rootdev\" || true); \
-                 echo \"root=UUID=$rootuuid rw\""
+                 {need_root_uuid}; \
+                 echo \"root=UUID=$rootuuid rw{rootflags}\""
             )
         }
     }
@@ -301,7 +358,7 @@ done"
         } else {
             // Build non-UKI limine.conf entries for each selected kernel
             let mut conf = format!(
-                "OPTS=$({boot_options_script}); cat > {esp}/limine.conf <<LIMINEOF\ntimeout: 5\n"
+                "OPTS=$({boot_options_script}) || exit 1; cat > {esp}/limine.conf <<LIMINEOF\ntimeout: 5\n"
             );
             for kernel in state.selected_kernels.iter() {
                 let ka = kernel_artifacts(kernel);
@@ -332,7 +389,7 @@ done"
                  install -m 0644 /usr/share/limine/BOOTX64.EFI {esp}/EFI/BOOT/BOOTX64.EFI"
             )));
             out.push(chroot_cmd(&format!(
-                "install -d -m 0755 /etc/pacman.d/hooks && cat > /etc/pacman.d/hooks/99-limine.hook <<HOOK_EOF\n\
+                "install -d -m 0755 /etc/pacman.d/hooks && cat > /etc/pacman.d/hooks/99-limine.hook <<'HOOK_EOF'\n\
 [Trigger]\n\
 Operation = Install\n\
 Operation = Upgrade\n\
@@ -400,7 +457,10 @@ HOOK_EOF"
             esp
         ));
 
-        let boot_options_script = Self::boot_options_script(encrypted);
+        let boot_options_script =
+            Self::boot_options_script(encrypted, &storage_plan.root_subvolume());
+        // grub-mkconfig's 10_linux adds rootflags=subvol= itself; passing it here would duplicate it.
+        let grub_boot_options_script = Self::boot_options_script(encrypted, &Ok(None));
         let uki = Self::uki_requested(state)
             || (state.bootloader_index == 2 && state.is_secure_boot_enabled());
         let ucode = detect_microcode();
@@ -456,16 +516,14 @@ HOOK_EOF"
                             uki_fallback = ka.uki_fallback,
                         )));
                     } else {
-                        let ucode_line = ucode
-                            .map(|u| format!("initrd  /{u}\\n"))
-                            .unwrap_or_default();
+                        let ucode_line = systemd_boot_ucode_line(ucode);
                         cmds.push(chroot_cmd(&format!(
-                            "OPTS=$({boot_options_script}); cat > {esp}/loader/entries/{conf_name}.conf <<EOF\ntitle   Arch Linux{title_suffix}\nlinux   /{vmlinuz}\n{ucode_line}initrd  /{initramfs}\noptions $OPTS\nEOF",
+                            "OPTS=$({boot_options_script}) || exit 1; cat > {esp}/loader/entries/{conf_name}.conf <<EOF\ntitle   Arch Linux{title_suffix}\nlinux   /{vmlinuz}\n{ucode_line}initrd  /{initramfs}\noptions $OPTS\nEOF",
                             vmlinuz = ka.vmlinuz,
                             initramfs = ka.initramfs,
                         )));
                         cmds.push(chroot_cmd(&format!(
-                            "OPTS=$({boot_options_script}); cat > {esp}/loader/entries/{conf_name}-fallback.conf <<EOF\ntitle   Arch Linux{title_suffix} (fallback initramfs)\nlinux   /{vmlinuz}\n{ucode_line}initrd  /{initramfs_fb}\noptions $OPTS\nEOF",
+                            "OPTS=$({boot_options_script}) || exit 1; cat > {esp}/loader/entries/{conf_name}-fallback.conf <<EOF\ntitle   Arch Linux{title_suffix} (fallback initramfs)\nlinux   /{vmlinuz}\n{ucode_line}initrd  /{initramfs_fb}\noptions $OPTS\nEOF",
                             vmlinuz = ka.vmlinuz,
                             initramfs_fb = ka.initramfs_fallback,
                         )));
@@ -480,24 +538,36 @@ HOOK_EOF"
             }
             // 1: grub
             1 => {
+                // GRUB's modules and grub.cfg live in /boot/grub on the root filesystem next to the
+                // kernels, whatever the ESP mountpoint: grub-install's prefix and grub-mkconfig's
+                // output must name the same directory, or GRUB stops at its prompt.
+                //
+                // When /boot is inside LUKS, grub-install refuses to run unless cryptodisk
+                // is enabled; with it, the core image unlocks the volume (asking for the
+                // passphrase) and grub-mkconfig emits the cryptomount lines.
+                if storage_plan.boot_dir_encrypted() {
+                    cmds.push(chroot_cmd(GRUB_ENABLE_CRYPTODISK_CMD));
+                }
                 if state.is_uefi() {
                     cmds.push(chroot_cmd(&format!(
-                        "grub-install --target=x86_64-efi --efi-directory={esp} --bootloader-id=GRUB"
+                        "grub-install --target=x86_64-efi --efi-directory={esp} --boot-directory={GRUB_BOOT_DIR} --bootloader-id=GRUB"
                     )));
                 } else {
                     cmds.push(chroot_cmd(&format!(
-                        "grub-install --target=i386-pc {device}"
+                        "grub-install --target=i386-pc --boot-directory={GRUB_BOOT_DIR} {device}"
                     )));
                 }
 
                 // For LUKS, inject rd.luks.name / root= into GRUB_CMDLINE_LINUX before grub-mkconfig
                 if encrypted {
                     cmds.push(chroot_cmd(
-                        &format!("OPTS=$({boot_options_script}); \
+                        &format!("OPTS=$({grub_boot_options_script}) || exit 1; \
                          sed -i \"s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\\\"$OPTS\\\"|\" /etc/default/grub")
                     ));
                 }
-                cmds.push(chroot_cmd(&format!("grub-mkconfig -o {esp}/grub/grub.cfg")));
+                cmds.push(chroot_cmd(&format!(
+                    "grub-mkconfig -o {GRUB_BOOT_DIR}/grub/grub.cfg"
+                )));
             }
             // 2: EFISTUB — direct kernel boot via firmware
             2 => {
@@ -511,33 +581,30 @@ HOOK_EOF"
                     let first_ka = kernel_artifacts(&first_kernel);
 
                     if uki {
-                        // Copy primary UKI to UEFI standard fallback path
+                        // Copy the primary UKI to the removable-media path. With that copy the
+                        // disk boots even if registering a firmware entry fails below, so a
+                        // missing UKI is the one failure that leaves no boot path.
                         cmds.push(chroot_cmd(&format!(
-                            "install -d -m 0755 {esp}/EFI/BOOT && if [ -f {esp}/EFI/Linux/{uki_default} ]; then \
-                             install -m 0644 {esp}/EFI/Linux/{uki_default} {esp}/EFI/BOOT/BOOTX64.EFI; \
-                             else echo \"WARNING: {esp}/EFI/Linux/{uki_default} missing; UKI fallback copy skipped\"; fi",
+                            "[ -s {esp}/EFI/Linux/{uki_default} ] || {{ echo \"ERROR: {esp}/EFI/Linux/{uki_default} was not built; nothing can boot\" >&2; exit 1; }}; \
+                             install -D -m 0644 {esp}/EFI/Linux/{uki_default} {esp}/EFI/BOOT/BOOTX64.EFI",
                             uki_default = first_ka.uki_default,
                         )));
 
-                        // Pacman hook: refresh fallback copy on kernel upgrade (any selected kernel)
-                        let hook_targets: String = state
-                            .selected_kernels
-                            .iter()
-                            .map(|k| format!("Target = {k}\n"))
-                            .collect();
+                        // mkinitcpio post hook: refresh the removable-media copy after every UKI
+                        // rebuild, whether a kernel, microcode, firmware or mkinitcpio update
+                        // caused it. The heredoc is quoted: `$f` belongs to the hook's shell.
                         cmds.push(chroot_cmd(&format!(
-                            "install -d -m 0755 /etc/pacman.d/hooks && cat > /etc/pacman.d/hooks/99-efistub-uki-fallback.hook <<HOOK_EOF\n\
-[Trigger]\n\
-Operation = Install\n\
-Operation = Upgrade\n\
-Type = Package\n\
-{hook_targets}\
-\n\
-[Action]\n\
-Description = Refresh UEFI fallback UKI copy after kernel upgrade\n\
-When = PostTransaction\n\
-Exec = /bin/sh -c \"for f in {esp}/EFI/Linux/{uki_default} {esp}/EFI/Linux/{uki_fallback}; do [ -f \\\"$f\\\" ] && /usr/bin/install -Dm 0644 \\\"$f\\\" {esp}/EFI/BOOT/BOOTX64.EFI && break; done\"\n\
-HOOK_EOF",
+                            "install -d -m 0755 {post_dir} && cat > {post_dir}/{UKI_FALLBACK_POST_HOOK} <<'HOOK_EOF'\n\
+#!/bin/sh\n\
+# Written by archinstall-rs: copies the rebuilt UKI to the UEFI removable-media path.\n\
+for f in {esp}/EFI/Linux/{uki_default} {esp}/EFI/Linux/{uki_fallback}; do\n\
+  if [ -f \"$f\" ]; then exec /usr/bin/install -Dm 0644 \"$f\" {esp}/EFI/BOOT/BOOTX64.EFI; fi\n\
+done\n\
+echo \"archinstall-rs: no UKI in {esp}/EFI/Linux to copy to EFI/BOOT/BOOTX64.EFI\" >&2\n\
+exit 1\n\
+HOOK_EOF\n\
+chmod 0755 {post_dir}/{UKI_FALLBACK_POST_HOOK}",
+                            post_dir = MKINITCPIO_POST_DIR,
                             uki_default = first_ka.uki_default,
                             uki_fallback = first_ka.uki_fallback,
                         )));
@@ -588,18 +655,21 @@ HOOK_EOF",
                         cmds.push(chroot_cmd(&efi_script));
                     } else {
                         // Non-UKI: startup.nsh with FS-scanning loop (primary kernel only)
-                        // Ensure firmware-loadable artifacts exist on the ESP for EFISTUB paths.
+                        // The kernel and its initramfs must reach the ESP, or the firmware entry
+                        // points at nothing; the fallback initramfs is optional.
                         for kernel in state.selected_kernels.iter() {
                             let ka = kernel_artifacts(kernel);
                             cmds.push(chroot_cmd(&format!(
                                 "install -d -m 0755 {esp}/EFI/Linux && \
-                                 for f in /boot/{vmlinuz} /boot/{initramfs} /boot/{initramfs_fb}; do \
-                                   if [ -f \"$f\" ]; then \
-                                     install -m 0644 \"$f\" {esp}/EFI/Linux/$(basename \"$f\"); \
-                                   else \
-                                     echo \"EFISTUB-DIAG: missing artifact $f; skipping ESP copy\"; \
-                                   fi; \
-                                 done",
+                                 for f in /boot/{vmlinuz} /boot/{initramfs}; do \
+                                   [ -s \"$f\" ] || {{ echo \"ERROR: $f is missing; the EFISTUB entry would not boot\" >&2; exit 1; }}; \
+                                   install -m 0644 \"$f\" {esp}/EFI/Linux/; \
+                                 done; \
+                                 if [ -f /boot/{initramfs_fb} ]; then \
+                                   install -m 0644 /boot/{initramfs_fb} {esp}/EFI/Linux/; \
+                                 else \
+                                   echo \"EFISTUB-DIAG: no /boot/{initramfs_fb}; the fallback entry will not boot\"; \
+                                 fi",
                                 vmlinuz = ka.vmlinuz,
                                 initramfs = ka.initramfs,
                                 initramfs_fb = ka.initramfs_fallback,
@@ -614,43 +684,46 @@ HOOK_EOF",
                         let ucode_nsh = ucode
                             .map(|u| format!(" initrd=%d:\\EFI\\Linux\\{u}"))
                             .unwrap_or_default();
+                        // startup.nsh and its kernel-upgrade refresh share one helper on the
+                        // target. The options are expanded once here (the root UUID and
+                        // subvolume do not change on upgrade) and baked into the helper, so the
+                        // hook needs no shell quoting through pacman's Exec parser.
                         cmds.push(chroot_cmd(&format!(
-                            "OPTS=$({boot_options_script}); cat > {esp}/startup.nsh <<'NSHEOF'\n\
+                            "set -e; OPTS=$({boot_options_script}) || exit 1; \
+install -d -m 0755 /usr/local/sbin; \
+{{ echo \"#!/bin/sh\"; echo \"# Written by archinstall-rs: copies EFISTUB files to the ESP and rewrites startup.nsh.\"; \
+echo \"set -eu\"; echo \"OPTS='$OPTS'\"; cat <<'HELPER_EOF'\n\
+install -d -m 0755 {esp}/EFI/Linux\n\
+for f in /boot/vmlinuz-* /boot/initramfs-*.img /boot/*-ucode.img; do\n\
+  if [ -f \"$f\" ]; then install -m 0644 \"$f\" {esp}/EFI/Linux/\"${{f##*/}}\"; fi\n\
+done\n\
+cat > {esp}/startup.nsh <<NSHEOF\n\
 @echo -off\n\
 for %d in FS0 FS1 FS2 FS3 FS4 FS5 FS6 FS7 FS8 FS9\n\
   if exist %d:\\EFI\\Linux\\{vmlinuz} then\n\
     %d:\\EFI\\Linux\\{vmlinuz} $OPTS{ucode_nsh} initrd=%d:\\EFI\\Linux\\{initramfs}\n\
   endif\n\
 endfor\n\
-NSHEOF\nchmod 0644 {esp}/startup.nsh",
+NSHEOF\n\
+chmod 0644 {esp}/startup.nsh\n\
+HELPER_EOF\n\
+}} > {helper}; chmod 0755 {helper}; {helper}",
+                            helper = EFISTUB_REFRESH_HELPER,
                             vmlinuz = first_ka.vmlinuz,
                             initramfs = first_ka.initramfs,
                         )));
 
-                        // Pacman hook: regenerate startup.nsh on kernel upgrade
-                        let hook_targets: String = state
-                            .selected_kernels
-                            .iter()
-                            .map(|k| format!("Target = {k}\n"))
-                            .collect();
+                        // mkinitcpio post hook: rerun the helper after every initramfs rebuild,
+                        // whether a kernel, microcode, firmware or mkinitcpio update caused it.
                         cmds.push(chroot_cmd(&format!(
-                            "install -d -m 0755 /etc/pacman.d/hooks && cat > /etc/pacman.d/hooks/99-efistub-direct.hook <<HOOK_EOF\n\
-[Trigger]\n\
-Operation = Install\n\
-Operation = Upgrade\n\
-Type = Package\n\
-{hook_targets}\
-\n\
-[Action]\n\
-Description = Refresh EFISTUB startup.nsh after kernel upgrade\n\
-When = PostTransaction\n\
-Exec = /bin/sh -c \"install -d -m 0755 {esp}/EFI/Linux; for f in /boot/vmlinuz-* /boot/initramfs-*.img /boot/*-ucode.img; do [ -f \\\"\\$f\\\" ] && /usr/bin/install -Dm 0644 \\\"\\$f\\\" {esp}/EFI/Linux/\\$(basename \\\"\\$f\\\"); done; OPTS=$({boot_options_script}); cat > {esp}/startup.nsh <<NSH_INNER\\n@echo -off\\nfor %%d in FS0 FS1 FS2 FS3 FS4 FS5 FS6 FS7 FS8 FS9\\n  if exist %%d:\\\\EFI\\\\Linux\\\\{vmlinuz} then\\n    %%d:\\\\EFI\\\\Linux\\\\{vmlinuz} \\$OPTS{ucode_hook} initrd=%%d:\\\\EFI\\\\Linux\\\\{initramfs}\\n  endif\\nendfor\\nNSH_INNER\"\n\
-HOOK_EOF",
-                            vmlinuz = first_ka.vmlinuz,
-                            initramfs = first_ka.initramfs,
-                            ucode_hook = ucode
-                                .map(|u| format!(" initrd=%%d:\\\\EFI\\\\Linux\\\\{u}"))
-                                .unwrap_or_default(),
+                            "install -d -m 0755 {post_dir} && cat > {post_dir}/{EFISTUB_POST_HOOK} <<'HOOK_EOF'\n\
+#!/bin/sh\n\
+# Written by archinstall-rs: copies the rebuilt EFISTUB files to the ESP.\n\
+exec {helper}\n\
+HOOK_EOF\n\
+chmod 0755 {post_dir}/{EFISTUB_POST_HOOK}",
+                            post_dir = MKINITCPIO_POST_DIR,
+                            helper = EFISTUB_REFRESH_HELPER,
                         )));
 
                         // efibootmgr: drop only our EFISTUB labels on this ESP, then register each kernel
@@ -660,13 +733,13 @@ HOOK_EOF",
                             &Self::efistub_first_primary_label(&state.selected_kernels),
                         );
                         let mut efi_script = format!(
-                            "if mountpoint -q /sys/firmware/efi/efivars || mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null; then \
+                            "registered=; if mountpoint -q /sys/firmware/efi/efivars || mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null; then \
                              BOOTSRC=$(findmnt -n -o SOURCE {esp}); \
                              DISK=$(lsblk -no pkname \"$BOOTSRC\"); \
                              PART=$(lsblk -no PARTN \"$BOOTSRC\"); \
                              PARTUUID=$(lsblk -no PARTUUID \"$BOOTSRC\" 2>/dev/null | head -1 | tr 'A-Z' 'a-z'); \
                              {nvram_cleanup}; \
-                             OPTS=$({boot_options_script}); \
+                             OPTS=$({boot_options_script}) || exit 1; \
                              echo \"EFISTUB-DIAG: esp={esp} bootsrc=$BOOTSRC disk=/dev/$DISK part=$PART\"; \
                              if [ -z \"$BOOTSRC\" ] || [ -z \"$DISK\" ] || [ -z \"$PART\" ]; then \
                                echo 'EFISTUB-DIAG: failed to resolve ESP source/disk/partition from findmnt/lsblk'; \
@@ -692,6 +765,7 @@ HOOK_EOF",
                                    fi; \
                                  done; \
                                  out=$(efibootmgr --create --disk \"/dev/$DISK\" --part \"$PART\" --label 'Arch Linux{label_suffix}' --loader '\\EFI\\Linux\\{vmlinuz}' --unicode \"$OPTS {ucode_efi}initrd=\\\\\\\\EFI\\\\\\\\Linux\\\\\\\\{initramfs}\" 2>&1); rc=$?; \
+                                 [ $rc -eq 0 ] && registered=1; \
                                  if [ $rc -ne 0 ]; then \
                                    echo \"WARNING: efibootmgr failed; ESP has {esp}/startup.nsh as fallback\"; \
                                    echo \"EFISTUB-DIAG: primary efibootmgr rc=$rc kernel={kernel}\"; \
@@ -724,7 +798,8 @@ HOOK_EOF",
                              echo 'EFISTUB-DIAG: /sys/firmware/efi state and mounts follow'; \
                              ls -ld /sys/firmware/efi /sys/firmware/efi/efivars 2>/dev/null || true; \
                              mount | grep -i efivarfs || true; \
-                             fi",
+                             fi; \
+                             [ -n \"$registered\" ] || { echo 'ERROR: no firmware boot entry was created for the kernel. Without Unified Kernel Images, EFISTUB needs one; the remaining startup.nsh only runs from a UEFI shell. Enable Unified Kernel Images or choose another bootloader.' >&2; exit 1; }",
                         );
                         cmds.push(chroot_cmd(&efi_script));
                     }
@@ -766,6 +841,99 @@ HOOK_EOF",
 mod tests {
     use super::BootloaderService;
     use crate::app::AppState;
+    use crate::core::storage::ValidationError;
+
+    #[test]
+    fn boot_options_rootflags_appended_once_per_variant() {
+        let plain = BootloaderService::boot_options_script(false, &Ok(Some("@".into())));
+        assert_eq!(plain.matches("rootflags=subvol=@").count(), 1, "{plain}");
+        assert!(
+            plain.contains("root=UUID=$rootuuid rw rootflags=subvol=@\""),
+            "{plain}"
+        );
+
+        let luks = BootloaderService::boot_options_script(true, &Ok(Some("@".into())));
+        // rd.luks.name, cryptdevice and the not-actually-encrypted fallback branch.
+        assert_eq!(
+            luks.matches(" rw rootflags=subvol=@\"").count(),
+            3,
+            "{luks}"
+        );
+        assert!(!luks.contains(" rw\""), "{luks}");
+
+        for encrypted in [false, true] {
+            let none = BootloaderService::boot_options_script(encrypted, &Ok(None));
+            assert!(!none.contains("rootflags"), "{none}");
+        }
+    }
+
+    #[test]
+    fn boot_options_refuse_empty_lookups() {
+        use std::os::unix::fs::PermissionsExt;
+        // Earlier releases printed `root=UUID= rw` and succeeded when blkid found nothing.
+        let base = std::env::temp_dir().join(format!("ai-bootopts-{}", std::process::id()));
+        let run = |name: &str, findmnt: &str, blkid: &str| {
+            let bin = base.join(name);
+            std::fs::create_dir_all(&bin).unwrap();
+            for (cmd, body) in [("findmnt", findmnt), ("blkid", blkid)] {
+                let path = bin.join(cmd);
+                std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let script = BootloaderService::boot_options_script(false, &Ok(None));
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-c", &format!("OPTS=$({script}) || exit 1; echo \"$OPTS\"")])
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned()
+                    + &String::from_utf8_lossy(&out.stderr),
+            )
+        };
+        let (ok, out) = run("nomount", "exit 1", "echo u");
+        assert!(!ok && out.contains("no device is mounted at /"), "{out}");
+        let (ok, out) = run("nouuid", "echo '/dev/vda2[/@]'", "exit 2");
+        assert!(!ok && out.contains("no UUID for /dev/vda2"), "{out}");
+        let (ok, out) = run("ok", "echo '/dev/vda2[/@]'", "echo 1234");
+        assert!(ok && out.trim() == "root=UUID=1234 rw", "{out}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn boot_options_unsafe_subvolume_aborts_the_caller() {
+        let script = BootloaderService::boot_options_script(
+            false,
+            &Err(ValidationError {
+                message: "unsafe".into(),
+            }),
+        );
+        assert!(!script.contains("rootflags"), "{script}");
+        // Same propagation pattern the bootloader call sites use.
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!("OPTS=$({script}) || exit 1; echo reached"))
+            .output()
+            .expect("bash runs");
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("reached"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unsafe btrfs root subvolume"));
+    }
+
+    #[test]
+    fn systemd_boot_ucode_line_ends_in_a_real_newline() {
+        assert_eq!(
+            super::systemd_boot_ucode_line(Some("amd-ucode.img")),
+            "initrd  /amd-ucode.img\n"
+        );
+        assert_eq!(super::systemd_boot_ucode_line(None), "");
+    }
 
     #[test]
     fn effective_bios_grub_disk_passes_through_partition_target() {

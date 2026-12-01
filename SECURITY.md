@@ -100,7 +100,7 @@ Guidelines:
 
 ## Key Areas of Attention (for researchers)
 
-- Partitioning safety checks (mounted devices detection, wipe confirmations)
+- Partitioning safety checks (mounted devices detection, whole-disk erase confirmation)
 - Dry-run mode fidelity (ensuring no writes occur in dry-run)
 - Btrfs, swap, and ESP creation logic (sizes, flags, alignment)
 - LUKS setup (parameters, non-leakage of passphrases)

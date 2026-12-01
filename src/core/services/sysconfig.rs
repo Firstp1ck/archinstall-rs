@@ -1,14 +1,15 @@
+use crate::common::install_cmd::InstallCmd;
 use crate::core::services::bootloader::{BootloaderService, kernel_artifacts};
 use crate::core::state::AppState;
 use crate::core::storage::StoragePlan;
 
 #[derive(Clone, Debug)]
 pub struct SysConfigPlan {
-    pub commands: Vec<String>,
+    pub commands: Vec<InstallCmd>,
 }
 
 impl SysConfigPlan {
-    pub fn new(commands: Vec<String>) -> Self {
+    pub fn new(commands: Vec<InstallCmd>) -> Self {
         Self { commands }
     }
 }
@@ -17,18 +18,19 @@ pub struct SysConfigService;
 
 impl SysConfigService {
     pub fn build_plan(state: &AppState, storage_plan: &StoragePlan) -> SysConfigPlan {
-        let mut cmds: Vec<String> = Vec::new();
+        let mut cmds: Vec<InstallCmd> = Vec::new();
         let encrypted = storage_plan.has_encryption();
         let uki = BootloaderService::uki_requested(state);
-        let boot_options_script = BootloaderService::boot_options_script(encrypted);
+        let boot_options_script =
+            BootloaderService::boot_options_script(encrypted, &storage_plan.root_subvolume());
 
         const MKINITCPIO_P: &str = "out=$(mkinitcpio -P 2>&1); rc=$?; printf '%s\\n' \"$out\"; if [ \"$rc\" -ne 0 ]; then if printf '%s\\n' \"$out\" | grep -q '^==> ERROR:'; then exit \"$rc\"; fi; if printf '%s\\n' \"$out\" | grep -q 'WARNING: errors were encountered during the build'; then echo 'mkinitcpio returned warnings-only non-zero exit; continuing install' >&2; else exit \"$rc\"; fi; fi";
 
         // Helper: wrap a command to run inside the target system via arch-chroot
-        fn chroot_cmd(inner: &str) -> String {
+        fn chroot_cmd(inner: &str) -> InstallCmd {
             // Escape single quotes for safe embedding within single-quoted bash -lc
             let escaped = inner.replace("'", "'\\''");
-            format!("arch-chroot /mnt bash -lc '{escaped}'")
+            InstallCmd::shell(format!("arch-chroot /mnt bash -lc '{escaped}'"))
         }
 
         // Timezone and hardware clock
@@ -37,8 +39,10 @@ impl SysConfigService {
         } else {
             state.timezone_value.clone()
         };
+        // A missing zone would leave a dangling /etc/localtime and the clock in UTC.
         cmds.push(chroot_cmd(&format!(
-            "ln -sf /usr/share/zoneinfo/{timezone} /etc/localtime"
+            "[ -f /usr/share/zoneinfo/{timezone} ] || {{ echo \"ERROR: unknown timezone {timezone}\" >&2; exit 1; }}; \
+             ln -sf /usr/share/zoneinfo/{timezone} /etc/localtime"
         )));
         cmds.push(chroot_cmd("hwclock --systohc"));
 
@@ -93,66 +97,64 @@ impl SysConfigService {
 
         // Enable NetworkManager if chosen
         if state.network_mode_index == 2 {
-            cmds.push("systemctl --root=/mnt enable NetworkManager".into());
+            cmds.push(InstallCmd::shell(
+                "systemctl --root=/mnt enable NetworkManager",
+            ));
         }
 
         // Enable NTP if chosen (avoid timedatectl in chroot)
         if state.ats_enabled {
-            cmds.push("systemctl --root=/mnt enable systemd-timesyncd".into());
+            cmds.push(InstallCmd::shell(
+                "systemctl --root=/mnt enable systemd-timesyncd",
+            ));
         }
 
-        // Root password (set only if provided and confirmed)
+        // Enable SSH daemon when the active profile selects the SSH server type
+        // (openssh installs the `sshd.service` unit on Arch).
+        let profile = state.active_profile();
+        let wants_sshd = profile.server_types.contains_key("sshd");
+        let openssh_in_server_pkgs = profile.has_server_package("sshd", "openssh");
+        let openssh_in_additional_pkgs = state
+            .additional_packages
+            .iter()
+            .any(|p| p.name == "openssh");
+        if wants_sshd && (openssh_in_server_pkgs || openssh_in_additional_pkgs) {
+            cmds.push(InstallCmd::shell("systemctl --root=/mnt enable sshd"));
+        }
+
+        // Root password (set only if provided and confirmed). Dry-run plans the same step;
+        // only the runner decides whether to execute it.
         if !state.root_password.is_empty() && state.root_password == state.root_password_confirm {
-            if state.dry_run {
-                let cmd = "echo \"root:<REDACTED>\" | chpasswd";
-                cmds.push(chroot_cmd(cmd));
-            } else {
-                let pw_escaped = state.root_password.replace('"', "\\\"");
-                let cmd = format!("echo \"root:{pw_escaped}\" | chpasswd");
-                cmds.push(chroot_cmd(&cmd));
-            }
+            cmds.push(InstallCmd::Chpasswd {
+                target_root: "/mnt".into(),
+                entries: vec![("root".into(), state.root_password.clone())],
+            });
         }
 
-        // AUR setup (optional)
+        // AUR helper (optional). One step, so its EXIT trap removes the temporary build user
+        // and its passwordless pacman rule whether the build succeeds or fails; the step
+        // still fails when the build does.
         if state.aur_selected {
-            // Create an unprivileged build user and allow passwordless pacman for dependency install
-            cmds.push(chroot_cmd(
-                "id -u aurbuild >/dev/null 2>&1 || useradd -m -s /bin/bash aurbuild",
-            ));
-            cmds.push(chroot_cmd(
-                "install -d -m0755 /etc/sudoers.d && printf '%s\n' 'aurbuild ALL=(ALL) NOPASSWD: /usr/bin/pacman' > /etc/sudoers.d/aurbuild && chmod 0440 /etc/sudoers.d/aurbuild",
-            ));
-
-            match state.aur_helper_index {
-                Some(1) => {
-                    // paru (Rust toolchain needed)
-                    cmds.push(chroot_cmd(
-                        "pacman -Syu --noconfirm --needed base-devel git rust",
-                    ));
-                    cmds.push(chroot_cmd(
-                        "sudo -u aurbuild bash -lc 'cd /tmp && rm -rf paru && git clone https://aur.archlinux.org/paru.git && cd paru && makepkg -si --noconfirm'",
-                    ));
-                    cmds.push(chroot_cmd(
-                        "sudo -u aurbuild bash -lc 'paru -Syu --noconfirm'",
-                    ));
-                }
-                _ => {
-                    // yay (Go toolchain needed)
-                    cmds.push(chroot_cmd(
-                        "pacman -Syu --noconfirm --needed base-devel git go",
-                    ));
-                    cmds.push(chroot_cmd(
-                        "sudo -u aurbuild bash -lc 'cd /tmp && rm -rf yay && git clone https://aur.archlinux.org/yay.git && cd yay && makepkg -si --noconfirm'",
-                    ));
-                    cmds.push(chroot_cmd(
-                        "sudo -u aurbuild bash -lc 'yay -Syu --noconfirm'",
-                    ));
-                }
-            }
-            // Cleanup temporary build user and artifacts
-            cmds.push(chroot_cmd("rm -rf /tmp/yay /tmp/paru || true"));
-            cmds.push(chroot_cmd("rm -f /etc/sudoers.d/aurbuild || true"));
-            cmds.push(chroot_cmd("userdel -r aurbuild || true"));
+            let (helper, toolchain) = match state.aur_helper_index {
+                Some(1) => ("paru", "rust"),
+                _ => ("yay", "go"),
+            };
+            let script = [
+                "set -e".to_string(),
+                "cleanup() { rm -f /etc/sudoers.d/aurbuild; userdel -r aurbuild 2>/dev/null || true; rm -rf /tmp/yay /tmp/paru; }".into(),
+                "trap cleanup EXIT".into(),
+                "id -u aurbuild >/dev/null 2>&1 || useradd -m -s /bin/bash aurbuild".into(),
+                "install -d -m0755 /etc/sudoers.d".into(),
+                "printf '%s\\n' 'aurbuild ALL=(ALL) NOPASSWD: /usr/bin/pacman' > /etc/sudoers.d/aurbuild".into(),
+                "chmod 0440 /etc/sudoers.d/aurbuild".into(),
+                format!("pacman -Syu --noconfirm --needed base-devel git {toolchain}"),
+                format!(
+                    "sudo -u aurbuild bash -lc 'cd /tmp && rm -rf {helper} && git clone https://aur.archlinux.org/{helper}.git && cd {helper} && makepkg -si --noconfirm'"
+                ),
+                format!("{helper} --version"),
+            ]
+            .join("\n");
+            cmds.push(chroot_cmd(&script));
         }
 
         // UKI: kernel cmdline file, output dir, and preset per kernel must exist before mkinitcpio -P.

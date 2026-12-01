@@ -1,0 +1,18 @@
+# Limine on a BIOS machine with a manual GPT layout but no BIOS boot partition: refused.
+#
+# `limine bios-install` stops with "Installing to a GPT device, but no BIOS boot partition
+# specified or detected" after partitioning, formatting and pacstrap (seen in the first run
+# of bios-limine-manual-fat-boot). The installer now refuses the layout before erasing.
+#
+# Owner: feat/auto-layout-filesystems. Status: see the README table.
+
+[scenario]
+base = "bios-limine-manual-fat-boot"
+description = "BIOS, manual GPT with FAT32 /boot but no BIOS_BOOT, Limine: refused"
+
+[install]
+expect_refusal = "Limine on a BIOS machine with a GPT disk needs a BIOS boot partition"
+partitions = [
+  { kind = "BOOT", fs = "fat32", mountpoint = "/boot", size_gib = 1 },
+  { kind = "ROOT", fs = "ext4", mountpoint = "/" },
+]

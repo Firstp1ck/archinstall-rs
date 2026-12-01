@@ -1,0 +1,110 @@
+# Best-effort partitioning with LUKS on the root partition, btrfs "standard" subvolumes,
+# systemd-boot with Unified Kernel Images, Minimal experience.
+#
+# Covers: F03 encrypted case (rootflags=subvol=@ inside the UKI command line) and F02 (a
+# confirmed, non-empty LUKS passphrase entered in the TUI; no interactive cryptsetup
+# fallback). The boot phase types the passphrase on the VGA keyboard via QEMU's monitor,
+# so it must stay [a-z0-9].
+#
+# Owner: F03 (with F02). Status: validated, install and boot (including the harness's sendkey
+# LUKS unlock), in the full sweep of fix/misc at e581d9c.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Best-effort partition layout"
+btrfs_subvolume_preset = "standard"
+
+[disk_encryption]
+encryption_type = "LUKS"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "systemd-boot"
+
+[system]
+hostname = "vmhluks"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = true
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+description = "Best-effort layout, LUKS + btrfs standard subvolumes, systemd-boot with UKI"
+owner = "F03"
+status = "validated"
+firmware = "uefi"
+install_timeout = 2700
+boot_timeout = 360
+
+[credentials]
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+luks_passphrase = "lukspass42"
+
+[install]
+disk_mode = "auto"
+target_disk = "/dev/vda"
+
+[[assert]]
+# -v drops the "[/@]" subvolume suffix; -s lists the device and then its parents.
+name = "root is backed by a dm-crypt device"
+cmd = "lsblk -nso TYPE \"$(findmnt -nvo SOURCE /)\""
+contains = "crypt"
+
+[[assert]]
+name = "root is mounted from the @ subvolume"
+cmd = "findmnt -no OPTIONS /"
+contains = "subvol=/@"
+
+[[assert]]
+name = "kernel command line names the @ subvolume"
+cmd = "cat /proc/cmdline"
+contains = "rootflags=subvol=@"
+
+[[assert]]
+# systemd-stub sets StubInfo only when it started this boot, so a UKI that merely exists on
+# the ESP next to a non-UKI default entry does not satisfy it.
+name = "this boot went through systemd-stub (a UKI)"
+cmd = "test -e /sys/firmware/efi/efivars/StubInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+expect_rc = 0
+
+[[assert]]
+name = "systemd-boot is installed"
+cmd = "bootctl is-installed"
+expect_rc = 0

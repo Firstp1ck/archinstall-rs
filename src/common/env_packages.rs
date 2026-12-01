@@ -45,7 +45,6 @@ pub fn get_env_packages(env_name: &str) -> Vec<&'static str> {
             "xdg-utils",
         ],
         "Budgie" => vec![
-            "arc-gtk-theme",
             "budgie",
             "mate-terminal",
             "nemo",
@@ -63,7 +62,7 @@ pub fn get_env_packages(env_name: &str) -> Vec<&'static str> {
         ],
         "Cinnamon" => vec![
             "blueman",
-            "blue-utils",
+            "bluez-utils",
             "cinnamon",
             "engrampa",
             "gnome-keyring",
@@ -73,20 +72,6 @@ pub fn get_env_packages(env_name: &str) -> Vec<&'static str> {
             "system-config-printer",
             "xdg-user-dirs-gtk",
             "xed",
-            "htop",
-            "iwd",
-            "nano",
-            "openssh",
-            "smartmontools",
-            "vim",
-            "wget",
-            "wireless_tools",
-            "wpa_supplicant",
-            "xdg-utils",
-        ],
-        "Cutefish" => vec![
-            "cutefish",
-            "noto-fonts",
             "htop",
             "iwd",
             "nano",
@@ -185,10 +170,10 @@ pub fn get_env_packages(env_name: &str) -> Vec<&'static str> {
         ],
         "Lxqt" => vec![
             "breeze-icons",
-            "leafpad",
+            "featherpad",
             "oxygen-icons",
             "slock",
-            "ttf-freefont",
+            "gnu-free-fonts",
             "xdg-utils",
             "htop",
             "iwd",
@@ -292,5 +277,29 @@ pub fn get_env_packages(env_name: &str) -> Vec<&'static str> {
             "xdg-utils",
         ],
         _ => vec![],
+    }
+}
+
+/// Default packages for a server type, as listed in its package pane.
+pub fn get_server_packages(server: &str) -> Vec<&'static str> {
+    match server {
+        "Cockpit" => vec!["cockpit", "packagekit", "udisks2"],
+        "Docker" => vec!["docker"],
+        "Lighttpd" => vec!["lighttpd"],
+        "Mariadb" => vec!["mariadb"],
+        "Nginx" => vec!["nginx"],
+        "Postgresql" => vec!["postgresql"],
+        "Tomcat" => vec!["tomcat10"],
+        "httpd" => vec!["apache"],
+        "sshd" => vec!["openssh"],
+        _ => Vec::new(),
+    }
+}
+
+/// Default packages for an Xorg type, as listed in its package pane.
+pub fn get_xorg_packages(xorg: &str) -> Vec<&'static str> {
+    match xorg {
+        "Xorg" => vec!["xorg-server"],
+        _ => Vec::new(),
     }
 }

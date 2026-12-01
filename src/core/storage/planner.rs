@@ -5,18 +5,60 @@ pub struct StoragePlanner;
 
 impl StoragePlanner {
     pub fn compile(state: &AppState) -> Result<StoragePlan, Vec<ValidationError>> {
-        let plan = match state.disks_mode_index {
-            0 => Self::compile_automatic(state)?,
-            1 => Self::compile_manual(state)?,
-            _ => Self::compile_pre_mounted(state)?,
-        };
-
-        let errors = plan.validate();
-        if !errors.is_empty() {
-            return Err(errors);
+        let (plan, mut errors) = Self::compile_storage(state);
+        if let Some(e) = plan.as_ref().and_then(|p| boot_layout_error(state, p)) {
+            errors.push(e);
         }
+        match plan {
+            Some(plan) if errors.is_empty() => Ok(plan),
+            _ => Err(errors),
+        }
+    }
 
-        Ok(plan)
+    /// The storage plan as the Disks screen judges it, with the boot-layout problem split off.
+    ///
+    /// The Bootloader and UKI screens come after Disks, so a layout that only conflicts with
+    /// the current (often still default) bootloader selection is returned as a notice, not an
+    /// error. `compile` keeps it an error, so Install still refuses the combination.
+    pub fn compile_with_boot_notice(
+        state: &AppState,
+    ) -> Result<(StoragePlan, Option<ValidationError>), Vec<ValidationError>> {
+        match Self::compile_storage(state) {
+            (Some(plan), errors) if errors.is_empty() => {
+                let notice = boot_layout_error(state, &plan);
+                Ok((plan, notice))
+            }
+            (_, errors) => Err(errors),
+        }
+    }
+
+    fn compile_storage(state: &AppState) -> (Option<StoragePlan>, Vec<ValidationError>) {
+        // Checked up front but reported together with layout errors, so a missing
+        // passphrase does not hide other problems on screens that show this result.
+        let credentials_error = luks_credentials_error(state);
+        let (plan, mut errors) = Self::compile_layout(state);
+        if let Some(e) = credentials_error {
+            errors.insert(0, e);
+        }
+        (plan, errors)
+    }
+
+    fn compile_layout(state: &AppState) -> (Option<StoragePlan>, Vec<ValidationError>) {
+        let compiled = match state.disks_mode_index {
+            0 => Self::compile_automatic(state),
+            1 => Self::compile_manual(state),
+            _ => Self::compile_pre_mounted(state),
+        };
+        match compiled {
+            Ok(plan) => {
+                let mut errors = plan.validate();
+                if state.disks_mode_index == 1 {
+                    errors.extend(firmware_layout_errors(state, &plan));
+                }
+                (Some(plan), errors)
+            }
+            Err(errors) => (None, errors),
+        }
     }
 
     fn compile_automatic(state: &AppState) -> Result<StoragePlan, Vec<ValidationError>> {
@@ -35,37 +77,47 @@ impl StoragePlanner {
         };
         let align = state.disks_align.clone().unwrap_or_else(|| "1MiB".into());
         let is_uefi = state.is_uefi();
+        // Limine reads its stage 3, limine.conf and the kernels only from FAT, so on BIOS it
+        // gets a FAT /boot partition. On GPT that follows a BIOS boot partition, which `limine
+        // bios-install` needs for its stage 2 just as GRUB does for its core image; on msdos
+        // both use the gap after the MBR, and msdos has no BIOS boot partition type.
+        let limine_bios = !is_uefi && state.bootloader_index == 3;
+        let bios_boot = !is_uefi && label == DiskLabel::Gpt;
         let luks = state.disk_encryption_type_index == 1;
 
         let mut partitions = Vec::new();
         let mut mounts = Vec::new();
         let mut part_num: u32 = 1;
 
-        if is_uefi {
-            partitions.push(PlannedPartition {
-                number: part_num,
-                role: PartitionRole::Esp,
-                start: align.clone(),
-                end: "1025MiB".into(),
-                filesystem: FilesystemSpec {
-                    fstype: "fat32".into(),
-                    mkfs_options: vec![],
-                },
-                flags: vec![PartitionFlag::Esp],
-                encryption: None,
-                subvolumes: vec![],
-            });
-            let esp_path = StoragePlan::partition_path(&device_path, part_num);
-            mounts.push(PlannedMount {
-                source: esp_path,
-                target: "/mnt/boot".into(),
-                fstype: "vfat".into(),
-                options: vec![],
-                is_swap: false,
-                subvolume: None,
-            });
-            part_num += 1;
-        } else {
+        let fat_boot_partition = |number: u32, start: String, end: &str| PlannedPartition {
+            number,
+            role: PartitionRole::Esp,
+            start,
+            end: end.into(),
+            filesystem: FilesystemSpec {
+                fstype: "fat32".into(),
+                mkfs_options: vec![],
+            },
+            flags: if is_uefi {
+                vec![PartitionFlag::Esp]
+            } else {
+                vec![]
+            },
+            encryption: None,
+            subvolumes: vec![],
+        };
+        let fat_boot_mount = |number: u32| PlannedMount {
+            source: StoragePlan::partition_path(&device_path, number),
+            target: "/mnt/boot".into(),
+            fstype: "vfat".into(),
+            options: vec![],
+            is_swap: false,
+            subvolume: None,
+        };
+
+        // The MiB where the partitions after the boot partitions start.
+        let mut next_mib: u64 = 1;
+        if bios_boot {
             partitions.push(PlannedPartition {
                 number: part_num,
                 role: PartitionRole::BiosBoot,
@@ -80,17 +132,41 @@ impl StoragePlanner {
                 subvolumes: vec![],
             });
             part_num += 1;
+            next_mib = 2;
+        }
+        if is_uefi || limine_bios {
+            let start = if next_mib == 1 {
+                align.clone()
+            } else {
+                format!("{next_mib}MiB")
+            };
+            next_mib += 1024;
+            partitions.push(fat_boot_partition(
+                part_num,
+                start,
+                &format!("{next_mib}MiB"),
+            ));
+            mounts.push(fat_boot_mount(part_num));
+            part_num += 1;
         }
 
-        let swap_start = if is_uefi { "1025MiB" } else { "2MiB" };
+        let swap_start_mib = next_mib;
+        let swap_end_mib = swap_start_mib + state.swap_size_mib;
+        // The first partition honours the alignment setting, as the boot partitions do.
+        let mib_or_align = |mib: u64| {
+            if mib == 1 {
+                align.clone()
+            } else {
+                format!("{mib}MiB")
+            }
+        };
 
         if state.swap_enabled {
-            let swap_end = if is_uefi { "5121MiB" } else { "4098MiB" };
             partitions.push(PlannedPartition {
                 number: part_num,
                 role: PartitionRole::Swap,
-                start: swap_start.into(),
-                end: swap_end.into(),
+                start: mib_or_align(swap_start_mib),
+                end: format!("{swap_end_mib}MiB"),
                 filesystem: FilesystemSpec {
                     fstype: "linux-swap".into(),
                     mkfs_options: vec![],
@@ -112,40 +188,42 @@ impl StoragePlanner {
         }
 
         let root_start = if state.swap_enabled {
-            if is_uefi { "5121MiB" } else { "4098MiB" }
+            format!("{swap_end_mib}MiB")
         } else {
-            swap_start
+            mib_or_align(swap_start_mib)
         };
 
         let encryption = if luks {
-            let pw = if state.disk_encryption_password.is_empty() {
-                None
-            } else {
-                Some(state.disk_encryption_password.clone())
-            };
             Some(EncryptionSpec {
                 method: EncryptionMethod::Luks2,
                 mapper_name: "cryptroot".into(),
-                passphrase: pw,
+                passphrase: state.disk_encryption_password.clone(),
             })
         } else {
             None
         };
 
-        let preset = match state.btrfs_subvolume_preset {
-            1 => BtrfsSubvolumePreset::Standard,
-            2 => BtrfsSubvolumePreset::Extended,
-            _ => BtrfsSubvolumePreset::Flat,
+        let root_fs = state.auto_root_filesystem;
+        // The preset is kept in the state (and the config) when another filesystem is chosen,
+        // so switching back to btrfs restores it; it only applies to a btrfs root.
+        let subvolumes = if root_fs == AutoRootFilesystem::Btrfs {
+            match state.btrfs_subvolume_preset {
+                1 => BtrfsSubvolumePreset::Standard,
+                2 => BtrfsSubvolumePreset::Extended,
+                _ => BtrfsSubvolumePreset::Flat,
+            }
+            .subvolumes()
+        } else {
+            Vec::new()
         };
-        let subvolumes = preset.subvolumes();
 
         partitions.push(PlannedPartition {
             number: part_num,
             role: PartitionRole::Root,
-            start: root_start.into(),
+            start: root_start,
             end: "100%".into(),
             filesystem: FilesystemSpec {
-                fstype: "btrfs".into(),
+                fstype: root_fs.name().into(),
                 mkfs_options: vec![],
             },
             flags: vec![],
@@ -160,13 +238,13 @@ impl StoragePlanner {
         };
 
         if subvolumes.is_empty() {
-            // Flat: single root mount, no subvolumes
+            // A non-btrfs root or the flat preset: single root mount, no subvolumes
             mounts.insert(
                 0,
                 PlannedMount {
                     source: root_source,
                     target: "/mnt".into(),
-                    fstype: "btrfs".into(),
+                    fstype: root_fs.name().into(),
                     options: vec![],
                     is_swap: false,
                     subvolume: None,
@@ -210,7 +288,9 @@ impl StoragePlanner {
         let device = PlannedDevice {
             path: device_path,
             label,
-            wipe: state.disks_wipe,
+            // partition_commands always recreates the label, so existing partitions are
+            // destroyed either way; the plan must not claim otherwise.
+            wipe: true,
             partitions,
         };
 
@@ -278,6 +358,27 @@ impl StoragePlanner {
                 });
             }
 
+            if let Some(start) = spec.start.as_deref()
+                && let Ok(start) = start.trim().parse::<u64>()
+                && start < super::PARTITION_ALIGN_BYTES
+            {
+                pre_errors.push(ValidationError {
+                    message: format!(
+                        "{label}: starts at byte {start}, inside the first MiB that holds the \
+                         partition table; start it at 1 MiB (1048576) or later"
+                    ),
+                });
+            }
+
+            if let Some(sz) = spec.size.as_deref()
+                && super::spec_size_is_byte_length(sz)
+                && sz.trim().parse::<u64>() == Ok(0)
+            {
+                pre_errors.push(ValidationError {
+                    message: format!("{label}: size must be greater than zero"),
+                });
+            }
+
             if let Some(sz) = spec.size.as_deref()
                 && super::spec_size_is_byte_length(sz)
                 && spec
@@ -315,19 +416,7 @@ impl StoragePlanner {
         };
 
         let mut sorted_specs = state.disks_partitions.clone();
-        sorted_specs.sort_by(|a, b| {
-            let sa = a
-                .start
-                .as_ref()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            let sb = b
-                .start
-                .as_ref()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            sa.cmp(&sb)
-        });
+        sorted_specs.sort_by_key(spec_start_sort_key);
 
         #[derive(Clone, Copy)]
         enum PrevRegion {
@@ -425,15 +514,10 @@ impl StoragePlanner {
                     PartitionRole::Home => "crypthome",
                     _ => "cryptdev",
                 };
-                let pw = if state.disk_encryption_password.is_empty() {
-                    None
-                } else {
-                    Some(state.disk_encryption_password.clone())
-                };
                 Some(EncryptionSpec {
                     method: EncryptionMethod::Luks2,
                     mapper_name: mapper.into(),
-                    passphrase: pw,
+                    passphrase: state.disk_encryption_password.clone(),
                 })
             } else {
                 None
@@ -574,7 +658,9 @@ impl StoragePlanner {
         let device = PlannedDevice {
             path: device_path,
             label,
-            wipe: state.disks_wipe,
+            // partition_commands always recreates the label, so existing partitions are
+            // destroyed either way; the plan must not claim otherwise.
+            wipe: true,
             partitions,
         };
 
@@ -587,48 +673,54 @@ impl StoragePlanner {
     }
 
     fn compile_pre_mounted(state: &AppState) -> Result<StoragePlan, Vec<ValidationError>> {
-        let mut mounts = Vec::new();
-
-        // Detect mounts under /mnt via findmnt -J -R
-        let findmnt_result = std::process::Command::new("findmnt")
+        let findmnt = std::process::Command::new("findmnt")
             .args(["-J", "-R", "--target", "/mnt"])
-            .output();
-
-        match findmnt_result {
-            Ok(out) if out.status.success() => {
-                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
-                    && let Some(filesystems) = json.get("filesystems").and_then(|v| v.as_array())
-                {
-                    collect_findmnt_mounts(filesystems, &mut mounts);
-                }
-            }
-            _ => {
-                return Err(vec![ValidationError {
-                    message: "Failed to detect mounts under /mnt (findmnt failed). \
-                              Ensure filesystems are mounted at /mnt before selecting pre-mounted mode."
-                        .into(),
-                }]);
-            }
-        }
-
-        // Detect active swap devices
-        if let Ok(out) = std::process::Command::new("swapon")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| out.stdout);
+        let swapon = std::process::Command::new("swapon")
             .args(["--raw", "--noheadings"])
             .output()
-            && out.status.success()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default();
+        Self::pre_mounted_plan_from(state, findmnt.as_deref(), &swapon)
+    }
+
+    /// The pre-mounted plan from `findmnt -J -R --target /mnt` output (`None` when findmnt
+    /// failed) and `swapon --raw --noheadings` output; separate from the probes so tests can
+    /// feed real tool output.
+    pub(crate) fn pre_mounted_plan_from(
+        state: &AppState,
+        findmnt_json: Option<&[u8]>,
+        swapon: &str,
+    ) -> Result<StoragePlan, Vec<ValidationError>> {
+        let mut mounts = Vec::new();
+        let Some(findmnt_json) = findmnt_json else {
+            return Err(vec![ValidationError {
+                message: "Failed to detect mounts under /mnt (findmnt failed). \
+                          Ensure filesystems are mounted at /mnt before selecting pre-mounted mode."
+                    .into(),
+            }]);
+        };
+        if let Ok(json) = serde_json::from_slice::<serde_json::Value>(findmnt_json)
+            && let Some(filesystems) = json.get("filesystems").and_then(|v| v.as_array())
         {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                if let Some(device) = line.split_whitespace().next() {
-                    mounts.push(PlannedMount {
-                        source: device.to_string(),
-                        target: String::new(),
-                        fstype: "swap".into(),
-                        options: vec![],
-                        is_swap: true,
-                        subvolume: None,
-                    });
-                }
+            collect_findmnt_mounts(filesystems, &mut mounts);
+        }
+
+        for line in swapon.lines() {
+            if let Some(device) = line.split_whitespace().next() {
+                mounts.push(PlannedMount {
+                    source: device.to_string(),
+                    target: String::new(),
+                    fstype: "swap".into(),
+                    options: vec![],
+                    is_swap: true,
+                    subvolume: None,
+                });
             }
         }
 
@@ -642,14 +734,17 @@ impl StoragePlanner {
             });
         }
 
+        // UEFI firmware reads only FAT, and the bootloader steps take the ESP from the vfat
+        // mount (StoragePlan::esp_mount), so another filesystem there is not an ESP.
         let is_uefi = state.is_uefi();
         if is_uefi {
-            let has_boot = mounts
+            let has_esp = mounts
                 .iter()
-                .any(|m| m.target == "/mnt/boot" || m.target == "/mnt/efi");
-            if !has_boot {
+                .any(|m| (m.target == "/mnt/boot" || m.target == "/mnt/efi") && m.fstype == "vfat");
+            if !has_esp {
                 errors.push(ValidationError {
-                    message: "UEFI system detected but no ESP mounted at /mnt/boot or /mnt/efi"
+                    message: "UEFI system detected but no FAT (vfat) ESP mounted at /mnt/boot \
+                              or /mnt/efi"
                         .into(),
                 });
             }
@@ -728,11 +823,215 @@ fn collect_findmnt_mounts(fs_array: &[serde_json::Value], mounts: &mut Vec<Plann
     }
 }
 
+/// Whether the current selection would encrypt any partition with LUKS.
+///
+/// Mirrors the planner: automatic mode uses the Disk Encryption type, manual mode the
+/// per-partition `encrypt` flag of specs on the selected disk; pre-mounted never encrypts.
+pub fn luks_requested(state: &AppState) -> bool {
+    match state.disks_mode_index {
+        0 => state.disk_encryption_type_index == 1,
+        1 => state.disks_partitions.iter().any(|spec| {
+            spec.encrypt.unwrap_or(false)
+                && match (&spec.name, &state.disks_selected_device) {
+                    (Some(spec_device), Some(selected)) => spec_device == selected,
+                    _ => true,
+                }
+        }),
+        _ => false,
+    }
+}
+
+/// Bootloader and ESP mountpoint combinations whose generated boot setup cannot find the kernel.
+///
+/// Kernels and initramfs images are installed to `/boot`. systemd-boot and Limine without UKI
+/// read them from the ESP (Limine on BIOS: from the partition holding `limine.conf`), so an ESP
+/// mounted at `/efi` leaves their entries pointing at missing files; no XBOOTLDR partition or
+/// kernel-copy hook is set up. EFISTUB without UKI copies kernels to the ESP only when it is
+/// at `/boot`. On BIOS the install gate switches systemd-boot and EFISTUB to GRUB, and UKI is
+/// not offered as a remedy because Limine's UKI entries use the EFI protocol. Limine on BIOS
+/// also needs `/boot` on FAT, the only filesystem (besides ISO9660) it reads. Install refuses
+/// these through `compile`; the Disks screen shows them as a notice
+/// (`compile_with_boot_notice`).
+pub fn boot_layout_error(state: &AppState, plan: &StoragePlan) -> Option<ValidationError> {
+    if state.bootloader_index == 3 && !state.is_uefi() {
+        return limine_bios_layout_error(plan).map(|message| ValidationError { message });
+    }
+    if plan.esp_chroot_mountpoint() != "/efi" {
+        return None;
+    }
+    let message = match (state.bootloader_index, state.is_uefi(), state.uki_enabled) {
+        (0, true, false) | (3, true, false) => format!(
+            "{} without UKI requires the ESP mounted at /boot (kernel files must reside on the \
+             ESP). Either mount the ESP at /boot, enable Unified Kernel Images, or choose GRUB.",
+            if state.bootloader_index == 0 {
+                "systemd-boot"
+            } else {
+                "Limine"
+            }
+        ),
+        (2, true, false) => "Efistub (experimental) without UKI requires the ESP mounted at /boot \
+             (kernel files must reside on the ESP). Either mount the ESP at /boot, or enable \
+             Unified Kernel Images."
+            .to_string(),
+        _ => return None,
+    };
+    Some(ValidationError { message })
+}
+
+/// Limine on BIOS loads `limine.conf`, `limine-bios.sys` and the kernels from `/boot`, and
+/// its BIOS stage reads only FAT (and ISO 9660); on any other filesystem the installed disk
+/// stops at "Stage 3 file not found". The best-effort layout gives Limine on BIOS a FAT
+/// `/boot`; a manual or pre-mounted `/boot` on the root filesystem or on any other type is
+/// refused before the disk is touched.
+fn limine_bios_layout_error(plan: &StoragePlan) -> Option<String> {
+    if plan.esp_chroot_mountpoint() == "/efi" {
+        return Some(
+            "Limine on BIOS reads kernels from the partition mounted at /efi, but they are \
+             installed to /boot. Mount that partition at /boot, or choose GRUB."
+                .into(),
+        );
+    }
+    let boot = plan
+        .mounts
+        .iter()
+        .find(|m| m.target == "/mnt/boot" && !m.is_swap);
+    match boot {
+        Some(m) if m.fstype == "vfat" => None,
+        Some(m) => Some(format!(
+            "Limine on BIOS reads its files and the kernels only from FAT, but /boot is {}. \
+             Format the partition at /boot as FAT32, or choose GRUB.",
+            m.fstype
+        )),
+        None => Some(
+            "Limine on BIOS reads its files and the kernels only from FAT, but /boot is on the \
+             root filesystem. Add a FAT32 partition at /boot (and a BIOS_BOOT partition on \
+             GPT), or choose GRUB."
+                .into(),
+        ),
+    }
+}
+
+/// Order in which manual specs become partitions 1, 2, …; the Disks preview uses it too.
+pub(crate) fn spec_start_sort_key(spec: &crate::core::types::DiskPartitionSpec) -> u64 {
+    spec.start
+        .as_ref()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Boot partitions a manual layout lacks (or has wrongly) for this machine's firmware and the
+/// selected bootloader. Decided from the real firmware, not guessed from the layout.
+fn firmware_layout_errors(state: &AppState, plan: &StoragePlan) -> Vec<ValidationError> {
+    let mut errors = Vec::new();
+    let mut error = |message: String| errors.push(ValidationError { message });
+    for device in &plan.devices {
+        let esps: Vec<&PlannedPartition> = device
+            .partitions
+            .iter()
+            .filter(|p| p.role == PartitionRole::Esp)
+            .collect();
+        let has_bios_boot = device
+            .partitions
+            .iter()
+            .any(|p| p.role == PartitionRole::BiosBoot);
+        if state.is_uefi() {
+            if esps.is_empty() {
+                error(
+                    "This machine boots with UEFI, so the layout needs an EFI system partition: \
+                     add a BOOT partition with FAT32."
+                        .into(),
+                );
+            }
+            for esp in &esps {
+                let fs = esp.filesystem.fstype.as_str();
+                if !matches!(fs, "fat32" | "fat16" | "fat12") {
+                    error(format!(
+                        "The EFI system partition #{} on {} uses {fs}; UEFI firmware only reads \
+                         FAT. Use FAT32.",
+                        esp.number, device.path
+                    ));
+                }
+            }
+        } else if matches!(state.bootloader_index, 1 | 3)
+            && device.label == DiskLabel::Gpt
+            && !has_bios_boot
+        {
+            // grub-install and `limine bios-install` both embed their second stage in the
+            // BIOS boot partition on GPT, and both refuse to install without one. A BIOS boot
+            // partition on msdos is refused for every bootloader by `StoragePlan::validate`.
+            let loader = if state.bootloader_index == 1 {
+                "GRUB"
+            } else {
+                "Limine"
+            };
+            error(format!(
+                "{loader} on a BIOS machine with a GPT disk needs a BIOS boot partition: add a \
+                 BIOS_BOOT partition (1 MiB, no filesystem)."
+            ));
+        }
+    }
+    errors
+}
+
+/// Credential problem that blocks a LUKS install, if any.
+///
+/// Configs never store the passphrase, so after a config load this reports it as missing
+/// until the user re-enters it.
+pub fn luks_credentials_error(state: &AppState) -> Option<ValidationError> {
+    if !luks_requested(state) {
+        return None;
+    }
+    let confirmed = !state.disk_encryption_password.is_empty()
+        && state.disk_encryption_password == state.disk_encryption_password_confirm;
+    // The Disk Encryption screen only accepts input in automatic mode, so pointing a
+    // manual-mode user there would send them to a screen they cannot use.
+    let message = if state.disks_mode_index == 1 && !confirmed {
+        "Manual partitions marked for encryption need a LUKS passphrase, but manual mode \
+         cannot set one yet. Remove the encrypt flag or use automatic partitioning."
+    } else if state.disk_encryption_password.is_empty() {
+        "LUKS passphrase is not set. Enter and confirm it on the Disk Encryption screen \
+         (configs never store it, so re-enter it after loading a config)."
+    } else if state.disk_encryption_password != state.disk_encryption_password_confirm {
+        "LUKS passphrase is not confirmed (confirmation is empty or does not match). \
+         Re-enter it on the Disk Encryption screen."
+    } else {
+        return None;
+    };
+    Some(ValidationError {
+        message: message.into(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use crate::common::install_cmd::InstallCmd;
+
+    fn assert_structured_luks_format(cmd: &InstallCmd, expected_device: &str) {
+        match cmd {
+            InstallCmd::CryptsetupLuksFormat { device, passphrase } => {
+                assert_eq!(device, expected_device);
+                assert!(!passphrase.is_empty());
+            }
+            other => panic!("expected stdin luksFormat, got {}", other.for_log()),
+        }
+    }
+
+    fn assert_structured_luks_open(cmd: &InstallCmd, expected_device: &str, expected_mapper: &str) {
+        match cmd {
+            InstallCmd::CryptsetupOpen {
+                device,
+                mapper,
+                passphrase,
+            } => {
+                assert_eq!(device, expected_device);
+                assert_eq!(mapper, expected_mapper);
+                assert!(!passphrase.is_empty());
+            }
+            other => panic!("expected stdin cryptsetup open, got {}", other.for_log()),
+        }
+    }
 
     fn partition_cmds_joined(cmds: &[InstallCmd]) -> String {
         cmds.iter()
@@ -802,7 +1101,7 @@ mod tests {
             Some(EncryptionSpec {
                 method: EncryptionMethod::Luks2,
                 mapper_name: "cryptroot".into(),
-                passphrase: None,
+                passphrase: "test-pass".into(),
             })
         } else {
             None
@@ -907,7 +1206,7 @@ mod tests {
             Some(EncryptionSpec {
                 method: EncryptionMethod::Luks2,
                 mapper_name: "cryptroot".into(),
-                passphrase: None,
+                passphrase: "test-pass".into(),
             })
         } else {
             None
@@ -1007,15 +1306,9 @@ mod tests {
             cmds[10].for_log(),
             "modprobe -q dm_crypt 2>/dev/null || modprobe -q dm-crypt 2>/dev/null || true"
         );
-        assert_eq!(
-            cmds[11].for_log(),
-            format!("cryptsetup luksFormat --type luks2 -q {device}3")
-        );
+        assert_structured_luks_format(&cmds[11], "/dev/sda3");
         assert_eq!(cmds[12].for_log(), "udevadm settle");
-        assert_eq!(
-            cmds[13].for_log(),
-            format!("cryptsetup open --type luks {device}3 cryptroot")
-        );
+        assert_structured_luks_open(&cmds[13], "/dev/sda3", "cryptroot");
         assert_eq!(cmds[14].for_log(), "mkfs.btrfs -f /dev/mapper/cryptroot");
     }
 
@@ -1086,15 +1379,9 @@ mod tests {
             cmds[9].for_log(),
             "modprobe -q dm_crypt 2>/dev/null || modprobe -q dm-crypt 2>/dev/null || true"
         );
-        assert_eq!(
-            cmds[10].for_log(),
-            format!("cryptsetup luksFormat --type luks2 -q {device}3")
-        );
+        assert_structured_luks_format(&cmds[10], "/dev/sda3");
         assert_eq!(cmds[11].for_log(), "udevadm settle");
-        assert_eq!(
-            cmds[12].for_log(),
-            format!("cryptsetup open --type luks {device}3 cryptroot")
-        );
+        assert_structured_luks_open(&cmds[12], "/dev/sda3", "cryptroot");
         assert_eq!(cmds[13].for_log(), "mkfs.btrfs -f /dev/mapper/cryptroot");
     }
 
@@ -1178,26 +1465,97 @@ mod tests {
     fn test_fstab_cmds_uefi_swap_no_luks() {
         let plan = compile_auto_uefi(true, false);
         let cmds = plan.fstab_check_commands();
-
-        assert!(cmds.iter().any(|c| c.contains("ESP not detected")));
-        assert!(cmds.iter().any(|c| c.contains("swap not found")));
-        assert!(cmds.iter().any(|c| c.contains("btrfs")));
-        assert!(cmds.iter().any(|c| c.contains("mountpoint -q /mnt")));
-        assert!(cmds.iter().any(|c| c.contains("mountpoint -q /mnt/boot")));
-        assert!(cmds.iter().any(|c| c.contains("swap not active")));
-        assert!(cmds.last().unwrap().contains("genfstab"));
+        for mount in &plan.mounts {
+            let check = if mount.is_swap {
+                swap_active_check(&mount.source)
+            } else {
+                mounted_from_check(&mount.target, &mount.source)
+            };
+            assert!(cmds.contains(&check), "{}: {cmds:#?}", mount.source);
+            assert!(cmds.contains(&filesystem_type_check(&mount.source, &mount.fstype)));
+        }
+        assert!(
+            !cmds.iter().any(|c| c.contains("WARN") || c.contains(">>")),
+            "{cmds:#?}"
+        );
+        assert_eq!(
+            cmds.last().unwrap(),
+            "genfstab -U /mnt > /mnt/etc/fstab.archinstall-rs && mv /mnt/etc/fstab.archinstall-rs /mnt/etc/fstab"
+        );
     }
 
     #[test]
     fn test_fstab_cmds_uefi_swap_luks() {
         let plan = compile_auto_uefi(true, true);
         let cmds = plan.fstab_check_commands();
-
         assert!(
-            cmds.iter()
-                .any(|c| c.contains("/dev/mapper/cryptroot") && c.contains("btrfs"))
+            cmds.contains(&filesystem_type_check("/dev/mapper/cryptroot", "btrfs")),
+            "{cmds:#?}"
         );
         assert!(cmds.last().unwrap().contains("genfstab"));
+    }
+
+    fn run_check(cmd: &str) -> (bool, String) {
+        let out = std::process::Command::new("bash")
+            .args(["-c", cmd])
+            .output()
+            .expect("bash");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    #[test]
+    fn mount_checks_fail_the_install_on_a_mismatch() {
+        // Earlier releases printed "ERROR: ... is not mounted" and carried on.
+        let Ok(root) = std::process::Command::new("findmnt")
+            .args(["-rn", "-o", "SOURCE", "--mountpoint", "/"])
+            .output()
+        else {
+            return; // no findmnt on this machine
+        };
+        let root = String::from_utf8_lossy(&root.stdout)
+            .lines()
+            .last()
+            .unwrap_or("")
+            .to_string();
+        assert!(run_check(&mounted_from_check("/", &root)).0, "root={root}");
+        let (ok, err) = run_check(&mounted_from_check("/", "/dev/archinstall-rs-none"));
+        assert!(!ok && err.contains("is not mounted from"), "{err}");
+        let (ok, err) = run_check(&mounted_from_check(
+            "/archinstall-rs-not-a-mountpoint",
+            &root,
+        ));
+        assert!(!ok && err.contains("found: nothing"), "{err}");
+        // Some swap being active is not enough: it must be on the planned device.
+        let (ok, err) = run_check(&swap_active_check("/dev/archinstall-rs-none"));
+        assert!(
+            !ok && err.contains("swap on '/dev/archinstall-rs-none' is not active"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn filesystem_type_check_compares_the_created_type() {
+        let dir = std::env::temp_dir().join(format!("ai-fstype-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("swap.img");
+        std::fs::write(&img, vec![0u8; 1024 * 1024]).unwrap();
+        let made = std::process::Command::new("mkswap")
+            .arg(&img)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if made {
+            let img = img.to_str().unwrap();
+            assert!(run_check(&filesystem_type_check(img, "swap")).0);
+            let (ok, err) = run_check(&filesystem_type_check(img, "ext4"));
+            assert!(
+                !ok && err.contains("holds 'swap', expected 'ext4'"),
+                "{err}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     // ── Validation tests ──
@@ -1283,8 +1641,63 @@ mod tests {
 
     // ── Manual mode tests ──
 
+    /// `findmnt -J -R --target /mnt` output in the tool's own shape: ext4 root, FAT ESP at
+    /// /mnt/boot, `efi_fstype` at /mnt/efi.
+    fn findmnt_json(efi_fstype: &str) -> String {
+        format!(
+            r#"{{"filesystems": [{{"target": "/mnt", "source": "/dev/vda3", "fstype": "ext4",
+                "options": "rw,relatime", "children": [
+                {{"target": "/mnt/boot", "source": "/dev/vda1", "fstype": "vfat",
+                  "options": "rw,relatime,fmask=0022"}},
+                {{"target": "/mnt/efi", "source": "/dev/vda2", "fstype": "{efi_fstype}",
+                  "options": "rw,relatime"}}]}}]}}"#
+        )
+    }
+
+    fn uefi_state() -> crate::core::state::AppState {
+        let mut state = crate::core::state::AppState::new(true);
+        state.firmware_uefi_override = Some(true);
+        state
+    }
+
+    #[test]
+    fn pre_mounted_plan_reads_findmnt_and_swapon_output() {
+        let mut state = uefi_state();
+        state.swap_enabled = true;
+        let plan = StoragePlanner::pre_mounted_plan_from(
+            &state,
+            Some(findmnt_json("ext4").as_bytes()),
+            "/dev/vda4 partition 2G 0B -2\n",
+        )
+        .expect("plan");
+        let targets: Vec<&str> = plan.mounts.iter().map(|m| m.target.as_str()).collect();
+        assert_eq!(targets, ["/mnt", "/mnt/boot", "/mnt/efi", ""]);
+        assert!(plan.mounts[3].is_swap && plan.mounts[3].source == "/dev/vda4");
+        // The ext4 partition at /efi is data; the FAT one at /boot is the ESP.
+        assert_eq!(plan.esp_chroot_mountpoint(), "/boot");
+        assert_eq!(plan.esp_device_path(), Some("/dev/vda1".into()));
+    }
+
+    #[test]
+    fn pre_mounted_plan_reports_a_failed_findmnt_and_a_missing_fat_esp() {
+        let state = uefi_state();
+        let err = StoragePlanner::pre_mounted_plan_from(&state, None, "").unwrap_err();
+        assert!(err[0].message.contains("findmnt failed"), "{err:?}");
+
+        let no_fat = r#"{"filesystems": [{"target": "/mnt", "source": "/dev/vda3",
+            "fstype": "ext4", "options": "rw", "children": [{"target": "/mnt/boot",
+            "source": "/dev/vda1", "fstype": "ext4", "options": "rw"}]}]}"#;
+        let err =
+            StoragePlanner::pre_mounted_plan_from(&state, Some(no_fat.as_bytes()), "").unwrap_err();
+        assert!(
+            err.iter().any(|e| e.message.contains("no FAT (vfat) ESP")),
+            "{err:?}"
+        );
+    }
+
     fn make_manual_state() -> crate::core::state::AppState {
         let mut state = crate::core::state::AppState::new(true);
+        state.firmware_uefi_override = Some(true);
         state.disks_mode_index = 1;
         state.disks_selected_device = Some("/dev/sda".into());
         state
@@ -1396,6 +1809,8 @@ mod tests {
     #[test]
     fn test_manual_bios_root() {
         let mut state = make_manual_state();
+        state.firmware_uefi_override = Some(false);
+        state.bootloader_index = 1;
         state
             .disks_partitions
             .push(crate::core::types::DiskPartitionSpec {
@@ -1428,6 +1843,8 @@ mod tests {
     #[test]
     fn test_manual_root_with_encryption() {
         let mut state = make_manual_state();
+        state.disk_encryption_password = "test-pass".into();
+        state.disk_encryption_password_confirm = "test-pass".into();
         state
             .disks_partitions
             .push(crate::core::types::DiskPartitionSpec {
@@ -1467,6 +1884,253 @@ mod tests {
             joined.contains("mkfs.btrfs -f /dev/mapper/cryptroot"),
             "{joined}"
         );
+    }
+
+    fn esp_root_specs(state: &mut crate::core::state::AppState) {
+        for (role, fs, start, size, mp) in [
+            ("BOOT", "fat32", "1048576", "1073741824", "/boot"),
+            ("ROOT", "btrfs", "1074790400", "100%", "/"),
+        ] {
+            state
+                .disks_partitions
+                .push(crate::core::types::DiskPartitionSpec {
+                    name: Some("/dev/sda".into()),
+                    role: Some(role.into()),
+                    fs: Some(fs.into()),
+                    start: Some(start.into()),
+                    size: Some(size.into()),
+                    mountpoint: Some(mp.into()),
+                    ..Default::default()
+                });
+        }
+    }
+
+    fn assert_whole_disk_erased(plan: &StoragePlan) {
+        assert!(
+            plan.devices.iter().all(|d| d.wipe),
+            "auto/manual plans recreate the label, so they must report wipe"
+        );
+        let joined = partition_cmds_joined(&plan.partition_commands());
+        assert!(joined.contains("wipefs -a /dev/sda"), "{joined}");
+        assert!(joined.contains("parted -s /dev/sda mklabel"), "{joined}");
+    }
+
+    fn with_partition_fs(role: &str, fs: &str) -> crate::core::state::AppState {
+        let mut state = make_manual_state();
+        esp_root_specs(&mut state);
+        let spec = state
+            .disks_partitions
+            .iter_mut()
+            .find(|p| p.role.as_deref() == Some(role))
+            .unwrap();
+        spec.fs = Some(fs.into());
+        state
+    }
+
+    #[test]
+    fn manual_plan_rejects_a_filesystem_it_cannot_create() {
+        // Earlier releases offered NTFS and formatted unknown names as ext4.
+        let err = StoragePlanner::compile(&with_partition_fs("ROOT", "ntfs")).unwrap_err();
+        assert!(
+            err.iter().any(
+                |e| e.message == "Unsupported filesystem \"ntfs\" for partition #2 on /dev/sda"
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            crate::core::storage::DeviceStack::mkfs_command("ntfs", "/dev/sda2"),
+            None
+        );
+    }
+
+    #[test]
+    fn manual_plan_rejects_fat_as_root() {
+        let err = StoragePlanner::compile(&with_partition_fs("ROOT", "fat32")).unwrap_err();
+        assert!(
+            err.iter().any(|e| e
+                .message
+                .contains("cannot use fat32: it needs a Linux filesystem")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn manual_plan_formats_every_offered_filesystem_as_itself() {
+        for fs in ["btrfs", "ext2", "ext3", "ext4", "f2fs", "xfs"] {
+            let plan = StoragePlanner::compile(&with_partition_fs("ROOT", fs))
+                .unwrap_or_else(|e| panic!("{fs}: {e:?}"));
+            let joined = partition_cmds_joined(&plan.partition_commands());
+            assert!(joined.contains(&format!("mkfs.{fs} ")), "{fs}: {joined}");
+            if fs != "ext4" {
+                assert!(!joined.contains("mkfs.ext4"), "{fs}: {joined}");
+            }
+        }
+    }
+
+    fn messages(state: &crate::core::state::AppState) -> Vec<String> {
+        match StoragePlanner::compile(state) {
+            Ok(_) => vec![],
+            Err(errors) => errors.into_iter().map(|e| e.message).collect(),
+        }
+    }
+
+    #[test]
+    fn manual_layout_on_uefi_needs_a_fat_esp() {
+        let mut state = make_manual_state();
+        esp_root_specs(&mut state);
+        assert_eq!(messages(&state), Vec::<String>::new());
+
+        state
+            .disks_partitions
+            .retain(|p| p.role.as_deref() != Some("BOOT"));
+        let msgs = messages(&state);
+        assert!(
+            msgs.iter().any(|m| m.contains("boots with UEFI")),
+            "{msgs:?}"
+        );
+
+        let msgs = messages(&with_partition_fs("BOOT", "ext4"));
+        assert!(
+            msgs.iter().any(|m| m.contains("only reads FAT")),
+            "{msgs:?}"
+        );
+    }
+
+    #[test]
+    fn manual_layout_for_limine_on_bios_gpt_needs_a_bios_boot_partition() {
+        // `limine bios-install` fails on GPT without one, after the disk was written.
+        let mut state = make_manual_state();
+        state.firmware_uefi_override = Some(false);
+        state.bootloader_index = 3;
+        esp_root_specs(&mut state);
+        let msgs = messages(&state);
+        assert!(
+            msgs.iter()
+                .any(|m| m.contains("Limine on a BIOS machine with a GPT disk needs a BIOS boot")),
+            "{msgs:?}"
+        );
+
+        state
+            .disks_partitions
+            .push(crate::core::types::DiskPartitionSpec {
+                name: Some("/dev/sda".into()),
+                role: Some("BIOS_BOOT".into()),
+                start: Some("1048576".into()),
+                size: Some("1048576".into()),
+                ..Default::default()
+            });
+        state.disks_partitions[0].start = Some("2097152".into());
+        state.disks_partitions[1].start = Some("1075838976".into());
+        assert_eq!(messages(&state), Vec::<String>::new());
+    }
+
+    #[test]
+    fn manual_layout_for_grub_on_bios_gpt_needs_a_bios_boot_partition() {
+        // Earlier releases accepted an ESP instead, and grub-install failed mid-install.
+        let mut state = make_manual_state();
+        state.firmware_uefi_override = Some(false);
+        state.bootloader_index = 1;
+        esp_root_specs(&mut state);
+        let msgs = messages(&state);
+        assert!(
+            msgs.iter()
+                .any(|m| m.contains("needs a BIOS boot partition")),
+            "{msgs:?}"
+        );
+
+        state
+            .disks_partitions
+            .push(crate::core::types::DiskPartitionSpec {
+                name: Some("/dev/sda".into()),
+                role: Some("BIOS_BOOT".into()),
+                start: Some("1048576".into()),
+                size: Some("1048576".into()),
+                ..Default::default()
+            });
+        state.disks_partitions[0].start = Some("2097152".into());
+        state.disks_partitions[1].start = Some("1075838976".into());
+        assert_eq!(messages(&state), Vec::<String>::new());
+
+        state.disks_label = Some("msdos".into());
+        let msgs = messages(&state);
+        assert!(
+            msgs.iter().any(|m| m.contains("only works on a GPT disk")),
+            "{msgs:?}"
+        );
+        assert_eq!(msgs.len(), 1, "reported once: {msgs:?}");
+        // parted has no bios_grub flag on msdos, so this holds for every bootloader.
+        state.bootloader_index = 3;
+        let msgs = messages(&state);
+        assert!(
+            msgs.iter().any(|m| m.contains("only works on a GPT disk")),
+            "{msgs:?}"
+        );
+    }
+
+    #[test]
+    fn msdos_layout_holds_at_most_four_partitions() {
+        let mut state = make_manual_state();
+        state.disks_label = Some("msdos".into());
+        let gib = 1024 * 1024 * 1024_u64;
+        let spec = |role: &str, fs: &str, i: u64, mp: &str| crate::core::types::DiskPartitionSpec {
+            name: Some("/dev/sda".into()),
+            role: Some(role.into()),
+            fs: Some(fs.into()),
+            start: Some((1024 * 1024 + i * gib).to_string()),
+            size: Some(gib.to_string()),
+            mountpoint: Some(mp.into()),
+            ..Default::default()
+        };
+        state.disks_partitions = vec![
+            spec("BOOT", "fat32", 0, "/boot"),
+            spec("ROOT", "ext4", 1, "/"),
+            spec("OTHER", "ext4", 2, "/srv"),
+            spec("OTHER", "ext4", 3, "/opt"),
+        ];
+        assert_eq!(messages(&state), Vec::<String>::new());
+        state
+            .disks_partitions
+            .push(spec("OTHER", "ext4", 4, "/data"));
+        let msgs = messages(&state);
+        assert!(
+            msgs.iter()
+                .any(|m| m.contains("at most 4 partitions") && m.contains("has 5")),
+            "{msgs:?}"
+        );
+        state.disks_label = Some("gpt".into());
+        assert_eq!(messages(&state), Vec::<String>::new());
+    }
+
+    #[test]
+    fn manual_layout_rejects_a_zero_size_partition() {
+        let mut state = make_manual_state();
+        esp_root_specs(&mut state);
+        state.disks_partitions[0].size = Some("0".into());
+        let msgs = messages(&state);
+        assert!(
+            msgs.iter()
+                .any(|m| m == "Partition 1: size must be greater than zero"),
+            "{msgs:?}"
+        );
+    }
+
+    #[test]
+    fn manual_plan_erases_whole_disk_even_when_wipe_disabled() {
+        let mut state = make_manual_state();
+        state.disks_wipe = false;
+        esp_root_specs(&mut state);
+        let plan = StoragePlanner::compile(&state).expect("should compile");
+        assert_whole_disk_erased(&plan);
+    }
+
+    #[test]
+    fn auto_plan_erases_whole_disk_even_when_wipe_disabled() {
+        let mut state = crate::core::state::AppState::new(true);
+        state.disks_mode_index = 0;
+        state.disks_selected_device = Some("/dev/sda".into());
+        state.disks_wipe = false;
+        let plan = StoragePlanner::compile(&state).expect("should compile");
+        assert_whole_disk_erased(&plan);
     }
 
     #[test]
@@ -1793,6 +2457,8 @@ mod tests {
         state.btrfs_subvolume_preset = 1; // Standard
         state.swap_enabled = true;
         state.disk_encryption_type_index = 1; // LUKS
+        state.disk_encryption_password = "test-pass".into();
+        state.disk_encryption_password_confirm = "test-pass".into();
 
         let plan = StoragePlanner::compile(&state).expect("standard+luks should compile");
         assert!(plan.has_encryption());
@@ -1826,9 +2492,12 @@ mod tests {
         let joined = fstab_cmds.join("\n");
 
         // Should check each subvolume mountpoint
-        assert!(joined.contains("mountpoint -q /mnt"), "{joined}");
-        assert!(joined.contains("mountpoint -q /mnt/home"), "{joined}");
-        assert!(joined.contains("mountpoint -q /mnt/.snapshots"), "{joined}");
+        assert!(joined.contains("--mountpoint \'/mnt\' "), "{joined}");
+        assert!(joined.contains("--mountpoint \'/mnt/home\' "), "{joined}");
+        assert!(
+            joined.contains("--mountpoint \'/mnt/.snapshots\' "),
+            "{joined}"
+        );
         assert!(joined.contains("genfstab"), "{joined}");
     }
 
@@ -1876,6 +2545,61 @@ mod tests {
             mounts,
             mode: StorageMode::PreMounted,
             stacks: vec![],
+        }
+    }
+
+    fn btrfs_root_with_subvolume(subvol: Option<&str>) -> PlannedMount {
+        PlannedMount {
+            source: "/dev/sda2".into(),
+            target: "/mnt".into(),
+            fstype: "btrfs".into(),
+            options: vec![],
+            is_swap: false,
+            subvolume: subvol.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn root_subvolume_from_automatic_presets() {
+        for (preset, expected) in [(0, None), (1, Some("@")), (2, Some("@"))] {
+            let mut state = AppState::new(true);
+            state.disks_selected_device = Some("/dev/sda".into());
+            state.btrfs_subvolume_preset = preset;
+            let plan = StoragePlanner::compile(&state).expect("compile");
+            assert_eq!(
+                plan.root_subvolume(),
+                Ok(expected.map(str::to_string)),
+                "preset={preset}"
+            );
+        }
+    }
+
+    #[test]
+    fn root_subvolume_normalises_findmnt_names() {
+        let cases = [
+            (Some("/@"), Some("@")),
+            (Some("@"), Some("@")),
+            (Some("/@root/sub"), Some("@root/sub")),
+            (Some("/"), None),
+            (None, None),
+        ];
+        for (raw, expected) in cases {
+            let plan = make_pre_mounted_plan(vec![btrfs_root_with_subvolume(raw)]);
+            assert_eq!(
+                plan.root_subvolume(),
+                Ok(expected.map(str::to_string)),
+                "raw={raw:?}"
+            );
+            assert!(plan.validate().is_empty(), "raw={raw:?}");
+        }
+    }
+
+    #[test]
+    fn root_subvolume_rejects_shell_unsafe_names() {
+        for raw in ["@ x", "@;reboot", "@$(id)", "@'", "@\"", "@`id`", "@\\"] {
+            let plan = make_pre_mounted_plan(vec![btrfs_root_with_subvolume(Some(raw))]);
+            assert!(plan.root_subvolume().is_err(), "raw={raw:?}");
+            assert_eq!(plan.validate().len(), 1, "raw={raw:?}");
         }
     }
 
@@ -1937,8 +2661,8 @@ mod tests {
         let joined = cmds.join("\n");
 
         // Should check mountpoints
-        assert!(joined.contains("mountpoint -q /mnt"), "{joined}");
-        assert!(joined.contains("mountpoint -q /mnt/boot"), "{joined}");
+        assert!(joined.contains("--mountpoint \'/mnt\' "), "{joined}");
+        assert!(joined.contains("--mountpoint \'/mnt/boot\' "), "{joined}");
         // Should NOT contain blkid checks (pre-mounted skips format verification)
         assert!(!joined.contains("blkid"), "{joined}");
         // Should still generate fstab
@@ -1968,8 +2692,11 @@ mod tests {
         let cmds = plan.fstab_check_commands();
         let joined = cmds.join("\n");
 
-        assert!(joined.contains("mountpoint -q /mnt"), "{joined}");
-        assert!(joined.contains("swap not active"), "{joined}");
+        assert!(joined.contains("--mountpoint \'/mnt\' "), "{joined}");
+        assert!(
+            joined.contains("swap on '/dev/sda3' is not active"),
+            "{joined}"
+        );
         assert!(joined.contains("genfstab"), "{joined}");
     }
 
@@ -2043,9 +2770,9 @@ mod tests {
 
         let fstab_cmds = plan.fstab_check_commands();
         let joined = fstab_cmds.join("\n");
-        assert!(joined.contains("mountpoint -q /mnt"), "{joined}");
-        assert!(joined.contains("mountpoint -q /mnt/home"), "{joined}");
-        assert!(joined.contains("mountpoint -q /mnt/boot"), "{joined}");
+        assert!(joined.contains("--mountpoint \'/mnt\' "), "{joined}");
+        assert!(joined.contains("--mountpoint \'/mnt/home\' "), "{joined}");
+        assert!(joined.contains("--mountpoint \'/mnt/boot\' "), "{joined}");
         assert!(joined.contains("genfstab"), "{joined}");
     }
 
@@ -2085,7 +2812,7 @@ mod tests {
             layers: vec![VolumeLayer::Luks(EncryptionSpec {
                 method: EncryptionMethod::Luks2,
                 mapper_name: "cryptroot".into(),
-                passphrase: None,
+                passphrase: "test-pass".into(),
             })],
             filesystem: Some(FilesystemSpec {
                 fstype: "btrfs".into(),
@@ -2143,7 +2870,7 @@ mod tests {
                 VolumeLayer::Luks(EncryptionSpec {
                     method: EncryptionMethod::Luks2,
                     mapper_name: "cryptroot".into(),
-                    passphrase: None,
+                    passphrase: "test-pass".into(),
                 }),
             ],
             filesystem: Some(FilesystemSpec {
@@ -2163,7 +2890,7 @@ mod tests {
                 VolumeLayer::Luks(EncryptionSpec {
                     method: EncryptionMethod::Luks2,
                     mapper_name: "cryptlvm".into(),
-                    passphrase: None,
+                    passphrase: "test-pass".into(),
                 }),
                 VolumeLayer::Lvm(LvmSpec {
                     vg_name: "vg_system".into(),
@@ -2192,7 +2919,7 @@ mod tests {
                 VolumeLayer::Luks(EncryptionSpec {
                     method: EncryptionMethod::Luks2,
                     mapper_name: "cryptlvm".into(),
-                    passphrase: None,
+                    passphrase: "test-pass".into(),
                 }),
                 VolumeLayer::Lvm(LvmSpec {
                     vg_name: "vg0".into(),
@@ -2211,7 +2938,7 @@ mod tests {
                 VolumeLayer::Luks(EncryptionSpec {
                     method: EncryptionMethod::Luks2,
                     mapper_name: "cryptlvm".into(),
-                    passphrase: None,
+                    passphrase: "test-pass".into(),
                 }),
                 VolumeLayer::Lvm(LvmSpec {
                     vg_name: "vg0".into(),
@@ -2230,7 +2957,7 @@ mod tests {
                 VolumeLayer::Luks(EncryptionSpec {
                     method: EncryptionMethod::Luks2,
                     mapper_name: "cryptlvm".into(),
-                    passphrase: None,
+                    passphrase: "test-pass".into(),
                 }),
                 VolumeLayer::Lvm(LvmSpec {
                     vg_name: "vg0".into(),
@@ -2281,7 +3008,7 @@ mod tests {
                         encryption: Some(EncryptionSpec {
                             method: EncryptionMethod::Luks2,
                             mapper_name: "cryptlvm".into(),
-                            passphrase: None,
+                            passphrase: "test-pass".into(),
                         }),
                         subvolumes: vec![],
                     },
@@ -2487,7 +3214,7 @@ mod tests {
             layers: vec![VolumeLayer::Luks(EncryptionSpec {
                 method: EncryptionMethod::Luks2,
                 mapper_name: "cryptroot".into(),
-                passphrase: None,
+                passphrase: "test-pass".into(),
             })],
             filesystem: Some(FilesystemSpec {
                 fstype: "btrfs".into(),
@@ -2499,15 +3226,9 @@ mod tests {
             cmds[0].for_log(),
             "modprobe -q dm_crypt 2>/dev/null || modprobe -q dm-crypt 2>/dev/null || true"
         );
-        assert_eq!(
-            cmds[1].for_log(),
-            "cryptsetup luksFormat --type luks2 -q /dev/sda3"
-        );
+        assert_structured_luks_format(&cmds[1], "/dev/sda3");
         assert_eq!(cmds[2].for_log(), "udevadm settle");
-        assert_eq!(
-            cmds[3].for_log(),
-            "cryptsetup open --type luks /dev/sda3 cryptroot"
-        );
+        assert_structured_luks_open(&cmds[3], "/dev/sda3", "cryptroot");
         assert_eq!(cmds[4].for_log(), "mkfs.btrfs -f /dev/mapper/cryptroot");
         assert_eq!(cmds.len(), 5);
     }
@@ -2584,7 +3305,7 @@ mod tests {
                 VolumeLayer::Luks(EncryptionSpec {
                     method: EncryptionMethod::Luks2,
                     mapper_name: "cryptlvm".into(),
-                    passphrase: None,
+                    passphrase: "test-pass".into(),
                 }),
                 VolumeLayer::Lvm(LvmSpec {
                     vg_name: "vg_system".into(),
@@ -2602,15 +3323,9 @@ mod tests {
             cmds[0].for_log(),
             "modprobe -q dm_crypt 2>/dev/null || modprobe -q dm-crypt 2>/dev/null || true"
         );
-        assert_eq!(
-            cmds[1].for_log(),
-            "cryptsetup luksFormat --type luks2 -q /dev/nvme0n1p3"
-        );
+        assert_structured_luks_format(&cmds[1], "/dev/nvme0n1p3");
         assert_eq!(cmds[2].for_log(), "udevadm settle");
-        assert_eq!(
-            cmds[3].for_log(),
-            "cryptsetup open --type luks /dev/nvme0n1p3 cryptlvm"
-        );
+        assert_structured_luks_open(&cmds[3], "/dev/nvme0n1p3", "cryptlvm");
         assert_eq!(cmds[4].for_log(), "pvcreate /dev/mapper/cryptlvm");
         assert_eq!(cmds[5].for_log(), "vgcreate vg_system /dev/mapper/cryptlvm");
         assert_eq!(cmds[6].for_log(), "lvcreate -L 50GiB vg_system -n lv_root");
@@ -2625,7 +3340,7 @@ mod tests {
             layers: vec![VolumeLayer::Luks(EncryptionSpec {
                 method: EncryptionMethod::Luks2,
                 mapper_name: "crypt".into(),
-                passphrase: None,
+                passphrase: "test-pass".into(),
             })],
             filesystem: None,
         };
@@ -2668,7 +3383,7 @@ mod tests {
                     layers: vec![VolumeLayer::Luks(EncryptionSpec {
                         method: EncryptionMethod::Luks2,
                         mapper_name: "crypt".into(),
-                        passphrase: None,
+                        passphrase: "test-pass".into(),
                     })],
                     filesystem: None,
                 },
@@ -2714,7 +3429,7 @@ mod tests {
                 layers: vec![VolumeLayer::Luks(EncryptionSpec {
                     method: EncryptionMethod::Luks2,
                     mapper_name: "crypt".into(),
-                    passphrase: None,
+                    passphrase: "test-pass".into(),
                 })],
                 filesystem: Some(FilesystemSpec {
                     fstype: "ext4".into(),
@@ -2741,5 +3456,461 @@ mod tests {
         };
         let cmds = stack.setup_commands();
         assert!(cmds.last().unwrap().for_log().contains("mkswap"));
+    }
+
+    // ── F02: LUKS credentials must be present and confirmed ──
+
+    fn luks_auto_state() -> crate::core::state::AppState {
+        let mut state = crate::core::state::AppState::new(true);
+        state.disks_selected_device = Some("/dev/sda".into());
+        state.disk_encryption_type_index = 1;
+        state
+    }
+
+    fn manual_luks_state() -> crate::core::state::AppState {
+        let mut state = make_manual_state();
+        state
+            .disks_partitions
+            .push(crate::core::types::DiskPartitionSpec {
+                name: Some("/dev/sda".into()),
+                role: Some("BOOT".into()),
+                fs: Some("fat32".into()),
+                start: Some("1048576".into()),
+                size: Some("1073741824".into()),
+                mountpoint: Some("/boot".into()),
+                ..Default::default()
+            });
+        state
+            .disks_partitions
+            .push(crate::core::types::DiskPartitionSpec {
+                name: Some("/dev/sda".into()),
+                role: Some("ROOT".into()),
+                fs: Some("btrfs".into()),
+                start: Some("1074790400".into()),
+                size: Some("100%".into()),
+                mountpoint: Some("/".into()),
+                encrypt: Some(true),
+                ..Default::default()
+            });
+        state
+    }
+
+    fn assert_rejected_for_passphrase(state: &crate::core::state::AppState) {
+        let errors = match StoragePlanner::compile(state) {
+            Ok(_) => panic!("LUKS plan without a confirmed passphrase must not compile"),
+            Err(e) => e,
+        };
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.to_lowercase().contains("passphrase")),
+            "{errors:?}"
+        );
+    }
+
+    /// Every cryptsetup step of every compiled plan must be a structured stdin variant;
+    /// a `Shell` cryptsetup would run with null stdin after the disk was already wiped.
+    fn assert_luks_steps_structured(plan: &StoragePlan, expected_pw: &str) {
+        let mut cmds = plan.partition_commands();
+        cmds.extend(plan.stack_setup_commands());
+        let mut formats = 0;
+        let mut opens = 0;
+        for c in &cmds {
+            match c {
+                InstallCmd::Shell(s) => assert!(
+                    !s.contains("cryptsetup luksFormat") && !s.contains("cryptsetup open"),
+                    "interactive cryptsetup shell step: {s}"
+                ),
+                InstallCmd::CryptsetupLuksFormat { passphrase, .. } => {
+                    assert_eq!(passphrase, expected_pw);
+                    formats += 1;
+                }
+                InstallCmd::CryptsetupOpen { passphrase, .. } => {
+                    assert_eq!(passphrase, expected_pw);
+                    opens += 1;
+                }
+                InstallCmd::Chpasswd { .. } => panic!("storage plan must not set passwords"),
+            }
+        }
+        assert!(
+            formats >= 1 && formats == opens,
+            "{formats} formats, {opens} opens"
+        );
+    }
+
+    #[test]
+    fn luks_auto_without_passphrase_is_rejected() {
+        let state = luks_auto_state();
+        assert_rejected_for_passphrase(&state);
+    }
+
+    #[test]
+    fn luks_auto_with_unconfirmed_passphrase_is_rejected() {
+        let mut state = luks_auto_state();
+        state.disk_encryption_password = "a".into();
+        state.disk_encryption_password_confirm = "b".into();
+        assert_rejected_for_passphrase(&state);
+
+        state.disk_encryption_password_confirm.clear();
+        assert_rejected_for_passphrase(&state);
+    }
+
+    #[test]
+    fn luks_manual_without_passphrase_is_rejected() {
+        let state = manual_luks_state();
+        assert_rejected_for_passphrase(&state);
+    }
+
+    #[test]
+    fn luks_rejection_still_reports_layout_errors() {
+        let mut state = manual_luks_state();
+        state
+            .disks_partitions
+            .retain(|p| p.role.as_deref() != Some("BOOT"));
+        state.firmware_uefi_override = Some(true);
+        let errors = StoragePlanner::compile(&state).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.message.contains("passphrase")),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| !e.message.contains("passphrase")),
+            "layout errors must not be hidden by the credential error: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn non_encrypted_plan_ignores_empty_passphrase() {
+        let mut state = crate::core::state::AppState::new(true);
+        state.disks_selected_device = Some("/dev/sda".into());
+        state.disk_encryption_password = "stale".into();
+        StoragePlanner::compile(&state).expect("no LUKS selected, credentials irrelevant");
+    }
+
+    #[test]
+    fn compiled_luks_plans_use_structured_stdin_commands() {
+        for uefi in [true, false] {
+            for swap in [true, false] {
+                for preset in [0, 1, 2] {
+                    let mut state = luks_auto_state();
+                    state.firmware_uefi_override = Some(uefi);
+                    state.swap_enabled = swap;
+                    state.btrfs_subvolume_preset = preset;
+                    state.disk_encryption_password = "pw with 'quote'".into();
+                    state.disk_encryption_password_confirm = "pw with 'quote'".into();
+                    let plan = StoragePlanner::compile(&state).unwrap_or_else(|e| {
+                        panic!("uefi={uefi} swap={swap} preset={preset}: {e:?}")
+                    });
+                    assert_luks_steps_structured(&plan, "pw with 'quote'");
+                }
+            }
+        }
+
+        let mut state = manual_luks_state();
+        state.firmware_uefi_override = Some(true);
+        state.disk_encryption_password = "manual-pw".into();
+        state.disk_encryption_password_confirm = "manual-pw".into();
+        let plan = StoragePlanner::compile(&state).expect("manual luks should compile");
+        assert_luks_steps_structured(&plan, "manual-pw");
+    }
+
+    // ── Best-effort layout: root filesystem choice ──
+
+    fn auto_state(
+        fs: AutoRootFilesystem,
+        uefi: bool,
+        swap: bool,
+        luks: bool,
+    ) -> crate::core::state::AppState {
+        let mut state = crate::core::state::AppState::new(true);
+        state.firmware_uefi_override = Some(uefi);
+        // GRUB boots both firmware types, so the boot-layout check never gets in the way.
+        state.bootloader_index = 1;
+        state.disks_mode_index = 0;
+        state.disks_selected_device = Some("/dev/vda".into());
+        state.swap_enabled = swap;
+        state.swap_size_mib = 4096;
+        state.auto_root_filesystem = fs;
+        if luks {
+            state.disk_encryption_type_index = 1;
+            state.disk_encryption_password = "pw".into();
+            state.disk_encryption_password_confirm = "pw".into();
+        }
+        state
+    }
+
+    #[test]
+    fn auto_layout_formats_and_mounts_the_chosen_root_filesystem() {
+        for fs in AutoRootFilesystem::ALL {
+            for uefi in [true, false] {
+                for swap in [true, false] {
+                    for luks in [true, false] {
+                        let case = format!("{fs:?} uefi={uefi} swap={swap} luks={luks}");
+                        let state = auto_state(fs, uefi, swap, luks);
+                        let plan = StoragePlanner::compile(&state)
+                            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+
+                        // ESP or BIOS boot, then swap, then root at the rest of the disk.
+                        let root_num = 2 + u32::from(swap);
+                        let root_part = plan.devices[0]
+                            .partitions
+                            .iter()
+                            .find(|p| p.role == PartitionRole::Root)
+                            .expect("root partition");
+                        assert_eq!(root_part.number, root_num, "{case}");
+                        assert_eq!(root_part.filesystem.fstype, fs.name(), "{case}");
+                        assert_eq!(root_part.end, "100%", "{case}");
+                        let start = match (uefi, swap) {
+                            (true, true) => "5121MiB",
+                            (true, false) => "1025MiB",
+                            (false, true) => "4098MiB",
+                            (false, false) => "2MiB",
+                        };
+                        assert_eq!(root_part.start, start, "{case}");
+
+                        let root_dev = if luks {
+                            "/dev/mapper/cryptroot".to_string()
+                        } else {
+                            format!("/dev/vda{root_num}")
+                        };
+                        let cmds = partition_cmds_joined(&plan.partition_commands());
+                        assert!(
+                            cmds.contains(&format!(
+                                "parted -s /dev/vda mkpart root {} {start} 100%",
+                                fs.name()
+                            )),
+                            "{case}: {cmds}"
+                        );
+                        let mkfs = DeviceStack::mkfs_command(fs.name(), &root_dev).unwrap();
+                        assert!(cmds.contains(&mkfs), "{case}: {cmds}");
+                        let mkfs_lines = cmds.lines().filter(|l| l.starts_with("mkfs.")).count();
+                        assert_eq!(mkfs_lines, 1 + usize::from(uefi), "{case}: {cmds}");
+
+                        let root_mount = &plan.mounts[0];
+                        assert_eq!(root_mount.target, "/mnt", "{case}");
+                        assert_eq!(root_mount.source, root_dev, "{case}");
+                        assert_eq!(root_mount.fstype, fs.name(), "{case}");
+                        assert!(root_mount.options.is_empty(), "{case}");
+                        assert_eq!(
+                            plan.mounts.iter().filter(|m| m.is_swap).count(),
+                            usize::from(swap),
+                            "{case}"
+                        );
+                        assert_eq!(plan.has_encryption(), luks, "{case}");
+                        assert!(
+                            plan.fstab_check_commands()
+                                .contains(&filesystem_type_check(&root_dev, fs.name())),
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn auto_layout_applies_btrfs_subvolumes_only_to_a_btrfs_root() {
+        for preset in [1, 2] {
+            for fs in [AutoRootFilesystem::Ext4, AutoRootFilesystem::Xfs] {
+                let mut state = auto_state(fs, true, false, false);
+                state.btrfs_subvolume_preset = preset;
+                let plan = StoragePlanner::compile(&state).expect("compiles");
+                let cmds = partition_cmds_joined(&plan.partition_commands());
+                assert!(!cmds.contains("btrfs"), "{fs:?} preset={preset}: {cmds}");
+                assert!(
+                    plan.mounts.iter().all(|m| m.subvolume.is_none()),
+                    "{fs:?} preset={preset}"
+                );
+                assert_eq!(plan.mounts.len(), 2, "root and ESP only");
+                assert_eq!(plan.root_subvolume().unwrap(), None);
+                for encrypted in [false, true] {
+                    let script =
+                        crate::core::services::bootloader::BootloaderService::boot_options_script(
+                            encrypted,
+                            &plan.root_subvolume(),
+                        );
+                    assert!(!script.contains("rootflags"), "{script}");
+                }
+            }
+
+            // The same state with btrfs still gets the subvolume layout and rootflags.
+            let mut state = auto_state(AutoRootFilesystem::Btrfs, true, false, false);
+            state.btrfs_subvolume_preset = preset;
+            let plan = StoragePlanner::compile(&state).expect("compiles");
+            assert_eq!(plan.root_subvolume().unwrap().as_deref(), Some("@"));
+            assert!(
+                partition_cmds_joined(&plan.partition_commands())
+                    .contains("btrfs subvolume create /mnt/@home")
+            );
+        }
+    }
+
+    #[test]
+    fn auto_layout_defaults_to_btrfs() {
+        let state = crate::core::state::AppState::new(true);
+        assert_eq!(state.auto_root_filesystem, AutoRootFilesystem::Btrfs);
+    }
+
+    // ── Filesystem tools for the installed system ──
+
+    #[test]
+    fn filesystem_tools_cover_every_created_and_mounted_filesystem() {
+        use std::collections::BTreeSet;
+        let tools =
+            |plan: &StoragePlan| -> BTreeSet<&'static str> { plan.filesystem_tools_packages() };
+
+        // Manual: every partition type the editor offers, swap and BIOS boot add nothing.
+        let mut state = make_manual_state();
+        state.firmware_uefi_override = Some(true);
+        let gib: u64 = 1 << 30;
+        for (i, (role, fs, mp)) in [
+            ("BOOT", "fat32", "/boot"),
+            ("SWAP", "linux-swap", ""),
+            ("ROOT", "ext4", "/"),
+            ("OTHER", "xfs", "/srv/a"),
+            ("OTHER", "f2fs", "/srv/b"),
+            ("OTHER", "ext3", "/srv/c"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let start = (1u64 << 20) + i as u64 * gib;
+            state
+                .disks_partitions
+                .push(crate::core::types::DiskPartitionSpec {
+                    name: Some("/dev/sda".into()),
+                    role: Some(role.into()),
+                    fs: Some(fs.into()),
+                    start: Some(start.to_string()),
+                    size: Some(gib.to_string()),
+                    mountpoint: (!mp.is_empty()).then(|| mp.into()),
+                    ..Default::default()
+                });
+        }
+        let plan = StoragePlanner::compile(&state).expect("manual plan");
+        assert_eq!(
+            tools(&plan),
+            BTreeSet::from(["dosfstools", "e2fsprogs", "f2fs-tools", "xfsprogs"])
+        );
+
+        // Manual with a btrfs root inside LUKS: the filesystem on the mapper still counts.
+        let mut state = make_manual_state();
+        esp_root_specs(&mut state);
+        state.disks_partitions[1].encrypt = Some(true);
+        state.disk_encryption_password = "pw".into();
+        state.disk_encryption_password_confirm = "pw".into();
+        let plan = StoragePlanner::compile(&state).expect("manual luks plan");
+        assert_eq!(tools(&plan), BTreeSet::from(["btrfs-progs", "dosfstools"]));
+
+        // Pre-mounted: findmnt names (vfat, ext4) map like the planner's own names.
+        let plan = StoragePlanner::pre_mounted_plan_from(
+            &uefi_state(),
+            Some(findmnt_json("xfs").as_bytes()),
+            "/dev/vda4 partition 2G 0B -2\n",
+        )
+        .expect("pre-mounted plan");
+        assert_eq!(
+            tools(&plan),
+            BTreeSet::from(["dosfstools", "e2fsprogs", "xfsprogs"])
+        );
+
+        // Automatic: the chosen root plus the ESP on UEFI, the root alone on BIOS.
+        for (uefi, expected) in [
+            (true, BTreeSet::from(["dosfstools", "xfsprogs"])),
+            (false, BTreeSet::from(["xfsprogs"])),
+        ] {
+            let state = auto_state(AutoRootFilesystem::Xfs, uefi, true, true);
+            let plan = StoragePlanner::compile(&state).expect("auto plan");
+            assert_eq!(tools(&plan), expected, "uefi={uefi}");
+        }
+    }
+
+    // ── Limine on BIOS needs a FAT /boot ──
+
+    fn limine_bios_error(state: &crate::core::state::AppState) -> Option<String> {
+        match StoragePlanner::compile(state) {
+            Ok(_) => None,
+            Err(errors) => Some(
+                errors
+                    .iter()
+                    .map(|e| e.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        }
+    }
+
+    #[test]
+    fn limine_on_bios_auto_layout_has_a_fat_boot_for_every_root_filesystem() {
+        for fs in AutoRootFilesystem::ALL {
+            for luks in [false, true] {
+                let mut state = auto_state(fs, false, false, luks);
+                state.bootloader_index = 3;
+                assert_eq!(limine_bios_error(&state), None, "{fs:?} luks={luks}");
+                let plan = StoragePlanner::compile(&state).expect("Limine BIOS auto plan");
+                assert!(
+                    plan.mounts
+                        .iter()
+                        .any(|m| m.target == "/mnt/boot" && m.fstype == "vfat"),
+                    "{fs:?} luks={luks}: {:?}",
+                    plan.mounts
+                );
+                let root = plan
+                    .mounts
+                    .iter()
+                    .find(|m| m.target == "/mnt")
+                    .expect("root mount");
+                assert_eq!(root.fstype, fs.name(), "{fs:?} luks={luks}");
+            }
+        }
+    }
+
+    #[test]
+    fn limine_on_bios_accepts_only_a_fat_partition_at_boot() {
+        let mib: u64 = 1 << 20;
+        let manual = |boot_fs: &str| {
+            let mut state = make_manual_state();
+            state.firmware_uefi_override = Some(false);
+            state.bootloader_index = 3;
+            for (role, fs, start, size, mp) in [
+                ("BIOS_BOOT", "", mib, mib, ""),
+                ("OTHER", boot_fs, 2 * mib, 1024 * mib, "/boot"),
+                ("ROOT", "ext4", 1026 * mib, 8192 * mib, "/"),
+            ] {
+                state
+                    .disks_partitions
+                    .push(crate::core::types::DiskPartitionSpec {
+                        name: Some("/dev/sda".into()),
+                        role: Some(role.into()),
+                        fs: Some(fs.into()),
+                        start: Some(start.to_string()),
+                        size: Some(size.to_string()),
+                        mountpoint: Some(mp.into()),
+                        ..Default::default()
+                    });
+            }
+            state
+        };
+        assert_eq!(limine_bios_error(&manual("fat32")), None);
+        let err = limine_bios_error(&manual("ext4")).expect("ext4 /boot must be refused");
+        assert!(err.contains("/boot is ext4"), "{err}");
+
+        let premounted = |boot_fs: &str| {
+            let json = format!(
+                r#"{{"filesystems": [{{"target": "/mnt", "source": "/dev/vda2",
+                    "fstype": "ext4", "options": "rw", "children": [{{"target": "/mnt/boot",
+                    "source": "/dev/vda1", "fstype": "{boot_fs}", "options": "rw"}}]}}]}}"#
+            );
+            let mut state = crate::core::state::AppState::new(true);
+            state.firmware_uefi_override = Some(false);
+            state.bootloader_index = 3;
+            state.swap_enabled = false;
+            let plan = StoragePlanner::pre_mounted_plan_from(&state, Some(json.as_bytes()), "")
+                .expect("pre-mounted plan");
+            boot_layout_error(&state, &plan).map(|e| e.message)
+        };
+        assert_eq!(premounted("vfat"), None);
+        let err = premounted("xfs").expect("xfs /boot must be refused");
+        assert!(err.contains("/boot is xfs"), "{err}");
     }
 }

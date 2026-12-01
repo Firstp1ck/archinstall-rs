@@ -1,13 +1,135 @@
 use crate::app::{AppState, PopupKind};
-use crate::common::InstallLogMsg;
 use crate::common::install_cmd::InstallCmd;
 use crate::common::install_stdout::pump_install_stdout;
+use crate::common::{InstallLogMsg, InstallOutcome};
+use crate::core::credentials;
 use crate::core::services::network::NetworkService;
 use crate::core::services::sysconfig::SysConfigService;
 use crate::core::services::system::SystemService;
-use crate::core::storage::planner::StoragePlanner;
-use std::process::Stdio;
+use crate::core::storage::planner::{StoragePlanner, luks_credentials_error};
 use std::thread;
+
+/// Outcome of the checks `start_install` runs before anything is installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InstallGate {
+    /// A required section is missing or invalid; the message explains what.
+    Blocked(String),
+    /// The selected desktop needs NetworkManager but another network mode is set.
+    NeedsNetworkManager,
+    /// Automatic or manual partitioning erases the whole disk and the user has not said yes.
+    NeedsEraseConfirm,
+    Proceed,
+}
+
+/// Pure ordering of the install checks: NetworkManager, then requirements, then the erase
+/// confirmation when the disk mode partitions (`erases_disk`) and the user has not confirmed.
+fn decide_install_gate(
+    needs_nm_switch: bool,
+    validation: Option<String>,
+    erases_disk: bool,
+    erase_confirmed: bool,
+) -> InstallGate {
+    if needs_nm_switch {
+        InstallGate::NeedsNetworkManager
+    } else if let Some(msg) = validation {
+        InstallGate::Blocked(msg)
+    } else if erases_disk && !erase_confirmed {
+        InstallGate::NeedsEraseConfirm
+    } else {
+        InstallGate::Proceed
+    }
+}
+
+/// Body of the whole-disk erase confirmation for `dev` with `existing` partitions.
+fn wipe_confirm_message(dev: &str, existing: usize) -> String {
+    let partitions = match existing {
+        0 => String::new(),
+        1 => "its 1 existing partition and ".into(),
+        n => format!("all {n} existing partitions and "),
+    };
+    format!(
+        "Installing erases the entire disk {dev}: {partitions}all data on it are deleted and a \
+         new partition table is created. Keeping partitions is not supported. This cannot be \
+         undone."
+    )
+}
+
+/// The target disk's block tree from `lsblk -J -o NAME,PATH,MOUNTPOINTS <disk>`.
+struct TargetTree {
+    /// Mounts that the Pre-cleanup section does not remove, as `"<path> at <mountpoint>"`.
+    /// Swap and mounts at or below `/mnt` are excluded.
+    foreign: Vec<String>,
+    /// Every device path in the tree (disk, partitions, LUKS/LVM/RAID layers).
+    paths: Vec<String>,
+}
+
+fn target_tree(lsblk_json: &[u8]) -> Result<TargetTree, String> {
+    fn walk(node: &serde_json::Value, out: &mut Vec<String>, paths: &mut Vec<String>) {
+        let path = node.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+        paths.push(path.to_string());
+        let mountpoints = node.get("mountpoints").and_then(|v| v.as_array());
+        for mp in mountpoints.into_iter().flatten().filter_map(|v| v.as_str()) {
+            let cleaned_up = mp == "[SWAP]" || mp == "/mnt" || mp.starts_with("/mnt/");
+            if !cleaned_up {
+                out.push(format!("{path} at {mp}"));
+            }
+        }
+        for child in node
+            .get("children")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            walk(child, out, paths);
+        }
+    }
+    let json: serde_json::Value =
+        serde_json::from_slice(lsblk_json).map_err(|e| format!("unreadable output: {e}"))?;
+    let devices = json
+        .get("blockdevices")
+        .and_then(|v| v.as_array())
+        .ok_or("no blockdevices in output")?;
+    if devices.is_empty() {
+        return Err("device not found".into());
+    }
+    if devices.iter().any(|d| d.get("mountpoints").is_none()) {
+        return Err("no MOUNTPOINTS column (util-linux too old?)".into());
+    }
+    let mut tree = TargetTree {
+        foreign: Vec::new(),
+        paths: Vec::new(),
+    };
+    for d in devices {
+        walk(d, &mut tree.foreign, &mut tree.paths);
+    }
+    Ok(tree)
+}
+
+/// Mounts at or below `/mnt` whose source is not in `target_paths`, from
+/// `findmnt -rn -o SOURCE,TARGET` output. Pre-cleanup runs `umount -R /mnt`, so anything else
+/// mounted there would be unmounted or have the new system mounted over it.
+fn other_mounts_under_mnt(findmnt_out: &str, target_paths: &[String]) -> Vec<String> {
+    findmnt_out
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(_, target)| *target == "/mnt" || target.starts_with("/mnt/"))
+        .filter(|(source, _)| {
+            // btrfs sources carry the subvolume: /dev/vda2[/@]
+            let device = source.split('[').next().unwrap_or(source);
+            !target_paths.iter().any(|p| p == device)
+        })
+        .map(|(source, target)| format!("{source} at {target}"))
+        .collect()
+}
+
+/// Turn off swap on the target disk's block tree only.
+fn target_swapoff_cmd(target: &str) -> String {
+    format!(
+        "lsblk -nrpo PATH,MOUNTPOINTS -- '{}' | awk '$2 == \"[SWAP]\" {{print $1}}' \
+         | while read -r dev; do swapoff \"$dev\"; done",
+        target.replace('\'', "'\\''")
+    )
+}
 
 impl AppState {
     pub fn start_install(&mut self) {
@@ -17,32 +139,91 @@ impl AppState {
             self.open_info_popup("Installation already running. Please wait...".into());
             return;
         }
-        // Guard: Desktop (KDE/GNOME) requires NetworkManager
-        let desktop_selected = self.experience_mode_index == 0;
-        let selects_kde = self.selected_desktop_envs.contains("KDE Plasma");
-        let selects_gnome = self.selected_desktop_envs.contains("GNOME");
-        let needs_nm = desktop_selected && (selects_kde || selects_gnome);
-        if needs_nm && self.network_mode_index != 2 {
-            self.popup_kind = Some(crate::core::types::PopupKind::NetworkManagerSwitchConfirm);
-            self.popup_open = true;
-            self.popup_items = vec![
-                "Switch to NetworkManager and continue".into(),
-                "Cancel (I'll change it manually)".into(),
-            ];
-            self.popup_visible_indices = vec![0, 1];
-            self.popup_selected_visible = 0;
-            self.popup_in_search = false;
-            self.popup_search_query.clear();
-            return;
+
+        // Taken up front so a confirmation never carries over to a later attempt that
+        // stopped at another prompt or a validation error.
+        let erase_confirmed = std::mem::take(&mut self.pending_wipe_confirm);
+        match self.install_gate(erase_confirmed) {
+            InstallGate::NeedsNetworkManager => {
+                self.popup_kind = Some(crate::core::types::PopupKind::NetworkManagerSwitchConfirm);
+                self.popup_open = true;
+                self.popup_items = vec![
+                    "Switch to NetworkManager and continue".into(),
+                    "Cancel (I'll change it manually)".into(),
+                ];
+                self.popup_visible_indices = vec![0, 1];
+                self.popup_selected_visible = 0;
+                self.popup_in_search = false;
+                self.popup_search_query.clear();
+            }
+            InstallGate::Blocked(msg) => {
+                self.debug_log("start_install: rejected, requirements not met");
+                self.open_info_popup(msg);
+            }
+            InstallGate::NeedsEraseConfirm => {
+                // Checked before asking so the user is not asked to erase a disk the install
+                // would refuse anyway; select_target_and_run_prechecks repeats it after Yes.
+                if let Some(dev) = self.disks_selected_device.clone()
+                    && let Some(msg) = self.target_in_use(&dev)
+                {
+                    self.debug_log(&format!(
+                        "start_install: target {dev} in use, not asking to erase"
+                    ));
+                    self.open_info_popup(msg);
+                    return;
+                }
+                self.debug_log("start_install: waiting for whole-disk erase confirmation");
+                self.open_wipe_confirm();
+            }
+            InstallGate::Proceed => {
+                self.debug_log("start_install: starting install flow");
+                self.start_install_flow();
+            }
         }
-        // Validate required sections before proceeding
-        if let Some(msg) = self.validate_install_requirements() {
-            self.debug_log("start_install: rejected, requirements not met");
-            self.open_info_popup(msg);
-            return;
+    }
+
+    /// Decide what `start_install` does next, in this order: NetworkManager requirement,
+    /// install requirements, then the whole-disk erase confirmation (auto/manual modes only,
+    /// skipped when `erase_confirmed`).
+    ///
+    /// On legacy BIOS an invalid bootloader (systemd-boot, EFISTUB) is switched to GRUB for
+    /// the checks; the switch is kept only on `Proceed` and reverted otherwise. No popup is
+    /// opened and nothing is started.
+    pub(crate) fn install_gate(&mut self, erase_confirmed: bool) -> InstallGate {
+        let original_bootloader_index = self.bootloader_index;
+        if !self.is_uefi() && matches!(self.bootloader_index, 0 | 2) {
+            // GRUB is index 1 in `bootloader_index`.
+            self.debug_log(&format!(
+                "start_install: legacy detected (uefi=false), switching bootloader_index {} -> 1 (grub)",
+                self.bootloader_index
+            ));
+            self.bootloader_index = 1;
         }
-        self.debug_log("start_install: starting install flow");
-        self.start_install_flow();
+
+        let needs_nm_switch =
+            self.active_profile().requires_network_manager() && self.network_mode_index != 2;
+        // Validation probes the host (findmnt, lsblk), so it only runs when NetworkManager
+        // does not stop the install first, as before.
+        let validation = if needs_nm_switch {
+            None
+        } else {
+            self.validate_install_requirements()
+        };
+        let gate = decide_install_gate(
+            needs_nm_switch,
+            validation,
+            self.disks_mode_index != 2,
+            erase_confirmed,
+        );
+
+        if gate != InstallGate::Proceed && self.bootloader_index != original_bootloader_index {
+            self.debug_log(&format!(
+                "start_install: reverting bootloader_index {} -> {} (install did not proceed)",
+                self.bootloader_index, original_bootloader_index
+            ));
+            self.bootloader_index = original_bootloader_index;
+        }
+        gate
     }
 
     pub fn start_install_flow(&mut self) {
@@ -73,6 +254,9 @@ impl AppState {
 
             let (tx, rx) = std::sync::mpsc::channel::<InstallLogMsg>();
             self.install_log_rx = Some(rx);
+            self.install_outcome = None;
+            let control = std::sync::Arc::new(crate::common::InstallControl::default());
+            self.install_control = Some(control.clone());
 
             // Resolve absolute log path up-front, honoring env override and ensuring parent exists
             let log_path_buf = if let Ok(custom) = std::env::var("ARCHINSTALL_DRY_RUN_LOG") {
@@ -150,7 +334,12 @@ impl AppState {
                 write_log(&mut log_file, &path_msg);
                 send_line(&tx, path_msg);
                 std::thread::sleep(std::time::Duration::from_millis(15));
+                let mut outcome = InstallOutcome::Succeeded;
                 for (title, cmds) in sections.into_iter() {
+                    if control.cancel_requested() {
+                        outcome = InstallOutcome::Cancelled;
+                        break;
+                    }
                     dbg(&format!("section_start: '{}' ({} cmds)", title, cmds.len()));
                     let marker = format!("::section_start::{title}");
                     write_log(&mut log_file, &marker);
@@ -175,10 +364,9 @@ impl AppState {
                     flush_log(&mut log_file);
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                let complete = "Dry-run completed.".to_string();
-                write_log(&mut log_file, &complete);
-                send_line(&tx, complete);
+                write_log(&mut log_file, &format!("Dry-run ended: {outcome:?}"));
                 flush_log(&mut log_file);
+                let _ = tx.send(InstallLogMsg::Finished(outcome));
                 dbg("thread exiting normally");
             });
             return;
@@ -191,221 +379,16 @@ impl AppState {
 
         let (tx, rx) = std::sync::mpsc::channel::<InstallLogMsg>();
         self.install_log_rx = Some(rx);
+        self.install_outcome = None;
+        let control = std::sync::Arc::new(crate::common::InstallControl::default());
+        self.install_control = Some(control.clone());
 
         let debug_enabled = self.debug_enabled;
         self.debug_log(&format!(
             "install thread: spawning (sections={})",
             self.install_section_titles.len()
         ));
-        thread::spawn(move || {
-            // Lightweight formatter to compact pacstrap logs
-            struct LogFormatter {
-                dl_count: usize,
-                inst_count: usize,
-                total_pkgs: Option<usize>,
-            }
-            impl LogFormatter {
-                fn new() -> Self {
-                    Self {
-                        dl_count: 0,
-                        inst_count: 0,
-                        total_pkgs: None,
-                    }
-                }
-                // Returns true if the line was consumed (i.e., do not forward raw)
-                fn handle_line<F: FnMut(String)>(&mut self, line: &str, mut send: F) -> bool {
-                    let t = line.trim_start();
-                    // Parse total package hint: "Packages (780) ..."
-                    if self.total_pkgs.is_none() && t.starts_with("Packages (") {
-                        // extract number until ')'
-                        if let Some(end) = t.find(')')
-                            && let Some(start) = t.find('(')
-                        {
-                            let num = &t[start + 1..end];
-                            if let Ok(n) = num.trim().parse::<usize>() {
-                                self.total_pkgs = Some(n);
-                            }
-                        }
-                        // still forward the header line
-                        return false;
-                    }
-
-                    // Match downloading lines: "<pkg> ... downloading..."
-                    if t.ends_with("downloading...") {
-                        self.dl_count += 1;
-                        // Show every 20th download to reduce noise
-                        if self.dl_count.is_multiple_of(20) {
-                            if let Some(total) = self.total_pkgs {
-                                send(format!("Downloading: {} / {}", self.dl_count, total));
-                            } else {
-                                send(format!("Downloading: {} packages", self.dl_count));
-                            }
-                        }
-                        return true; // consume raw line
-                    }
-
-                    // Match installing lines: "installing <pkg>..."
-                    let ti = t.to_lowercase();
-                    if ti.starts_with("installing ") {
-                        self.inst_count += 1;
-                        // Show every 10th install
-                        if self.inst_count.is_multiple_of(10) {
-                            if let Some(total) = self.total_pkgs {
-                                send(format!("Installing: {} / {}", self.inst_count, total));
-                            } else {
-                                send(format!("Installing: {} packages", self.inst_count));
-                            }
-                        }
-                        return true; // consume raw line
-                    }
-
-                    false
-                }
-                fn flush<F: FnMut(String)>(&self, mut send: F) {
-                    if self.dl_count > 0 {
-                        if let Some(total) = self.total_pkgs {
-                            send(format!("Downloaded: {} / {}", self.dl_count, total));
-                        } else {
-                            send(format!("Downloaded: {} packages", self.dl_count));
-                        }
-                    }
-                    if self.inst_count > 0 {
-                        if let Some(total) = self.total_pkgs {
-                            send(format!("Installed: {} / {}", self.inst_count, total));
-                        } else {
-                            send(format!("Installed: {} packages", self.inst_count));
-                        }
-                    }
-                }
-            }
-
-            let debug_tag = "install thread";
-            let mut any_error: Option<String> = None;
-            let dbg = |msg: &str| {
-                if debug_enabled {
-                    let now = chrono::Local::now();
-                    let ts = now.format("%Y-%m-%d %H:%M:%S");
-                    let _ = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open("debug.log")
-                        .and_then(|mut f| {
-                            use std::io::Write;
-                            writeln!(f, "[DEBUG {ts}] {debug_tag}: {msg}")
-                        });
-                }
-            };
-            let thread_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let send = |tx: &std::sync::mpsc::Sender<InstallLogMsg>, s: String| {
-                    let _ = tx.send(InstallLogMsg::Line(s));
-                };
-
-                send(&tx, "Starting installation...".to_string());
-                dbg(
-                    "env: TERM=dumb NO_COLOR=1 PACMAN_COLOR=never SYSTEMD_PAGER=cat SYSTEMD_COLORS=0 PAGER=cat LESS=FRX",
-                );
-                let thread_panicked = false;
-                'outer: for (title, cmds) in sections.into_iter() {
-                    dbg(&format!("section_start: '{}' ({} cmds)", title, cmds.len()));
-                    send(&tx, format!("::section_start::{title}"));
-                    send(&tx, format!("=== {title} ==="));
-                    for cmd in cmds {
-                        let red = cmd.for_log();
-                        send(&tx, format!("$ {red}"));
-                        dbg(&format!("spawn: '{red}'"));
-                        // Force all output through our pipe using `script` to avoid /dev/tty writes.
-                        // -q: quiet (no start/stop banner), -f: flush, -e: return child status, -c: command
-                        let mut child = match cmd.spawn_script_pipeline(Stdio::piped()) {
-                            Ok(ch) => ch,
-                            Err(e) => {
-                                any_error = Some(format!("Failed to spawn: {red} ({e})"));
-                                send(&tx, any_error.as_ref().unwrap().clone());
-                                dbg(&format!("failed to spawn: {red} ({e})"));
-                                break 'outer;
-                            }
-                        };
-                        if let Err(e) = cmd.write_passphrase_to_stdin(&mut child) {
-                            any_error =
-                                Some(format!("Failed to pass LUKS passphrase: {red} ({e})"));
-                            send(&tx, any_error.as_ref().unwrap().clone());
-                            dbg(&format!("stdin error: {red} ({e})"));
-                            break 'outer;
-                        }
-                        let thin_pacstrap = cmd.is_thin_pacstrap();
-                        let mut fmt = LogFormatter::new();
-                        if let Some(stdout) = child.stdout.take() {
-                            let mut line_buf = String::new();
-                            let mut byte_buf = Vec::new();
-                            let mut scratch = [0u8; 4096];
-                            if let Err(e) = pump_install_stdout(
-                                stdout,
-                                &mut line_buf,
-                                &mut byte_buf,
-                                &mut scratch,
-                                |raw| {
-                                    let clean =
-                                        crate::common::utils::sanitize_terminal_output_line(raw);
-                                    if clean.is_empty() {
-                                        return;
-                                    }
-                                    if thin_pacstrap {
-                                        let mut sent = false;
-                                        if fmt.handle_line(&clean, |msg| {
-                                            sent = true;
-                                            send(&tx, msg);
-                                        }) {
-                                            return;
-                                        }
-                                        if sent {
-                                            return;
-                                        }
-                                    }
-                                    send(&tx, clean);
-                                },
-                                |clean| {
-                                    let _ =
-                                        tx.send(InstallLogMsg::ReplaceLastLine(clean.to_string()));
-                                },
-                            ) {
-                                dbg(&format!("error reading child stdout: {e}"));
-                            }
-                        } else {
-                            dbg("stdout piping unavailable (child.stdout None)");
-                        }
-                        if thin_pacstrap {
-                            fmt.flush(|msg| send(&tx, msg));
-                        }
-                        match child.wait() {
-                            Ok(st) if st.success() => {}
-                            Ok(st) => {
-                                let code = st.code().unwrap_or(-1);
-                                any_error = Some(format!("Command failed (exit {code}): {red}"));
-                                send(&tx, any_error.as_ref().unwrap().clone());
-                                dbg(&format!("command failed (exit {code}): {red}"));
-                                break 'outer;
-                            }
-                            Err(e) => {
-                                any_error = Some(format!("Failed to wait: {red} ({e})"));
-                                send(&tx, any_error.as_ref().unwrap().clone());
-                                dbg(&format!("failed to wait: {red} ({e})"));
-                                break 'outer;
-                            }
-                        }
-                    }
-                    dbg(&format!("section_done: '{title}'"));
-                    send(&tx, format!("::section_done::{title}"));
-                    send(&tx, String::new());
-                }
-                if any_error.is_none() {
-                    send(&tx, "Installation completed.".to_string());
-                }
-                thread_panicked
-            }));
-            match thread_result {
-                Ok(_) => dbg("thread exiting normally"),
-                Err(e) => dbg(&format!("thread panicked: {e:?}")),
-            }
-        });
+        thread::spawn(move || run_install_thread(sections, tx, control, debug_enabled));
     }
 
     fn select_target_and_run_prechecks(&mut self) -> Option<String> {
@@ -421,31 +404,38 @@ impl AppState {
             "select_target_and_run_prechecks: target='{target}'"
         ));
 
-        if self.disk_has_mounted_partitions(&target) {
+        if let Some(msg) = self.target_in_use(&target) {
             self.debug_log(&format!(
-                "select_target_and_run_prechecks: mounted partitions detected on {target}"
+                "select_target_and_run_prechecks: target {target} in use"
             ));
-            self.open_info_popup(format!(
-                "Device {target} has mounted partitions. Unmount before proceeding."
-            ));
-            return None;
-        }
-
-        if !self.disks_wipe && self.disk_freespace_low(&target) {
-            self.debug_log(
-                "select_target_and_run_prechecks: low free space and wipe disabled -> opening WipeConfirm",
-            );
-            self.popup_kind = Some(PopupKind::WipeConfirm);
-            self.popup_open = true;
-            self.popup_items = vec!["Yes, wipe the device".into(), "No, cancel".into()];
-            self.popup_visible_indices = (0..self.popup_items.len()).collect();
-            self.popup_selected_visible = 1; // default to No
-            self.popup_in_search = false;
-            self.popup_search_query.clear();
+            self.open_info_popup(msg);
             return None;
         }
 
         Some(target)
+    }
+
+    /// Ask before any auto/manual install, because both recreate the partition table of the
+    /// selected disk. Answering Yes re-enters `start_install` with the confirmation set.
+    fn open_wipe_confirm(&mut self) {
+        let dev = self
+            .disks_selected_device
+            .clone()
+            .unwrap_or_else(|| "the selected disk".into());
+        let existing = self.existing_partition_count(&dev);
+        self.show_wipe_confirm(&dev, existing);
+    }
+
+    fn show_wipe_confirm(&mut self, dev: &str, existing: usize) {
+        self.wipe_confirm_message = wipe_confirm_message(dev, existing);
+        self.popup_kind = Some(PopupKind::WipeConfirm);
+        self.popup_open = true;
+        self.popup_items = vec![format!("Yes, erase {dev} and install"), "No, cancel".into()];
+        self.popup_visible_indices = vec![0, 1];
+        // Destructive and irreversible, so the safe answer is preselected.
+        self.popup_selected_visible = 1;
+        self.popup_in_search = false;
+        self.popup_search_query.clear();
     }
 
     fn validate_install_requirements(&self) -> Option<String> {
@@ -457,11 +447,32 @@ impl AppState {
         let enc = self.current_locale_encoding();
         if kb == "<none>" || lang == "<none>" || enc == "<none>" {
             issues.push("Locales are not fully set (keyboard, language, encoding).".into());
+        } else if let Some(charset) = self.locale_language_to_encoding.get(&lang)
+            && *charset != enc
+        {
+            // locale.gen pairs each locale with one charset, which is what gets generated.
+            let base = lang.split(['.', '@']).next().unwrap_or(&lang);
+            let alternative = self
+                .locale_language_to_encoding
+                .iter()
+                .find(|(l, c)| **c == enc && l.split(['.', '@']).next() == Some(base))
+                .map(|(l, _)| format!(", or choose the locale {l}"))
+                .unwrap_or_default();
+            issues.push(format!(
+                "Locales: {lang} is generated with the {charset} encoding, not {enc}. \
+                 Select the {charset} encoding{alternative}."
+            ));
         }
 
-        // Region (mirrors) must be selected
-        if self.mirrors_regions_selected.is_empty() {
-            issues.push("Region is not selected (Mirrors & Repositories).".into());
+        if self.network_mode_index == 1
+            && let Some(e) = crate::core::network_input::manual_configs_error(&self.network_configs)
+        {
+            issues.push(e);
+        }
+
+        // Packages come from the selected regions, the custom servers, or both.
+        if self.mirrors_regions_selected.is_empty() && self.mirrors_custom_servers.is_empty() {
+            issues.push("Mirrors & Repositories: select a region or add a custom server.".into());
         }
 
         // Disk partitioning target device must be selected (pre-mounted mode skips partitioning
@@ -499,15 +510,12 @@ impl AppState {
                     .into(),
             );
         }
-        if self.bootloader_index == 2
-            && self.is_uefi()
-            && !self.uki_enabled
-            && let Ok(sp) = StoragePlanner::compile(self)
-            && sp.esp_chroot_mountpoint() == "/efi"
-        {
+        // Limine's UKI entries use `protocol: efi`, which Limine cannot chainload from BIOS,
+        // and the UKI presets build no separate initramfs for a `protocol: linux` entry.
+        if self.bootloader_index == 3 && !self.is_uefi() && self.uki_enabled {
             issues.push(
-                "Efistub (experimental) without UKI requires the ESP mounted at /boot (kernel files must \
-                 reside on the ESP). Either mount the ESP at /boot, or enable Unified Kernel Images."
+                "Limine on BIOS/legacy cannot boot Unified Kernel Images (they are EFI \
+                 executables). Disable Unified Kernel Images, or choose GRUB."
                     .into(),
             );
         }
@@ -519,9 +527,22 @@ impl AppState {
             );
         }
 
-        // Hostname must be non-empty
+        // The hostname, timezone and package names are written into target files and
+        // command lines; a loaded configuration bypasses the input popups.
         if self.hostname_value.trim().is_empty() {
             issues.push("Hostname is not set.".into());
+        } else if let Some(e) = crate::core::identifiers::hostname_error(&self.hostname_value) {
+            issues.push(format!("{e}."));
+        }
+        if !self.timezone_value.trim().is_empty()
+            && let Some(e) = crate::core::identifiers::timezone_error(&self.timezone_value)
+        {
+            issues.push(format!("{e}."));
+        }
+        for name in crate::core::services::system::SystemService::pacstrap_packages(self) {
+            if let Some(e) = crate::core::identifiers::package_name_error(&name) {
+                issues.push(format!("{e}."));
+            }
         }
 
         // Root password must be provided and confirmed
@@ -529,11 +550,41 @@ impl AppState {
             issues.push("Root password is not set.".into());
         } else if self.root_password != self.root_password_confirm {
             issues.push("Root passwords do not match.".into());
+        } else if let Some(e) = credentials::password_error(&self.root_password) {
+            issues.push(format!("Root password: {e}."));
         }
 
         // At least one user must be configured
         if self.users.is_empty() {
             issues.push("At least one user account must be added.".into());
+        }
+        // Names and passwords become `user:password` chpasswd lines and useradd arguments.
+        // Every listed account must be usable: the user-setup plan would skip an empty name,
+        // and useradd leaves an account without a password locked.
+        for (i, user) in self.users.iter().enumerate() {
+            if let Some(e) = credentials::username_error(&user.username) {
+                if user.username.is_empty() {
+                    issues.push(format!("User #{}: {e}.", i + 1));
+                } else {
+                    issues.push(format!("User '{}': {e}.", user.username));
+                }
+                continue;
+            }
+            if self.users[..i].iter().any(|u| u.username == user.username) {
+                issues.push(format!(
+                    "User '{}' is listed more than once.",
+                    user.username
+                ));
+            }
+            if user.password.is_empty() {
+                issues.push(format!(
+                    "User '{}' has no password. Saved configurations do not keep passwords; \
+                     set one with Edit user.",
+                    user.username
+                ));
+            } else if let Some(e) = credentials::password_error(&user.password) {
+                issues.push(format!("User '{}' password: {e}.", user.username));
+            }
         }
 
         // Timezone must be non-empty
@@ -542,10 +593,7 @@ impl AppState {
         }
 
         // Desktop environments that require NetworkManager
-        let desktop_selected = self.experience_mode_index == 0; // 0: Desktop
-        let selects_kde = self.selected_desktop_envs.contains("KDE Plasma");
-        let selects_gnome = self.selected_desktop_envs.contains("GNOME");
-        let needs_nm = desktop_selected && (selects_kde || selects_gnome);
+        let needs_nm = self.active_profile().requires_network_manager();
         if needs_nm && self.network_mode_index != 2 {
             issues.push(
                 "Desktop selection (KDE/GNOME) requires NetworkManager (Network Configuration)."
@@ -553,9 +601,15 @@ impl AppState {
             );
         }
 
+        // LUKS credentials must be confirmed before any destructive section runs.
+        let luks_issue = luks_credentials_error(self);
+        if let Some(e) = &luks_issue {
+            issues.push(format!("Disk encryption: {}", e.message));
+        }
+
         // Pre-flight storage plan validation
         if let Err(errors) = StoragePlanner::compile(self) {
-            for e in &errors {
+            for e in errors.iter().filter(|e| Some(*e) != luks_issue.as_ref()) {
                 issues.push(format!("Storage: {}", e.message));
             }
         }
@@ -607,19 +661,14 @@ impl AppState {
         if !locales.is_empty() {
             sections.push(("Locales".into(), locales));
         }
-        let mirrors = self
-            .build_mirrors_plan()
-            .into_iter()
-            .map(InstallCmd::shell)
-            .collect::<Vec<_>>();
-        if !mirrors.is_empty() {
-            sections.push(("Mirrors & Repos".into(), mirrors));
-        }
         // Pre-cleanup to avoid device busy if re-running installer or previous mounts exist.
         // Skip for pre-mounted mode — the user's mounts must stay intact.
         if storage_plan.mode != crate::core::storage::StorageMode::PreMounted {
+            // Only the target's swap: the live system's own swap (zram on the ISO) stays on.
+            // The precheck refused anything not on the target under /mnt, so this unmount
+            // only removes leftovers of an earlier run.
             let mut cleanup_cmds = vec![
-                InstallCmd::shell("swapoff -a || true"),
+                InstallCmd::shell(target_swapoff_cmd(target)),
                 InstallCmd::shell("umount -R /mnt 2>/dev/null || true"),
             ];
             // Close any stale LUKS mappings from a previous installer run
@@ -651,6 +700,15 @@ impl AppState {
             sections.push(("Mounting".into(), mount_cmds));
         }
 
+        // After mounting: the target's /mnt/etc must be the mounted root, not the live
+        // system's directory that the mounts would hide.
+        sections.push((
+            "Mirrors & Repos".into(),
+            self.build_mirrors_plan()
+                .into_iter()
+                .map(InstallCmd::shell)
+                .collect(),
+        ));
         sections.push((
             "System pre-install".into(),
             SystemService::build_pre_install_plan(self)
@@ -661,7 +719,7 @@ impl AppState {
         ));
         sections.push((
             "System package installations".into(),
-            SystemService::build_pacstrap_plan(self)
+            SystemService::build_pacstrap_plan(self, &storage_plan)
                 .commands
                 .into_iter()
                 .map(InstallCmd::shell)
@@ -679,11 +737,7 @@ impl AppState {
 
         sections.push((
             "System configuration".into(),
-            SysConfigService::build_plan(self, &storage_plan)
-                .commands
-                .into_iter()
-                .map(InstallCmd::shell)
-                .collect(),
+            SysConfigService::build_plan(self, &storage_plan).commands,
         ));
         sections.push((
             "Network configuration".into(),
@@ -711,11 +765,7 @@ impl AppState {
         ));
         sections.push((
             "User setup".into(),
-            crate::core::services::usersetup::UserSetupService::build_plan(self)
-                .commands
-                .into_iter()
-                .map(InstallCmd::shell)
-                .collect(),
+            crate::core::services::usersetup::UserSetupService::build_plan(self).commands,
         ));
         // Log assembled sections summary
         let summary: String = sections
@@ -733,44 +783,64 @@ impl AppState {
 
     // Background thread streams logs into AppState via mpsc
 
-    fn disk_has_mounted_partitions(&self, dev: &str) -> bool {
-        let output = std::process::Command::new("lsblk")
-            .args(["-J", "-o", "PATH,MOUNTPOINT"])
-            .output();
-        if let Ok(out) = output
-            && out.status.success()
-            && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
-            && let Some(arr) = json.get("blockdevices").and_then(|v| v.as_array())
-        {
-            for d in arr {
-                let path = d.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                if !path.starts_with(dev) {
-                    continue;
-                }
-                if let Some(children) = d.get("children").and_then(|v| v.as_array()) {
-                    for ch in children {
-                        let p = ch.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                        let mp = ch.get("mountpoint").and_then(|v| v.as_str()).unwrap_or("");
-                        if p.starts_with(dev) && !mp.is_empty() {
-                            return true;
-                        }
+    /// Why `dev` must not be erased, or `None` when nothing on it is in use.
+    ///
+    /// Walks the whole block tree below the disk (partitions, LUKS, LVM, RAID) and refuses on
+    /// any mount outside `/mnt`, on anything from another device mounted at or below `/mnt`,
+    /// and when a probe fails. The target's own mounts under `/mnt` and its swap are left to
+    /// the Pre-cleanup section, so rerunning after a failed install still works.
+    fn target_in_use(&self, dev: &str) -> Option<String> {
+        let json = match &self.target_lsblk_override {
+            Some(json) => Ok(json.clone().into_bytes()),
+            None => std::process::Command::new("lsblk")
+                .args(["-J", "-o", "NAME,PATH,MOUNTPOINTS", "--", dev])
+                .output()
+                .map_err(|e| e.to_string())
+                .and_then(|out| {
+                    if out.status.success() {
+                        Ok(out.stdout)
+                    } else {
+                        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
                     }
-                }
+                }),
+        };
+        let tree = json.and_then(|bytes| target_tree(&bytes));
+        let under_mnt = tree.as_ref().map_err(String::clone).and_then(|tree| {
+            let listing = match &self.mnt_findmnt_override {
+                Some(listing) => listing.clone(),
+                None => std::process::Command::new("findmnt")
+                    .args(["-rn", "-o", "SOURCE,TARGET"])
+                    .output()
+                    .map_err(|e| format!("findmnt: {e}"))
+                    .and_then(|out| {
+                        if out.status.success() {
+                            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+                        } else {
+                            Err(format!("findmnt exited with {}", out.status))
+                        }
+                    })?,
+            };
+            Ok(other_mounts_under_mnt(&listing, &tree.paths))
+        });
+        match (tree, under_mnt) {
+            (Ok(tree), Ok(_)) if !tree.foreign.is_empty() => Some(format!(
+                "Device {dev} is in use: {}. Unmount it before installing.",
+                tree.foreign.join(", ")
+            )),
+            (Ok(_), Ok(other)) if !other.is_empty() => Some(format!(
+                "Something that is not on {dev} is mounted under /mnt: {}. The install \
+                 unmounts /mnt before partitioning; unmount it yourself first.",
+                other.join(", ")
+            )),
+            (Ok(_), Ok(_)) => None,
+            (Err(e), _) | (_, Err(e)) => {
+                self.debug_log(&format!("target_in_use: probe failed for {dev}: {e}"));
+                Some(format!(
+                    "Could not check whether {dev} is in use ({e}). Installing would erase \
+                     it, so the install is stopped."
+                ))
             }
         }
-        false
-    }
-
-    fn disk_freespace_low(&self, dev: &str) -> bool {
-        if let Some(found) = self.disks_devices.iter().find(|d| d.path == dev)
-            && !found.freespace.is_empty()
-            && found.freespace != "-"
-        {
-            let s = found.freespace.to_lowercase();
-            let is_low = s.ends_with(" mib") || s.ends_with(" kib") || s.ends_with(" b");
-            return is_low;
-        }
-        false
     }
 
     pub(crate) fn is_uefi(&self) -> bool {
@@ -787,9 +857,7 @@ impl AppState {
     fn build_mirrors_plan(&self) -> Vec<String> {
         let mut cmds: Vec<String> = Vec::new();
 
-        // Ensure host and target mirrorlist directories exist
         cmds.push("install -d /etc/pacman.d".into());
-        cmds.push("install -d /mnt/etc/pacman.d".into());
 
         // Collect selected regions (as shown to user) and try to extract country codes (2-letter)
         let mut country_args: Vec<String> = Vec::new();
@@ -818,62 +886,1483 @@ impl AppState {
         let has_regions = !country_args.is_empty();
         let has_custom_servers = !self.mirrors_custom_servers.is_empty();
 
-        // If the user added custom servers, place them at the top of mirrorlist (host and target)
+        // The live system's mirrorlist is built first, because pacstrap downloads with it;
+        // the target gets a copy. Custom servers come first, then the region mirrors.
         if has_custom_servers {
-            // Write custom servers header
-            let mut printf_cmd_host = String::from("printf '%s\\n' ");
-            let mut printf_cmd_target = String::from("printf '%s\\n' ");
-            let mut first = true;
-            for url in &self.mirrors_custom_servers {
-                let mut line = String::from("Server = ");
-                line.push_str(url);
-                // Simple quote escape for rare cases
-                let safe = line.replace('\'', "'\\\''");
-                if !first {
-                    printf_cmd_host.push(' ');
-                    printf_cmd_target.push(' ');
-                }
-                first = false;
-                printf_cmd_host.push_str(&format!("'{safe}'"));
-                printf_cmd_target.push_str(&format!("'{safe}'"));
-            }
-            printf_cmd_host.push_str(" > /etc/pacman.d/mirrorlist");
-            printf_cmd_target.push_str(" > /mnt/etc/pacman.d/mirrorlist");
-            cmds.push(printf_cmd_host);
-            cmds.push(printf_cmd_target);
+            let lines = self
+                .mirrors_custom_servers
+                .iter()
+                .map(|url| format!("'{}'", format!("Server = {url}").replace('\'', "'\\''")))
+                .collect::<Vec<_>>()
+                .join(" ");
+            cmds.push(format!("printf '%s\\n' {lines} > /etc/pacman.d/mirrorlist"));
         }
-
         if has_regions {
-            // Use reflector to fetch and sort HTTPS mirrors for selected regions
-            // Prefer the latest mirrors and sort by rate
-            // Add --verbose so users can see detailed output during installation
-            let mut reflector_cmd =
-                String::from("reflector --verbose --protocol https --latest 20 --sort rate ");
-            reflector_cmd.push_str(&country_args.join(" "));
+            // Prefer the latest HTTPS mirrors, sorted by rate; --verbose shows progress.
+            let reflector_cmd = format!(
+                "reflector --verbose --protocol https --latest 20 --sort rate {}",
+                country_args.join(" ")
+            );
             if has_custom_servers {
-                // Save to tmp then append after custom servers
-                // Generate for host, append to both host and target
-                let mut refl_host = reflector_cmd.clone();
-                refl_host.push_str(" --save /etc/pacman.d/mirrorlist.ai.tmp");
-                cmds.push(refl_host);
+                cmds.push(format!(
+                    "{reflector_cmd} --save /etc/pacman.d/mirrorlist.ai.tmp"
+                ));
                 cmds.push("cat /etc/pacman.d/mirrorlist.ai.tmp >> /etc/pacman.d/mirrorlist".into());
-                cmds.push(
-                    "cat /etc/pacman.d/mirrorlist.ai.tmp >> /mnt/etc/pacman.d/mirrorlist".into(),
-                );
                 cmds.push("rm -f /etc/pacman.d/mirrorlist.ai.tmp".into());
             } else {
-                // Save directly on host, then copy to target
-                reflector_cmd.push_str(" --save /etc/pacman.d/mirrorlist");
-                cmds.push(reflector_cmd);
-                cmds.push(
-                    "install -Dm644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist".into(),
-                );
+                cmds.push(format!("{reflector_cmd} --save /etc/pacman.d/mirrorlist"));
             }
-        } else if !has_custom_servers {
-            // Neither regions nor custom servers selected: best effort copy from ISO host
-            cmds.push("test -f /mnt/etc/pacman.d/mirrorlist || install -Dm644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist".into());
         }
+        // With neither, the ISO's own mirrorlist is used as it is.
+        cmds.push("install -Dm644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist".into());
 
         cmds
+    }
+}
+
+/// A panic in the install thread is a failed install, reported with the panic's message.
+fn panic_outcome(payload: &(dyn std::any::Any + Send)) -> InstallOutcome {
+    let what = payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".into());
+    InstallOutcome::Failed(format!("internal error in the installer: {what}"))
+}
+
+/// Runs the install steps in order and ends with exactly one `Finished` message: the first
+/// failing step makes the run `Failed`, a stop request `Cancelled`, and a panic in this
+/// thread `Failed` with the panic text. Each step is reaped before the next one starts.
+pub(crate) fn run_install_thread(
+    sections: Vec<(String, Vec<InstallCmd>)>,
+    tx: std::sync::mpsc::Sender<InstallLogMsg>,
+    control: std::sync::Arc<crate::common::InstallControl>,
+    debug_enabled: bool,
+) {
+    // Lightweight formatter to compact pacstrap logs
+    struct LogFormatter {
+        dl_count: usize,
+        inst_count: usize,
+        total_pkgs: Option<usize>,
+    }
+    impl LogFormatter {
+        fn new() -> Self {
+            Self {
+                dl_count: 0,
+                inst_count: 0,
+                total_pkgs: None,
+            }
+        }
+        // Returns true if the line was consumed (i.e., do not forward raw)
+        fn handle_line<F: FnMut(String)>(&mut self, line: &str, mut send: F) -> bool {
+            let t = line.trim_start();
+            // Parse total package hint: "Packages (780) ..."
+            if self.total_pkgs.is_none() && t.starts_with("Packages (") {
+                // extract number until ')'
+                if let Some(end) = t.find(')')
+                    && let Some(start) = t.find('(')
+                {
+                    let num = &t[start + 1..end];
+                    if let Ok(n) = num.trim().parse::<usize>() {
+                        self.total_pkgs = Some(n);
+                    }
+                }
+                // still forward the header line
+                return false;
+            }
+
+            // Match downloading lines: "<pkg> ... downloading..."
+            if t.ends_with("downloading...") {
+                self.dl_count += 1;
+                // Show every 20th download to reduce noise
+                if self.dl_count.is_multiple_of(20) {
+                    if let Some(total) = self.total_pkgs {
+                        send(format!("Downloading: {} / {}", self.dl_count, total));
+                    } else {
+                        send(format!("Downloading: {} packages", self.dl_count));
+                    }
+                }
+                return true; // consume raw line
+            }
+
+            // Match installing lines: "installing <pkg>..."
+            let ti = t.to_lowercase();
+            if ti.starts_with("installing ") {
+                self.inst_count += 1;
+                // Show every 10th install
+                if self.inst_count.is_multiple_of(10) {
+                    if let Some(total) = self.total_pkgs {
+                        send(format!("Installing: {} / {}", self.inst_count, total));
+                    } else {
+                        send(format!("Installing: {} packages", self.inst_count));
+                    }
+                }
+                return true; // consume raw line
+            }
+
+            false
+        }
+        fn flush<F: FnMut(String)>(&self, mut send: F) {
+            if self.dl_count > 0 {
+                if let Some(total) = self.total_pkgs {
+                    send(format!("Downloaded: {} / {}", self.dl_count, total));
+                } else {
+                    send(format!("Downloaded: {} packages", self.dl_count));
+                }
+            }
+            if self.inst_count > 0 {
+                if let Some(total) = self.total_pkgs {
+                    send(format!("Installed: {} / {}", self.inst_count, total));
+                } else {
+                    send(format!("Installed: {} packages", self.inst_count));
+                }
+            }
+        }
+    }
+
+    let debug_tag = "install thread";
+    let dbg = |msg: &str| {
+        if debug_enabled {
+            let now = chrono::Local::now();
+            let ts = now.format("%Y-%m-%d %H:%M:%S");
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("debug.log")
+                .and_then(|mut f| {
+                    use std::io::Write;
+                    writeln!(f, "[DEBUG {ts}] {debug_tag}: {msg}")
+                });
+        }
+    };
+    let thread_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let send = |tx: &std::sync::mpsc::Sender<InstallLogMsg>, s: String| {
+            let _ = tx.send(InstallLogMsg::Line(s));
+        };
+        // A failed step after a stop request is the stop, not a failure.
+        let failed = |reason: String| {
+            if control.cancel_requested() {
+                InstallOutcome::Cancelled
+            } else {
+                send(&tx, reason.clone());
+                InstallOutcome::Failed(reason)
+            }
+        };
+
+        send(&tx, "Starting installation...".to_string());
+        dbg(
+            "env: TERM=dumb NO_COLOR=1 PACMAN_COLOR=never SYSTEMD_PAGER=cat SYSTEMD_COLORS=0 PAGER=cat LESS=FRX",
+        );
+        for (title, cmds) in sections.into_iter() {
+            dbg(&format!("section_start: '{}' ({} cmds)", title, cmds.len()));
+            send(&tx, format!("::section_start::{title}"));
+            send(&tx, format!("=== {title} ==="));
+            for cmd in cmds {
+                if control.cancel_requested() {
+                    return InstallOutcome::Cancelled;
+                }
+                let red = cmd.for_log();
+                send(&tx, format!("$ {red}"));
+                dbg(&format!("spawn: '{red}'"));
+                // Force all output through our pipe using `script` to avoid /dev/tty writes.
+                // -q: quiet (no start/stop banner), -f: flush, -e: return child status, -c: command
+                let (mut child, output) = match cmd.spawn_logged() {
+                    Ok(spawned) => spawned,
+                    Err(e) => {
+                        dbg(&format!("failed to spawn: {red} ({e})"));
+                        return failed(format!("Failed to spawn: {red} ({e})"));
+                    }
+                };
+                control.track(child.id());
+                if let Err(e) = cmd.write_secret_to_stdin(&mut child) {
+                    dbg(&format!("stdin error: {red} ({e})"));
+                    // stdin is closed by now, so the step ends; reap it.
+                    control.untrack();
+                    let _ = child.wait();
+                    control.wait_for_stopped_steps(std::time::Duration::from_secs(10));
+                    return failed(format!("Failed to write stdin: {red} ({e})"));
+                }
+                let thin_pacstrap = cmd.is_thin_pacstrap();
+                let mut fmt = LogFormatter::new();
+                let mut line_buf = String::new();
+                let mut byte_buf = Vec::new();
+                let mut scratch = [0u8; 4096];
+                if let Err(e) = pump_install_stdout(
+                    output,
+                    &mut line_buf,
+                    &mut byte_buf,
+                    &mut scratch,
+                    |raw| {
+                        let clean = crate::common::utils::sanitize_terminal_output_line(raw);
+                        if clean.is_empty() {
+                            return;
+                        }
+                        if thin_pacstrap {
+                            let mut sent = false;
+                            if fmt.handle_line(&clean, |msg| {
+                                sent = true;
+                                send(&tx, msg);
+                            }) {
+                                return;
+                            }
+                            if sent {
+                                return;
+                            }
+                        }
+                        send(&tx, clean);
+                    },
+                    |clean| {
+                        let _ = tx.send(InstallLogMsg::ReplaceLastLine(clean.to_string()));
+                    },
+                ) {
+                    dbg(&format!("error reading step output: {e}"));
+                }
+                if thin_pacstrap {
+                    fmt.flush(|msg| send(&tx, msg));
+                }
+                control.untrack();
+                let status = child.wait();
+                if control.cancel_requested()
+                    && !control.wait_for_stopped_steps(std::time::Duration::from_secs(10))
+                {
+                    send(
+                        &tx,
+                        "Processes of the stopped step ignored SIGTERM for 10 s and were killed."
+                            .into(),
+                    );
+                }
+                match status {
+                    Ok(st) if st.success() => {}
+                    Ok(st) => {
+                        let code = st.code().unwrap_or(-1);
+                        dbg(&format!("command failed (exit {code}): {red}"));
+                        return failed(format!("Command failed (exit {code}): {red}"));
+                    }
+                    Err(e) => {
+                        dbg(&format!("failed to wait: {red} ({e})"));
+                        return failed(format!("Failed to wait: {red} ({e})"));
+                    }
+                }
+            }
+            dbg(&format!("section_done: '{title}'"));
+            send(&tx, format!("::section_done::{title}"));
+            send(&tx, String::new());
+        }
+        InstallOutcome::Succeeded
+    }));
+    let outcome = thread_result.unwrap_or_else(|panic| {
+        dbg("thread panicked");
+        panic_outcome(panic.as_ref())
+    });
+    dbg(&format!("thread exiting: {outcome:?}"));
+    let _ = tx.send(InstallLogMsg::Finished(outcome));
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::AppState;
+    use crate::core::storage::PartitionRole;
+    use crate::core::storage::planner::StoragePlanner;
+
+    /// Markers taken from a shell-hostile password; none may appear in a shell step.
+    const HOSTILE_PW: &str = "a$HOME b`id`c$(touch /tmp/pwned)d\\e\"f'g:h i";
+
+    #[test]
+    fn no_install_section_puts_a_secret_in_a_shell_step() {
+        for dry_run in [false, true] {
+            let mut state = AppState::new(dry_run);
+            state.disks_selected_device = Some("/dev/sda".into());
+            state.firmware_uefi_override = Some(true);
+            state.root_password = HOSTILE_PW.into();
+            state.root_password_confirm = HOSTILE_PW.into();
+            state.disk_encryption_type_index = 1;
+            state.disk_encryption_password = format!("luks-{HOSTILE_PW}");
+            state.disk_encryption_password_confirm = format!("luks-{HOSTILE_PW}");
+            state.users.push(crate::core::types::UserAccount {
+                username: "eve".into(),
+                password: format!("user-{HOSTILE_PW}"),
+                password_hash: None,
+                is_sudo: true,
+            });
+            let sections = state.build_install_sections("/dev/sda");
+            assert!(
+                sections.iter().all(|(name, _)| name != "Error"),
+                "storage plan must compile: {sections:?}"
+            );
+            let mut structured = 0;
+            for (name, cmds) in &sections {
+                for cmd in cmds {
+                    let Some(shell) = cmd.as_shell() else {
+                        structured += 1;
+                        continue;
+                    };
+                    for marker in ["pwned", "$HOME b", "chpasswd"] {
+                        assert!(!shell.contains(marker), "{name}: {shell}");
+                    }
+                }
+            }
+            assert!(
+                structured >= 3,
+                "expected LUKS and chpasswd steps: {sections:?}"
+            );
+        }
+    }
+
+    fn luks_state() -> AppState {
+        let mut state = AppState::new(true);
+        state.disks_selected_device = Some("/dev/sda".into());
+        state.disk_encryption_type_index = 1;
+        state
+    }
+
+    fn luks_issue(state: &AppState) -> Option<String> {
+        let msg = state.validate_install_requirements().unwrap_or_default();
+        msg.lines()
+            .find(|l| l.to_lowercase().contains("passphrase"))
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn validation_rejects_luks_without_passphrase() {
+        let state = luks_state();
+        let issue = luks_issue(&state).expect("missing LUKS passphrase must be reported");
+        assert!(issue.contains("Disk Encryption"), "{issue}");
+        let msg = state.validate_install_requirements().unwrap();
+        assert_eq!(
+            msg.lines().filter(|l| l.contains("passphrase")).count(),
+            1,
+            "credential issue must be reported once, not again as a Storage issue: {msg}"
+        );
+    }
+
+    #[test]
+    fn validation_rejects_luks_with_mismatched_confirmation() {
+        let mut state = luks_state();
+        state.disk_encryption_password = "a".into();
+        state.disk_encryption_password_confirm = "b".into();
+        assert!(luks_issue(&state).is_some());
+    }
+
+    #[test]
+    fn validation_rejects_manual_encrypt_without_passphrase() {
+        let mut state = AppState::new(true);
+        state.disks_mode_index = 1;
+        state.disks_selected_device = Some("/dev/sda".into());
+        state
+            .disks_partitions
+            .push(crate::core::types::DiskPartitionSpec {
+                name: Some("/dev/sda".into()),
+                role: Some("ROOT".into()),
+                fs: Some("ext4".into()),
+                start: Some("1048576".into()),
+                size: Some("100%".into()),
+                mountpoint: Some("/".into()),
+                encrypt: Some(true),
+                ..Default::default()
+            });
+        assert!(luks_issue(&state).is_some());
+    }
+
+    #[test]
+    fn validation_reports_efistub_layout_error_alongside_missing_passphrase() {
+        let mut state = AppState::new(true);
+        state.disks_mode_index = 1;
+        state.disks_selected_device = Some("/dev/sda".into());
+        state.firmware_uefi_override = Some(true);
+        state.bootloader_index = 2;
+        state.uki_enabled = false;
+        let part = |role: &str, fs: &str, start: &str, size: &str, mp: &str, encrypt| {
+            crate::core::types::DiskPartitionSpec {
+                name: Some("/dev/sda".into()),
+                role: Some(role.into()),
+                fs: Some(fs.into()),
+                start: Some(start.into()),
+                size: Some(size.into()),
+                mountpoint: Some(mp.into()),
+                encrypt: Some(encrypt),
+                ..Default::default()
+            }
+        };
+        state.disks_partitions = vec![
+            part("EFI", "fat32", "1048576", "1073741824", "/efi", false),
+            part("ROOT", "ext4", "1074790400", "100%", "/", true),
+        ];
+
+        let msg = state.validate_install_requirements().unwrap();
+        assert!(
+            msg.contains("requires the ESP mounted at /boot"),
+            "Efistub layout error must not be hidden by the credential error: {msg}"
+        );
+        assert_eq!(
+            msg.lines().filter(|l| l.contains("passphrase")).count(),
+            1,
+            "{msg}"
+        );
+    }
+
+    fn manual_uefi_state_with_esp_at(esp: &str, bootloader: usize, uki: bool) -> AppState {
+        manual_state_with_esp_at(esp, bootloader, uki, true)
+    }
+
+    fn manual_state_with_esp_at(esp: &str, bootloader: usize, uki: bool, uefi: bool) -> AppState {
+        let mut state = AppState::new(true);
+        state.disks_mode_index = 1;
+        state.disks_selected_device = Some("/dev/sda".into());
+        state.firmware_uefi_override = Some(uefi);
+        state.bootloader_index = bootloader;
+        state.uki_enabled = uki;
+        let part = |role: &str, fs: &str, start: &str, size: &str, mp: &str| {
+            crate::core::types::DiskPartitionSpec {
+                name: Some("/dev/sda".into()),
+                role: Some(role.into()),
+                fs: Some(fs.into()),
+                start: Some(start.into()),
+                size: Some(size.into()),
+                mountpoint: Some(mp.into()),
+                encrypt: Some(false),
+                ..Default::default()
+            }
+        };
+        state.disks_partitions = vec![
+            part("EFI", "fat32", "2097152", "1073741824", esp),
+            part("ROOT", "ext4", "1075838976", "100%", "/"),
+        ];
+        if !uefi {
+            // GRUB and Limine on a BIOS machine with a GPT disk need a BIOS boot partition.
+            state.disks_partitions.insert(
+                0,
+                crate::core::types::DiskPartitionSpec {
+                    name: Some("/dev/sda".into()),
+                    role: Some("BIOS_BOOT".into()),
+                    start: Some("1048576".into()),
+                    size: Some("1048576".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        state
+    }
+
+    fn esp_layout_issue(state: &AppState) -> Option<String> {
+        state
+            .validate_install_requirements()
+            .unwrap_or_default()
+            .lines()
+            .find(|l| l.contains("requires the ESP mounted at /boot"))
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn non_uki_sdboot_and_limine_are_rejected_with_esp_at_efi() {
+        for (bootloader, name) in [(0, "systemd-boot"), (3, "Limine")] {
+            let issue = esp_layout_issue(&manual_uefi_state_with_esp_at("/efi", bootloader, false))
+                .unwrap_or_else(|| panic!("{name} without UKI at /efi must be rejected"));
+            assert!(issue.contains(&format!("{name} without UKI")), "{issue}");
+            assert!(issue.contains("enable Unified Kernel Images"), "{issue}");
+        }
+    }
+
+    #[test]
+    fn esp_at_efi_stays_allowed_for_uki_and_grub_and_esp_at_boot_for_all() {
+        for bootloader in [0, 3] {
+            let state = manual_uefi_state_with_esp_at("/efi", bootloader, true);
+            assert_eq!(
+                esp_layout_issue(&state),
+                None,
+                "bootloader {bootloader} with UKI"
+            );
+        }
+        let grub = manual_uefi_state_with_esp_at("/efi", 1, false);
+        assert_eq!(esp_layout_issue(&grub), None);
+        for bootloader in [0, 1, 2, 3] {
+            let state = manual_uefi_state_with_esp_at("/boot", bootloader, false);
+            assert_eq!(
+                esp_layout_issue(&state),
+                None,
+                "bootloader {bootloader} at /boot"
+            );
+        }
+        // The EFISTUB guard is unchanged.
+        let efistub = esp_layout_issue(&manual_uefi_state_with_esp_at("/efi", 2, false))
+            .expect("EFISTUB without UKI at /efi");
+        assert!(
+            efistub.contains("Efistub (experimental) without UKI"),
+            "{efistub}"
+        );
+    }
+
+    #[test]
+    fn limine_on_bios_with_a_partition_at_efi_is_refused_without_offering_uki() {
+        for uki in [false, true] {
+            let state = manual_state_with_esp_at("/efi", 3, uki, false);
+            let errors = StoragePlanner::compile(&state).expect_err("Limine BIOS at /efi");
+            let msg = &errors.last().expect("boot layout error").message;
+            assert!(msg.starts_with("Limine on BIOS"), "uki={uki}: {msg}");
+            assert!(msg.contains("choose GRUB"), "{msg}");
+            assert!(!msg.contains("Unified Kernel Images"), "{msg}");
+        }
+        let at_boot = manual_state_with_esp_at("/boot", 3, false, false);
+        assert!(StoragePlanner::compile(&at_boot).is_ok());
+    }
+
+    /// Limine reads only FAT. Best-effort on BIOS used to give every bootloader GRUB's layout
+    /// (BIOS boot partition + btrfs root), so a Limine install "succeeded" and the disk then
+    /// stopped at "Stage 3 file not found"; with LUKS the files were also encrypted. The
+    /// BIOS boot partition stays: Limine 12 needs it on GPT.
+    #[test]
+    fn limine_on_bios_gets_a_fat_boot_partition_in_the_automatic_layout() {
+        for luks in [false, true] {
+            let mut state = AppState::new(true);
+            state.disks_selected_device = Some("/dev/sda".into());
+            state.firmware_uefi_override = Some(false);
+            state.bootloader_index = 3;
+            if luks {
+                state.disk_encryption_type_index = 1;
+                state.disk_encryption_password = "pw".into();
+                state.disk_encryption_password_confirm = "pw".into();
+            }
+            let plan =
+                StoragePlanner::compile(&state).unwrap_or_else(|e| panic!("luks={luks}: {:?}", e));
+            let parts = &plan.devices[0].partitions;
+            // `limine bios-install` refuses a GPT disk without a BIOS boot partition.
+            assert_eq!(parts[0].role, PartitionRole::BiosBoot, "luks={luks}");
+            assert_eq!(parts[1].role, PartitionRole::Esp, "luks={luks}");
+            assert_eq!(parts[1].filesystem.fstype, "fat32");
+            assert_eq!(
+                (parts[1].start.as_str(), parts[1].end.as_str()),
+                ("2MiB", "1026MiB")
+            );
+            assert!(
+                parts[1].flags.is_empty(),
+                "no ESP type on BIOS: {:?}",
+                parts[1].flags
+            );
+            assert_eq!(parts[2].start, "1026MiB", "swap or root follows /boot");
+            let root = parts
+                .iter()
+                .find(|p| p.role == PartitionRole::Root)
+                .expect("root");
+            assert_eq!(root.encryption.is_some(), luks);
+            assert!(
+                plan.mounts.iter().any(|m| m.target == "/mnt/boot"
+                    && m.fstype == "vfat"
+                    && m.source == "/dev/sda2")
+            );
+            assert!(!plan.boot_dir_encrypted(), "luks={luks}");
+
+            // GRUB keeps its BIOS boot partition and /boot on the root.
+            state.bootloader_index = 1;
+            let grub = StoragePlanner::compile(&state).expect("GRUB BIOS plan");
+            assert_eq!(grub.devices[0].partitions[0].role, PartitionRole::BiosBoot);
+            assert!(!grub.mounts.iter().any(|m| m.target == "/mnt/boot"));
+            assert_eq!(grub.boot_dir_encrypted(), luks);
+        }
+    }
+
+    #[test]
+    fn limine_on_bios_without_a_fat_boot_is_refused() {
+        // On BIOS the helper lays out BIOS_BOOT, the FAT partition and root; dropping the FAT
+        // partition leaves /boot on the ext4 root.
+        let mut state = manual_state_with_esp_at("/boot", 3, false, false);
+        let fat = state.disks_partitions.remove(1);
+        assert_eq!(fat.fs.as_deref(), Some("fat32"));
+        let errors = StoragePlanner::compile(&state).expect_err("Limine BIOS without FAT /boot");
+        let msg = &errors.last().expect("boot layout error").message;
+        assert!(msg.starts_with("Limine on BIOS reads its files"), "{msg}");
+        assert!(msg.contains("FAT32 partition at /boot"), "{msg}");
+        // The Disks screen shows it as a notice, since the bootloader is chosen later.
+        let (_, notice) = StoragePlanner::compile_with_boot_notice(&state).expect("layout ok");
+        assert_eq!(notice.map(|n| n.message), Some(msg.clone()));
+        state.bootloader_index = 1;
+        assert!(
+            StoragePlanner::compile(&state).is_ok(),
+            "GRUB needs no FAT /boot"
+        );
+    }
+
+    #[test]
+    fn limine_on_bios_refuses_uki_and_accepts_plain_kernels() {
+        let bios_uki_issue = |uki: bool| {
+            manual_state_with_esp_at("/boot", 3, uki, false)
+                .validate_install_requirements()
+                .unwrap_or_default()
+                .lines()
+                .find(|l| l.contains("cannot boot Unified Kernel Images"))
+                .map(str::to_string)
+        };
+        let issue = bios_uki_issue(true).expect("Limine BIOS with UKI must be refused");
+        assert!(issue.contains("Disable Unified Kernel Images"), "{issue}");
+        assert_eq!(bios_uki_issue(false), None);
+        let uefi = manual_uefi_state_with_esp_at("/boot", 3, true)
+            .validate_install_requirements()
+            .unwrap_or_default();
+        assert!(
+            !uefi.contains("cannot boot Unified Kernel Images"),
+            "{uefi}"
+        );
+    }
+
+    #[test]
+    fn bios_systemd_boot_is_left_to_the_grub_switch() {
+        // The install gate replaces systemd-boot with GRUB on BIOS, so the layout is fine.
+        let state = manual_state_with_esp_at("/efi", 0, false, false);
+        assert!(StoragePlanner::compile(&state).is_ok());
+    }
+
+    #[test]
+    fn disks_screen_advances_and_notes_a_bootloader_conflict_with_the_default_selection() {
+        // Disks comes before the Bootloader and UKI screens, so the untouched default
+        // (systemd-boot, UKI off) must not block a layout that GRUB or UKI can boot.
+        let mut state = manual_uefi_state_with_esp_at("/efi", 0, false);
+        assert_eq!(
+            (state.bootloader_index, state.uki_enabled),
+            (
+                AppState::new(true).bootloader_index,
+                AppState::new(true).uki_enabled
+            ),
+            "fixture must use the default bootloader selection"
+        );
+        state.disks_focus_index = crate::app::disks::DISKS_ROW_CONTINUE;
+        let before = state.selected_index;
+        crate::input::screens::disks::handle_enter_disks(&mut state);
+        assert_eq!(state.selected_index, before + 1, "Disks must advance");
+        assert_eq!(state.popup_kind, Some(crate::core::types::PopupKind::Info));
+        let popup = state.popup_items.join("\n");
+        assert!(popup.starts_with("Note for the current"), "{popup}");
+        assert!(popup.contains("systemd-boot without UKI"), "{popup}");
+        // Install still refuses it.
+        assert!(
+            state
+                .validate_install_requirements()
+                .unwrap_or_default()
+                .contains("systemd-boot without UKI")
+        );
+
+        for (bootloader, uki) in [(1, false), (0, true)] {
+            let mut ok = manual_uefi_state_with_esp_at("/efi", bootloader, uki);
+            ok.disks_focus_index = crate::app::disks::DISKS_ROW_CONTINUE;
+            let before = ok.selected_index;
+            crate::input::screens::disks::handle_enter_disks(&mut ok);
+            assert_eq!(ok.popup_kind, None, "bootloader {bootloader} uki={uki}");
+            assert_eq!(ok.selected_index, before + 1);
+        }
+    }
+
+    #[test]
+    fn disks_screen_still_blocks_on_layout_errors() {
+        let mut state = manual_uefi_state_with_esp_at("/efi", 1, false);
+        state
+            .disks_partitions
+            .retain(|p| p.role.as_deref() != Some("ROOT"));
+        state.disks_focus_index = crate::app::disks::DISKS_ROW_CONTINUE;
+        let before = state.selected_index;
+        crate::input::screens::disks::handle_enter_disks(&mut state);
+        assert_eq!(state.selected_index, before);
+        assert!(
+            state
+                .popup_items
+                .join("\n")
+                .starts_with("Partition layout issues:"),
+            "{:?}",
+            state.popup_items
+        );
+    }
+
+    #[test]
+    fn esp_layout_error_is_reported_once_at_install() {
+        let state = manual_uefi_state_with_esp_at("/efi", 3, false);
+        let msg = state.validate_install_requirements().unwrap_or_default();
+        assert_eq!(msg.matches("Limine without UKI").count(), 1, "{msg}");
+    }
+
+    #[test]
+    fn esp_layout_rejection_blocks_install_before_any_section() {
+        let mut state = manual_uefi_state_with_esp_at("/efi", 0, false);
+        state.hostname_value = "host".into();
+        state.root_password = "rootpw".into();
+        state.root_password_confirm = "rootpw".into();
+        assert!(matches!(
+            state.install_gate(false),
+            super::InstallGate::Blocked(ref msg) if msg.contains("systemd-boot without UKI")
+        ));
+    }
+
+    /// `lsblk -J -o NAME,PATH,MOUNTPOINTS` output for the test disk with `children`.
+    fn lsblk_tree(children: &str) -> String {
+        format!(
+            r#"{{"blockdevices": [{{"name": "archinstall-rs-test-disk",
+                "path": "/dev/archinstall-rs-test-disk", "mountpoints": [null],
+                "children": {children}}}]}}"#
+        )
+    }
+
+    #[test]
+    fn foreign_mounts_finds_partitions_and_nested_layers_but_not_cleanup_targets() {
+        let tree = lsblk_tree(
+            r#"[
+              {"name": "vda1", "path": "/dev/vda1", "mountpoints": ["/media/data"]},
+              {"name": "vda2", "path": "/dev/vda2", "mountpoints": [null],
+               "children": [{"name": "secret", "path": "/dev/mapper/secret",
+                             "mountpoints": ["/srv/a", "/srv/b"]}]},
+              {"name": "vda3", "path": "/dev/vda3", "mountpoints": ["/mnt", "/mnt/boot"]},
+              {"name": "vda4", "path": "/dev/vda4", "mountpoints": ["[SWAP]"]},
+              {"name": "vda5", "path": "/dev/vda5", "mountpoints": ["/mntx"]}
+            ]"#,
+        );
+        assert_eq!(
+            super::target_tree(tree.as_bytes()).unwrap().foreign,
+            [
+                "/dev/vda1 at /media/data",
+                "/dev/mapper/secret at /srv/a",
+                "/dev/mapper/secret at /srv/b",
+                "/dev/vda5 at /mntx",
+            ]
+        );
+        assert_eq!(
+            super::target_tree(lsblk_tree("[]").as_bytes())
+                .unwrap()
+                .foreign,
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn foreign_mounts_fails_closed_on_unusable_output() {
+        assert!(super::target_tree(b"not json").is_err());
+        assert!(super::target_tree(br#"{"blockdevices": []}"#).is_err());
+        // Without NAME, lsblk prints a flat list; without MOUNTPOINTS nothing can be checked.
+        assert!(
+            super::target_tree(br#"{"blockdevices": [{"path": "/dev/vda", "mountpoint": null}]}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn start_install_refuses_a_target_with_a_mounted_partition() {
+        let mut state = ready_auto_state();
+        state.target_lsblk_override = Some(lsblk_tree(
+            r#"[{"name": "x1", "path": "/dev/archinstall-rs-test-disk1",
+                 "mountpoints": ["/media/data"]}]"#,
+        ));
+        state.start_install();
+        assert_eq!(state.popup_kind, Some(crate::core::types::PopupKind::Info));
+        let popup = state.popup_items.join("\n");
+        assert!(
+            popup.contains("is in use: /dev/archinstall-rs-test-disk1 at /media/data"),
+            "{popup}"
+        );
+        assert!(!state.install_running);
+    }
+
+    #[test]
+    fn start_install_refuses_when_the_target_cannot_be_probed() {
+        let mut state = ready_auto_state();
+        // Real lsblk on a path that does not exist exits with an error.
+        state.target_lsblk_override = None;
+        state.start_install();
+        assert_eq!(state.popup_kind, Some(crate::core::types::PopupKind::Info));
+        let popup = state.popup_items.join("\n");
+        assert!(popup.contains("Could not check whether"), "{popup}");
+        assert!(!state.install_running);
+    }
+
+    #[test]
+    fn other_mounts_under_mnt_ignores_the_target_and_paths_outside_mnt() {
+        let findmnt = "/dev/vda2[/@] /mnt\n\
+                       /dev/vda1 /mnt/boot\n\
+                       tmpfs /mnt/scratch\n\
+                       /dev/sdb1 /mnt\n\
+                       /dev/sdb2 /mntx\n\
+                       /dev/zram0 /run/zram\n";
+        let target = [
+            "/dev/vda".to_string(),
+            "/dev/vda1".into(),
+            "/dev/vda2".into(),
+        ];
+        assert_eq!(
+            super::other_mounts_under_mnt(findmnt, &target),
+            ["tmpfs at /mnt/scratch", "/dev/sdb1 at /mnt"]
+        );
+    }
+
+    #[test]
+    fn start_install_refuses_when_another_device_is_mounted_under_mnt() {
+        let mut state = ready_auto_state();
+        state.mnt_findmnt_override = Some("tmpfs /mnt\n".into());
+        state.start_install();
+        assert_eq!(state.popup_kind, Some(crate::core::types::PopupKind::Info));
+        let popup = state.popup_items.join("\n");
+        assert!(
+            popup.contains("mounted under /mnt: tmpfs at /mnt"),
+            "{popup}"
+        );
+        assert!(!state.install_running);
+    }
+
+    #[test]
+    fn pre_cleanup_turns_off_only_the_target_swap() {
+        let cmd = super::target_swapoff_cmd("/dev/vd'a");
+        assert!(
+            cmd.starts_with("lsblk -nrpo PATH,MOUNTPOINTS -- '/dev/vd'\\''a' |"),
+            "{cmd}"
+        );
+        assert!(!cmd.contains("swapoff -a"), "{cmd}");
+    }
+
+    fn ready_auto_state() -> AppState {
+        let mut state = AppState::new(true);
+        state.disks_selected_device = Some("/dev/archinstall-rs-test-disk".into());
+        state.target_lsblk_override = Some(lsblk_tree(r#"[]"#));
+        state.mnt_findmnt_override = Some(String::new());
+        state.experience_mode_index = 1;
+        state.hostname_value = "host".into();
+        state.root_password = "pw".into();
+        state.root_password_confirm = "pw".into();
+        state.timezone_value = "UTC".into();
+        state.users.push(crate::core::types::UserAccount {
+            username: "user".into(),
+            password: "pw".into(),
+            password_hash: None,
+            is_sudo: false,
+        });
+        state
+    }
+
+    #[test]
+    fn install_gate_rejects_an_encoding_the_locale_is_not_generated_with() {
+        let mut state = ready_auto_state();
+        let (languages, charsets) =
+            crate::app::locales::parse_locale_gen("#en_US.UTF-8 UTF-8  \n#en_US ISO-8859-1  \n");
+        state.locale_language_options = languages;
+        state.locale_language_to_encoding = charsets;
+        state.locale_encoding_options = vec!["ISO-8859-1".into(), "UTF-8".into()];
+        state.locale_language_index = 1; // en_US.UTF-8
+        state.locale_encoding_index = 1; // UTF-8
+        assert!(state.validate_install_requirements().is_none());
+        state.locale_encoding_index = 0;
+        let msg = state.validate_install_requirements().expect("blocked");
+        assert!(
+            msg.contains(
+                "en_US.UTF-8 is generated with the UTF-8 encoding, not ISO-8859-1. Select the \
+                 UTF-8 encoding, or choose the locale en_US."
+            ),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn custom_servers_alone_satisfy_the_mirror_requirement() {
+        let mut state = ready_auto_state();
+        assert!(
+            !state.mirrors_regions_selected.is_empty(),
+            "the dry-run default region"
+        );
+        assert!(state.validate_install_requirements().is_none());
+        state.mirrors_regions_selected.clear();
+        let msg = state.validate_install_requirements().expect("blocked");
+        assert!(
+            msg.contains("select a region or add a custom server"),
+            "{msg}"
+        );
+        state
+            .mirrors_custom_servers
+            .push("https://mirror.example/archlinux/$repo/os/$arch".into());
+        assert!(state.validate_install_requirements().is_none());
+    }
+
+    #[test]
+    fn the_target_mirrorlist_is_written_after_mounting() {
+        let mut state = ready_auto_state();
+        state
+            .mirrors_custom_servers
+            .push("https://mirror.example/it's/$repo/os/$arch".into());
+        let sections = state.build_install_sections("/dev/sda");
+        let position = |title: &str| {
+            sections
+                .iter()
+                .position(|(t, _)| t == title)
+                .unwrap_or_else(|| panic!("no {title} section"))
+        };
+        assert!(position("Mounting") < position("Mirrors & Repos"));
+        assert!(position("Mirrors & Repos") < position("System package installations"));
+        let mirrors: Vec<String> = sections[position("Mirrors & Repos")]
+            .1
+            .iter()
+            .map(|c| {
+                c.as_shell()
+                    .expect("mirror steps are shell steps")
+                    .to_string()
+            })
+            .collect();
+        let target_writes: Vec<&String> = mirrors.iter().filter(|c| c.contains("/mnt/")).collect();
+        assert_eq!(
+            target_writes,
+            ["install -Dm644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist"],
+            "{mirrors:#?}"
+        );
+        assert!(
+            mirrors[1].starts_with(
+                "printf '%s\\n' 'Server = https://mirror.example/it'\\''s/$repo/os/$arch' > "
+            ),
+            "{mirrors:#?}"
+        );
+        assert!(mirrors[2].starts_with("reflector "), "{mirrors:#?}");
+    }
+
+    #[test]
+    fn manual_network_needs_a_usable_interface() {
+        let mut state = ready_auto_state();
+        state.network_mode_index = 1;
+        let msg = state.validate_install_requirements().expect("blocked");
+        assert!(msg.contains("Manual mode has no interface"), "{msg}");
+        state
+            .network_configs
+            .push(crate::core::types::NetworkInterfaceConfig {
+                interface: "eth0".into(),
+                mode: crate::core::types::NetworkConfigMode::Static,
+                ip_cidr: Some("10.0.0.2/24".into()),
+                gateway: Some("10.0.0.1".into()),
+                dns: Some("1.1.1.1,9.9.9.9".into()),
+            });
+        assert!(state.validate_install_requirements().is_none());
+    }
+
+    #[test]
+    fn install_gate_rejects_unsafe_names_from_a_loaded_configuration() {
+        let mut state = ready_auto_state();
+        assert!(state.validate_install_requirements().is_none());
+        state.hostname_value = "host;reboot".into();
+        state.timezone_value = "../../etc/passwd".into();
+        state
+            .additional_packages
+            .push(crate::core::types::AdditionalPackage {
+                name: "$(id)".into(),
+                repo: String::new(),
+                version: String::new(),
+                description: String::new(),
+            });
+        let msg = state.validate_install_requirements().expect("blocked");
+        assert!(msg.contains("Hostname must be"), "{msg}");
+        assert!(
+            msg.contains("Timezone '../../etc/passwd' is not a timezone name"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("Package '$(id)' is not a package name"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn start_install_asks_to_erase_the_disk_first() {
+        let mut state = ready_auto_state();
+        state.start_install();
+        assert_eq!(
+            state.popup_kind,
+            Some(crate::core::types::PopupKind::WipeConfirm),
+            "{:?}",
+            state.popup_items
+        );
+        assert!(!state.install_running);
+        assert!(
+            state
+                .wipe_confirm_message
+                .contains("erases the entire disk /dev/archinstall-rs-test-disk"),
+            "{}",
+            state.wipe_confirm_message
+        );
+        assert_eq!(
+            state.popup_items[0],
+            "Yes, erase /dev/archinstall-rs-test-disk and install"
+        );
+        assert_eq!(
+            state.popup_items[state.popup_visible_indices[state.popup_selected_visible]],
+            "No, cancel",
+            "the destructive answer must not be preselected"
+        );
+    }
+
+    #[test]
+    fn review_screen_states_full_disk_erasure() {
+        let mut state = ready_auto_state();
+        state.disks_mode_index = 1;
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|f| crate::app::install::draw_install(f, &mut state, f.area()))
+            .expect("draw");
+        let text = buffer_text(terminal.backend().buffer());
+        // The review column wraps the sentence at normal widths, so match short fragments.
+        assert!(
+            text.contains("Entire disk") && text.contains("erased: all existing partitions"),
+            "{text}"
+        );
+    }
+
+    fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn erase_confirmation_shows_full_device_and_count_at_80x24() {
+        let mut state = ready_auto_state();
+        state.show_wipe_confirm("/dev/nvme0n1", 3);
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|f| crate::render::draw(f, &mut state))
+            .expect("draw");
+        let text = buffer_text(terminal.backend().buffer());
+        let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            joined.contains(
+                "Installing erases the entire disk /dev/nvme0n1: all 3 existing partitions"
+            ),
+            "{text}"
+        );
+        assert!(joined.contains("This cannot be undone."), "{text}");
+        assert!(
+            text.contains("Yes, erase /dev/nvme0n1 and install"),
+            "{text}"
+        );
+        assert!(text.contains("▶ No, cancel"), "{text}");
+        assert!(text.contains("Erase entire disk?"), "{text}");
+    }
+
+    #[test]
+    fn erase_confirmation_ignores_search_keys() {
+        use crossterm::event::KeyCode;
+        let mut state = ready_auto_state();
+        state.show_wipe_confirm("/dev/nvme0n1", 3);
+        for c in ['/', 'n', 'o'] {
+            crate::input::popup::handle_popup_keys(&mut state, KeyCode::Char(c));
+        }
+        assert!(!state.popup_in_search);
+        assert!(state.popup_search_query.is_empty());
+        assert_eq!(state.popup_visible_indices, vec![0, 1]);
+        let selected = state.popup_visible_indices[state.popup_selected_visible];
+        assert_eq!(state.popup_items[selected], "No, cancel");
+    }
+
+    #[test]
+    fn erase_confirmation_counts_partitions_in_words() {
+        assert!(super::wipe_confirm_message("/dev/sda", 0).contains("/dev/sda: all data on it"));
+        assert!(
+            super::wipe_confirm_message("/dev/sda", 1).contains("its 1 existing partition and")
+        );
+        assert!(super::wipe_confirm_message("/dev/sda", 2).contains("all 2 existing partitions"));
+    }
+
+    #[test]
+    fn install_gate_proceeds_when_erase_is_confirmed() {
+        let mut state = ready_auto_state();
+        assert_eq!(state.install_gate(true), super::InstallGate::Proceed);
+        assert!(!state.popup_open && !state.install_running);
+    }
+
+    #[test]
+    fn install_gate_decision_order() {
+        use super::{InstallGate, decide_install_gate};
+        // (confirmed, auto or manual) and (unconfirmed, pre-mounted) both proceed.
+        assert_eq!(
+            decide_install_gate(false, None, true, true),
+            InstallGate::Proceed
+        );
+        assert_eq!(
+            decide_install_gate(false, None, false, false),
+            InstallGate::Proceed
+        );
+        assert_eq!(
+            decide_install_gate(false, None, true, false),
+            InstallGate::NeedsEraseConfirm
+        );
+        // Requirements are reported before the erase question, NetworkManager before both.
+        assert_eq!(
+            decide_install_gate(false, Some("x".into()), true, false),
+            InstallGate::Blocked("x".into())
+        );
+        assert_eq!(
+            decide_install_gate(true, Some("x".into()), true, false),
+            InstallGate::NeedsNetworkManager
+        );
+    }
+
+    #[test]
+    fn install_gate_never_asks_to_erase_in_pre_mounted_mode() {
+        // Pre-mounted validation depends on what the host has mounted at /mnt, so only the
+        // absence of the erase question is host-independent here.
+        let mut state = ready_auto_state();
+        state.disks_mode_index = 2;
+        assert_ne!(
+            state.install_gate(false),
+            super::InstallGate::NeedsEraseConfirm
+        );
+    }
+
+    #[test]
+    fn install_gate_asks_to_erase_and_keeps_bootloader_on_legacy_bios() {
+        let mut state = ready_auto_state();
+        state.firmware_uefi_override = Some(false);
+        state.bootloader_index = 0; // systemd-boot, corrected to GRUB only for the checks
+        assert_eq!(
+            state.install_gate(false),
+            super::InstallGate::NeedsEraseConfirm
+        );
+        assert_eq!(state.bootloader_index, 0);
+        assert!(!state.popup_open);
+    }
+
+    #[test]
+    fn install_gate_reports_missing_requirements_before_the_erase_question() {
+        let mut state = ready_auto_state();
+        state.hostname_value.clear();
+        assert!(matches!(
+            state.install_gate(false),
+            super::InstallGate::Blocked(msg) if msg.to_lowercase().contains("hostname")
+        ));
+    }
+
+    #[test]
+    fn declining_the_erase_confirmation_starts_nothing() {
+        let mut state = ready_auto_state();
+        state.start_install();
+        assert_eq!(
+            state.popup_kind,
+            Some(crate::core::types::PopupKind::WipeConfirm)
+        );
+        let no = state
+            .popup_visible_indices
+            .iter()
+            .position(|&i| state.popup_items[i].starts_with("No"))
+            .expect("No option");
+        state.popup_selected_visible = no;
+        crate::input::popup::handle_popup_keys(&mut state, crossterm::event::KeyCode::Enter);
+        assert!(!state.popup_open);
+        assert!(!state.install_running);
+        assert!(state.install_section_titles.is_empty());
+    }
+
+    #[test]
+    fn start_install_without_passphrase_runs_no_section() {
+        let mut state = luks_state();
+        // Minimal mode skips the NetworkManager prompt that would answer before validation.
+        state.experience_mode_index = 1;
+        state.hostname_value = "host".into();
+        state.root_password = "pw".into();
+        state.root_password_confirm = "pw".into();
+        state.timezone_value = "UTC".into();
+        state.users.push(crate::core::types::UserAccount {
+            username: "user".into(),
+            password: "pw".into(),
+            password_hash: None,
+            is_sudo: false,
+        });
+        state.start_install();
+        assert!(!state.install_running);
+        assert!(state.install_section_titles.is_empty());
+        assert_eq!(state.popup_kind, Some(crate::core::types::PopupKind::Info));
+        let popup = state.popup_items.join("\n");
+        assert!(popup.contains("passphrase"), "{popup}");
+    }
+
+    #[test]
+    fn validation_accepts_confirmed_luks_passphrase() {
+        let mut state = luks_state();
+        state.disk_encryption_password = "secret".into();
+        state.disk_encryption_password_confirm = "secret".into();
+        assert_eq!(luks_issue(&state), None);
+    }
+
+    fn credential_issues(state: &AppState) -> Vec<String> {
+        state
+            .validate_install_requirements()
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("- User ") || l.contains("Root password"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn user(name: &str, password: &str) -> crate::core::types::UserAccount {
+        crate::core::types::UserAccount {
+            username: name.into(),
+            password: password.into(),
+            password_hash: None,
+            is_sudo: false,
+        }
+    }
+
+    #[test]
+    fn validation_accepts_shell_metacharacters_and_colons_in_passwords() {
+        let mut state = AppState::new(true);
+        let pw = "a$ `id` $(x) \\ \" ' :b";
+        state.root_password = pw.into();
+        state.root_password_confirm = pw.into();
+        state.users.push(user("eve", pw));
+        state.users.push(user("build-bot2", "x"));
+        assert_eq!(credential_issues(&state), Vec::<String>::new());
+    }
+
+    #[test]
+    fn validation_requires_a_usable_account_for_every_listed_user() {
+        let mut state = AppState::new(true);
+        state.root_password = "r".into();
+        state.root_password_confirm = "r".into();
+        // A loaded configuration restores names but never passwords.
+        state.users.push(user("eve", ""));
+        state.users.push(user("", "pw"));
+        state.users.push(user("bob", "pw"));
+        state.users.push(user("bob", "pw2"));
+        let issues = credential_issues(&state);
+        assert_eq!(issues.len(), 3, "{issues:?}");
+        assert!(
+            issues[0].starts_with("- User 'eve' has no password."),
+            "{issues:?}"
+        );
+        assert!(
+            issues[1].starts_with("- User #2: Username must not be empty"),
+            "{issues:?}"
+        );
+        assert!(
+            issues[2].starts_with("- User 'bob' is listed more than once"),
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn validation_rejects_chpasswd_line_breaks_and_invalid_usernames() {
+        let mut state = AppState::new(true);
+        state.root_password = "x\nroot:y".into();
+        state.root_password_confirm = "x\nroot:y".into();
+        state.users.push(user("Eve:x", "ok"));
+        state.users.push(user("bob", "p\r"));
+        let issues = credential_issues(&state);
+        assert_eq!(issues.len(), 3, "{issues:?}");
+        assert!(issues[0].starts_with("- Root password: "), "{issues:?}");
+        assert!(
+            issues[1].starts_with("- User 'Eve:x': Username"),
+            "{issues:?}"
+        );
+        assert!(
+            issues[2].starts_with("- User 'bob' password: "),
+            "{issues:?}"
+        );
+    }
+
+    mod install_thread {
+        use super::super::{panic_outcome, run_install_thread};
+        use crate::common::install_cmd::InstallCmd;
+        use crate::common::{InstallControl, InstallLogMsg, InstallOutcome};
+        use std::sync::Arc;
+        use std::sync::mpsc::Receiver;
+        use std::time::{Duration, Instant};
+
+        fn start(steps: &[&str], control: Arc<InstallControl>) -> Receiver<InstallLogMsg> {
+            let sections = vec![(
+                "Steps".to_string(),
+                steps
+                    .iter()
+                    .map(|s| InstallCmd::Shell(s.to_string()))
+                    .collect(),
+            )];
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || run_install_thread(sections, tx, control, false));
+            rx
+        }
+
+        /// Collects messages until the thread's result; the result must be the last message.
+        fn finish(rx: &Receiver<InstallLogMsg>) -> (Vec<String>, InstallOutcome) {
+            let mut lines = Vec::new();
+            loop {
+                match rx
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("thread result")
+                {
+                    InstallLogMsg::Line(l) | InstallLogMsg::ReplaceLastLine(l) => lines.push(l),
+                    InstallLogMsg::Finished(outcome) => {
+                        assert!(rx.recv().is_err(), "a message followed the result");
+                        return (lines, outcome);
+                    }
+                }
+            }
+        }
+
+        fn running(pattern: &str) -> bool {
+            std::process::Command::new("pgrep")
+                .args(["-f", pattern])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+
+        #[test]
+        fn completed_steps_report_success() {
+            let rx = start(&["true", "true"], Arc::default());
+            let (lines, outcome) = finish(&rx);
+            assert_eq!(outcome, InstallOutcome::Succeeded);
+            assert!(
+                lines.contains(&"::section_done::Steps".to_string()),
+                "{lines:?}"
+            );
+        }
+
+        #[test]
+        fn the_first_failing_step_ends_the_run_as_failed() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let marker = dir.path().join("ran");
+            let touch = format!("touch '{}'", marker.display());
+            let rx = start(&["true", "exit 3", &touch], Arc::default());
+            let (lines, outcome) = finish(&rx);
+            assert_eq!(
+                outcome,
+                InstallOutcome::Failed("Command failed (exit 3): exit 3".into())
+            );
+            assert!(!lines.contains(&"::section_done::Steps".to_string()));
+            assert!(!marker.exists(), "a step after the failure ran");
+        }
+
+        #[test]
+        fn a_stop_ends_the_running_step_and_starts_no_other() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let marker = dir.path().join("ran");
+            let touch = format!("touch '{}'", marker.display());
+            // A distinctive duration so pgrep finds only this test's step.
+            let step = "sleep 47.123";
+            let control = Arc::new(InstallControl::default());
+            let rx = start(&[step, &touch], control.clone());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !running(step) {
+                assert!(Instant::now() < deadline, "the step never started");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let stopped_at = Instant::now();
+            control.request_cancel();
+            let (_, outcome) = finish(&rx);
+            assert_eq!(outcome, InstallOutcome::Cancelled);
+            assert!(stopped_at.elapsed() < Duration::from_secs(10));
+            assert!(!running(step), "the stopped step is still running");
+            assert!(!marker.exists(), "a step after the stop ran");
+        }
+
+        /// A state as `start_install_flow` leaves it for a live run, fed by `tx`.
+        fn running_state() -> (
+            crate::app::AppState,
+            std::sync::mpsc::Sender<InstallLogMsg>,
+            Arc<InstallControl>,
+        ) {
+            let mut state = crate::app::AppState::new(false);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let control = Arc::new(InstallControl::default());
+            state.install_running = true;
+            state.install_log_rx = Some(rx);
+            state.install_control = Some(control.clone());
+            (state, tx, control)
+        }
+
+        #[test]
+        fn the_result_message_sets_the_outcome_and_ends_the_log() {
+            let (mut state, tx, _) = running_state();
+            tx.send(InstallLogMsg::Finished(InstallOutcome::Failed(
+                "Command failed (exit 1): pacstrap".into(),
+            )))
+            .unwrap();
+            drop(tx);
+            state.drain_install_logs();
+            assert!(!state.install_running);
+            assert!(state.install_control.is_none());
+            assert_eq!(
+                state.install_outcome,
+                Some(InstallOutcome::Failed(
+                    "Command failed (exit 1): pacstrap".into()
+                ))
+            );
+            assert!(
+                state
+                    .install_log
+                    .iter()
+                    .any(|l| l == "Installation failed: Command failed (exit 1): pacstrap"),
+                "{:?}",
+                state.install_log
+            );
+        }
+
+        #[test]
+        fn a_thread_that_ends_without_a_result_is_a_failed_install() {
+            let (mut state, tx, _) = running_state();
+            // Every section marker arrived, which used to count as success.
+            state.install_section_titles = vec!["Steps".into()];
+            state.install_section_done = vec![false];
+            tx.send(InstallLogMsg::Line("::section_done::Steps".into()))
+                .unwrap();
+            drop(tx);
+            state.drain_install_logs();
+            assert!(matches!(
+                state.install_outcome,
+                Some(InstallOutcome::Failed(_))
+            ));
+        }
+
+        #[test]
+        fn ctrl_c_during_an_install_asks_before_stopping_it() {
+            let (mut state, _tx, control) = running_state();
+            assert!(!state.handle_quit_request(), "quit while installing");
+            assert_eq!(
+                state.popup_kind,
+                Some(crate::core::types::PopupKind::StopInstallConfirm)
+            );
+            // "Keep installing" is preselected.
+            assert_eq!(state.popup_selected_visible, 1);
+            assert!(!control.cancel_requested());
+
+            state.close_popup();
+            state.stop_install();
+            assert!(control.cancel_requested());
+            // Once a stop was requested, Ctrl+C quits even if a step ignores the stop.
+            assert!(state.handle_quit_request());
+        }
+
+        #[test]
+        fn the_stop_prompt_shows_its_title_and_closes_when_the_install_ends() {
+            let (mut state, tx, _control) = running_state();
+            assert!(!state.handle_quit_request());
+            let backend = ratatui::backend::TestBackend::new(100, 30);
+            let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+            terminal
+                .draw(|f| crate::render::draw(f, &mut state))
+                .expect("draw");
+            let text = super::buffer_text(terminal.backend().buffer());
+            assert!(text.contains("Stop the installation?"), "{text}");
+            assert!(text.contains("Keep installing"), "{text}");
+
+            tx.send(InstallLogMsg::Finished(InstallOutcome::Succeeded))
+                .expect("send");
+            state.drain_install_logs();
+            assert_eq!(state.popup_kind, None, "the stop prompt stays open");
+        }
+
+        #[test]
+        fn ctrl_c_quits_at_once_when_no_install_runs() {
+            let mut state = crate::app::AppState::new(false);
+            assert!(state.handle_quit_request());
+        }
+
+        #[test]
+        fn a_panic_is_a_failed_install_with_its_message() {
+            let payload =
+                std::panic::catch_unwind(|| panic!("index out of range")).expect_err("panics");
+            assert_eq!(
+                panic_outcome(payload.as_ref()),
+                InstallOutcome::Failed(
+                    "internal error in the installer: index out of range".into()
+                )
+            );
+        }
     }
 }

@@ -40,10 +40,13 @@ pub struct ConfigDisks {
     pub selected_device_read_only: Option<bool>,
     // Extended disk configuration for explicit partitioning
     pub label: Option<String>, // "gpt" | "msdos"
-    pub wipe: Option<bool>,    // wipe the disk before partitioning
+    pub wipe: Option<bool>,    // compatibility only: ignored on load, always saved as true
     pub align: Option<String>, // e.g. "1MiB"
     pub partitions: Vec<ConfigPartition>,
     pub btrfs_subvolume_preset: Option<String>, // "flat", "standard", "extended"
+    /// Best-effort layout only: "btrfs", "ext4" or "xfs". Missing in files written before this
+    /// key existed, which load as btrfs, the layout those releases always created.
+    pub root_filesystem: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -99,6 +102,19 @@ pub struct ConfigUnifiedKernelImages {
 #[serde(default)]
 pub struct ConfigNetwork {
     pub mode: String, // "CopyISO" | "Manual" | "NetworkManager"
+    /// The interfaces of Manual mode; other modes ignore them.
+    pub interfaces: Vec<ConfigNetworkInterface>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ConfigNetworkInterface {
+    pub name: String,
+    pub mode: String, // "DHCP" | "Static"
+    /// Static only: IPv4 address with prefix length, such as `192.168.1.10/24`.
+    pub address: Option<String>,
+    pub gateway: Option<String>,
+    pub dns: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]

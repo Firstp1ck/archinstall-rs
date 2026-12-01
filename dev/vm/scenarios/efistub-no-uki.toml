@@ -1,0 +1,108 @@
+# EFISTUB without Unified Kernel Images on the best-effort layout.
+#
+# Audit F20: the non-UKI EFISTUB path accepted an empty root UUID, skipped a missing kernel or
+# initramfs with a diagnostic, and reported success when no firmware entry was created, so an
+# install could finish with nothing bootable. The fixed install fails in those cases; this
+# scenario checks the normal path still installs, registers an entry and boots the kernel
+# directly from the firmware.
+#
+# Owner: fix/misc follow-ups (F20). Status: see the README table.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Best-effort partition layout"
+btrfs_subvolume_preset = "flat"
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "efistub"
+
+[system]
+hostname = "vmhstubk"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+description = "Best-effort btrfs, EFISTUB without UKI; firmware entry boots the kernel"
+owner = "fix/misc"
+status = "validated"
+firmware = "uefi"
+install_timeout = 2400
+boot_timeout = 240
+
+[credentials]
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+
+[install]
+disk_mode = "auto"
+target_disk = "/dev/vda"
+
+[[assert]]
+name = "hostname"
+cmd = "cat /etc/hostname"
+equals = "vmhstubk"
+
+[[assert]]
+name = "the kernel was started by the firmware, not by systemd-stub or a loader"
+cmd = "sh -c 'test -e /sys/firmware/efi/efivars/StubInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f || test -e /sys/firmware/efi/efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f; echo $?'"
+equals = "1"
+
+[[assert]]
+name = "the kernel command line has a non-empty root UUID"
+cmd = "grep -oE 'root=UUID=[0-9a-f-]{8,}' /proc/cmdline | head -n 1 | cut -c1-10"
+equals = "root=UUID="
+
+[[assert]]
+name = "the current boot entry is the Arch Linux EFISTUB entry"
+cmd = "sh -c 'cur=$(efibootmgr | sed -n \"s/^BootCurrent: //p\"); efibootmgr | grep -c \"^Boot$cur\\*\\? Arch Linux\"'"
+equals = "1"
+
+[[assert]]
+# The ESP copy is what the firmware loads. mkinitcpio's post hook refreshes it after every
+# rebuild, also one no kernel package caused.
+name = "a mkinitcpio reinstall (no kernel package) restores the ESP copy of the initramfs"
+cmd = "sh -c 'rm -f /boot/EFI/Linux/initramfs-linux.img; pacman -S --noconfirm mkinitcpio >/dev/null 2>&1; cmp -s /boot/initramfs-linux.img /boot/EFI/Linux/initramfs-linux.img && echo same'"
+equals = "same"
+timeout = 600

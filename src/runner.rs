@@ -10,7 +10,7 @@ use ratatui::backend::CrosstermBackend;
 use crate::app::AppState;
 use crate::input::handle_event;
 use crate::render::draw;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 fn debug_log(enabled: bool, msg: &str) {
     if !enabled {
@@ -180,13 +180,12 @@ fn run_loop_inner(
             );
         }
 
-        // Detect install completion in TUI-driven flow
+        // Only the install thread's own result counts as completion, never log markers.
         if !app.dry_run
             && install_was_running
             && !app.install_running
             && !app.install_completed
-            && !app.install_section_titles.is_empty()
-            && app.install_section_done.iter().all(|&done| done)
+            && app.install_outcome == Some(crate::common::InstallOutcome::Succeeded)
         {
             app.install_completed = true;
             debug_log(app.debug_enabled, "state: install_completed=true");
@@ -223,6 +222,7 @@ fn run_loop_inner(
         }
 
         app.maybe_refresh_pre_mounted_probe_cache();
+        app.maybe_refresh_manual_existing_cache();
         terminal.draw(|frame| draw(frame, app))?;
 
         let elapsed = last_tick.elapsed();
@@ -322,119 +322,8 @@ fn run_loop_inner(
             app.reboot_prompt_open = false;
         }
 
-        if app.exit_tui_after_install {
-            debug_log(
-                app.debug_enabled,
-                "post-tui: exit_tui_after_install set, leaving loop",
-            );
-            break;
-        }
         if last_tick.elapsed() >= tick_rate {
             last_tick = Instant::now();
-        }
-
-        // If requested, leave TUI and run install plan with inherited stdio
-        if app.exit_tui_after_install
-            && let Some(sections) = app.pending_install_sections.take()
-        {
-            debug_log(
-                app.debug_enabled,
-                &format!(
-                    "stdout-mode: taking pending_install_sections count={}",
-                    sections.len()
-                ),
-            );
-            // Ensure normal terminal restored
-            disable_raw_mode()?;
-            // Ensure we disable mouse capture and leave alt screen cleanly
-            execute!(
-                terminal.backend_mut(),
-                DisableMouseCapture,
-                terminal::LeaveAlternateScreen
-            )?;
-            terminal.show_cursor()?;
-
-            // Hard clear and reset primary screen to avoid leftover TUI borders/artifacts
-            use crossterm::{cursor, style::ResetColor};
-            let mut out = io::stdout();
-            execute!(
-                out,
-                ResetColor,
-                terminal::Clear(terminal::ClearType::All),
-                cursor::MoveTo(0, 0)
-            )?;
-
-            println!("Starting installation...\n");
-            let mut any_error = None::<String>;
-            'outer: for (title, cmds) in sections {
-                debug_log(
-                    app.debug_enabled,
-                    &format!(
-                        "stdout-mode: section '{}' with {} commands",
-                        title,
-                        cmds.len()
-                    ),
-                );
-                println!("=== {title} ===");
-                for cmd in cmds {
-                    let red = cmd.for_log();
-                    println!("$ {red}");
-                    debug_log(app.debug_enabled, &format!("stdout-mode: run '{red}'"));
-                    let mut child = match cmd.spawn_script_pipeline(Stdio::inherit()) {
-                        Ok(ch) => ch,
-                        Err(e) => {
-                            let msg = format!("Failed to run: {red} ({e})");
-                            any_error = Some(msg.clone());
-                            eprintln!("{}", any_error.as_ref().unwrap());
-                            debug_log(
-                                app.debug_enabled,
-                                &format!("stdout-mode: command spawn error: {e}"),
-                            );
-                            break 'outer;
-                        }
-                    };
-                    if let Err(e) = cmd.write_passphrase_to_stdin(&mut child) {
-                        let msg = format!("Failed to pass LUKS passphrase: {red} ({e})");
-                        any_error = Some(msg.clone());
-                        eprintln!("{}", any_error.as_ref().unwrap());
-                        debug_log(app.debug_enabled, &format!("stdout-mode: stdin error: {e}"));
-                        break 'outer;
-                    }
-                    let status = child.wait();
-                    match status {
-                        Ok(st) if st.success() => {
-                            debug_log(app.debug_enabled, "stdout-mode: command OK");
-                        }
-                        Ok(st) => {
-                            let code = st.code().unwrap_or(-1);
-                            let msg = format!("Command failed (exit {code}): {red}");
-                            any_error = Some(msg.clone());
-                            eprintln!("{}", any_error.as_ref().unwrap());
-                            debug_log(
-                                app.debug_enabled,
-                                &format!("stdout-mode: command failed exit_code={code}"),
-                            );
-                            break 'outer;
-                        }
-                        Err(e) => {
-                            let msg = format!("Failed to run: {red} ({e})");
-                            any_error = Some(msg.clone());
-                            eprintln!("{}", any_error.as_ref().unwrap());
-                            debug_log(
-                                app.debug_enabled,
-                                &format!("stdout-mode: command spawn error: {e}"),
-                            );
-                            break 'outer;
-                        }
-                    }
-                }
-                println!();
-            }
-            if any_error.is_none() {
-                // Mark install as completed for reboot prompt
-                app.install_completed = true;
-                debug_log(app.debug_enabled, "stdout-mode: install_completed=true");
-            }
         }
     }
 

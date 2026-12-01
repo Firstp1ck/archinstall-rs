@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Run one VM scenario under the host-wide VM lock with an outer time bound.
+#
+#   dev/vm/run-scenario <scenario> --binary <path> [run_scenario.py options]
+#
+# VMH_OUTER_TIMEOUT (seconds, default 5400) bounds the run itself; VMH_LOCK_WAIT (seconds,
+# default 3600) bounds the wait for the lock. run_scenario.py has its own per-phase timeouts
+# and kills QEMU on SIGTERM.
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+lock=/mnt/SSD_NVME_4TB/Development/Build/tmp/archinstall-rs-vm.lock
+outer="${VMH_OUTER_TIMEOUT:-5400}"
+lock_wait="${VMH_LOCK_WAIT:-3600}"
+
+mkdir -p "$(dirname "$lock")"
+# timeout must be the direct parent of python3: wrapped around flock it only sees flock die
+# on SIGTERM, returns while Python is still cleaning up and never sends the SIGKILL.
+exec flock -w "$lock_wait" "$lock" \
+    timeout --signal=TERM --kill-after=60 "$outer" python3 "$here/run_scenario.py" "$@"

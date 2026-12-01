@@ -76,18 +76,8 @@ pub(crate) fn handle_nav_up(app: &mut AppState) -> bool {
                 && let Some(_server) = app.popup_items.get(global_idx)
             {
                 let selected_label = _server.as_str();
-                let pkgs_len = match selected_label {
-                    "Cockpit" => 3,
-                    "Docker" => 1,
-                    "Lighttpd" => 1,
-                    "Mariadb" => 1,
-                    "Nginx" => 1,
-                    "Postgresql" => 1,
-                    "Tomcat" => 1,
-                    "httpd" => 1,
-                    "sshd" => 1,
-                    _ => 0,
-                };
+                let pkgs_len =
+                    crate::common::env_packages::get_server_packages(selected_label).len();
                 if pkgs_len > 0 {
                     app.popup_packages_selected_index =
                         (app.popup_packages_selected_index + pkgs_len - 1) % pkgs_len;
@@ -209,18 +199,8 @@ pub(crate) fn handle_nav_down(app: &mut AppState) -> bool {
                 && let Some(_server) = app.popup_items.get(global_idx)
             {
                 let selected_label = _server.as_str();
-                let pkgs_len = match selected_label {
-                    "Cockpit" => 3,
-                    "Docker" => 1,
-                    "Lighttpd" => 1,
-                    "Mariadb" => 1,
-                    "Nginx" => 1,
-                    "Postgresql" => 1,
-                    "Tomcat" => 1,
-                    "httpd" => 1,
-                    "sshd" => 1,
-                    _ => 0,
-                };
+                let pkgs_len =
+                    crate::common::env_packages::get_server_packages(selected_label).len();
                 if pkgs_len > 0 {
                     app.popup_packages_selected_index =
                         (app.popup_packages_selected_index + 1) % pkgs_len;

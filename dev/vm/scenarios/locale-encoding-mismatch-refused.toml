@@ -1,0 +1,70 @@
+# A configuration that pairs de_DE.UTF-8 with the ISO-8859-1 encoding must be refused.
+#
+# Audit F27: locale.gen pairs each locale with one charset, and the install always generated
+# that pair, silently ignoring the separate encoding choice. The install gate now names the
+# mismatch and the matching choices instead.
+#
+# Owner: fix/misc follow-ups (F27). Status: see the README table.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "de_DE.UTF-8"
+locale_encoding = "ISO-8859-1"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Manual Partitioning"
+label = "gpt"
+wipe = true
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "systemd-boot"
+
+[system]
+hostname = "vmhlocale"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+base = "baseline-ext4-sdboot"
+description = "de_DE.UTF-8 with ISO-8859-1 is refused before erasing"
+owner = "fix/misc"
+status = "validated"
+
+[install]
+expect_refusal = "de_DE.UTF-8 is generated with the UTF-8 encoding, not ISO-8859-1"

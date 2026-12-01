@@ -36,11 +36,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
                     let available_width = area.width.saturating_sub(4) as usize;
                     let max_name_len = pkgs.iter().map(|s| s.len()).max().unwrap_or(0).min(32);
                     let col_width = (max_name_len + 2).max(6);
-                    let mut num_cols = if col_width == 0 {
-                        1
-                    } else {
-                        available_width / col_width
-                    };
+                    let mut num_cols = available_width.checked_div(col_width).unwrap_or(1);
                     if num_cols == 0 {
                         num_cols = 1;
                     }
@@ -88,11 +84,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
                     let available_width = area.width.saturating_sub(4) as usize;
                     let max_name_len = pkgs.iter().map(|s| s.len()).max().unwrap_or(0).min(32);
                     let col_width = (max_name_len + 2).max(6);
-                    let mut num_cols = if col_width == 0 {
-                        1
-                    } else {
-                        available_width / col_width
-                    };
+                    let mut num_cols = available_width.checked_div(col_width).unwrap_or(1);
                     if num_cols == 0 {
                         num_cols = 1;
                     }
@@ -139,7 +131,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
         let default_for_env = |env: &str| -> Option<&'static str> {
             match env {
                 "GNOME" => Some("gdm"),
-                "KDE Plasma" | "Hyprland" | "Cutefish" | "Lxqt" => Some("sddm"),
+                "KDE Plasma" | "Hyprland" | "Lxqt" => Some("sddm"),
                 "Budgie" => Some("lightdm-slick-greeter"),
                 "Bspwm" | "Cinnamon" | "Deepin" | "Enlightenment" | "Mate" | "Qtile" | "Sway"
                 | "Xfce4" | "i3-wm" => Some("lightdm-gtk-greeter"),
@@ -164,109 +156,10 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
             let mut pkgs: Vec<String> = if let Some(set) = app.selected_env_packages.get(env) {
                 set.iter().cloned().collect()
             } else {
-                match env {
-                    // ...existing code...
-                    "Awesome" => vec![
-                        "alacritty",
-                        "awesome",
-                        "feh",
-                        "gnu-free-fonts",
-                        "slock",
-                        "terminus-font",
-                        "ttf-liberation",
-                        "xorg-server",
-                        "xorg-xinit",
-                        "xorg-xrandr",
-                        "xsel",
-                        "xterm",
-                    ],
-                    "Bspwm" => vec!["bspwm", "dmenu", "rxvt-unicode", "sxhkd", "xdo"],
-                    "Budgie" => vec![
-                        "arc-gtk-theme",
-                        "budgie",
-                        "mate-terminal",
-                        "nemo",
-                        "papirus-icon-theme",
-                    ],
-                    "Cinnamon" => vec![
-                        "blueman",
-                        "blue-utils",
-                        "cinnamon",
-                        "engrampa",
-                        "gnome-keyring",
-                        "gnome-screenshot",
-                        "gnome-terminal",
-                        "gvfs-smb",
-                        "system-config-printer",
-                        "xdg-user-dirs-gtk",
-                        "xed",
-                    ],
-                    "Cutefish" => vec!["cutefish", "noto-fonts"],
-                    "Deepin" => vec!["deepin", "deepin-editor", "deepin-terminal"],
-                    "Enlightenment" => vec!["enlightenment", "terminology"],
-                    "GNOME" => vec!["gnome", "gnome-tweaks"],
-                    "Hyprland" => vec![
-                        "dolphin",
-                        "dunst",
-                        "grim",
-                        "hyprland",
-                        "kitty",
-                        "polkit-kde-agent",
-                        "qt5-wayland",
-                        "qt6-wayland",
-                        "slurp",
-                        "wofi",
-                        "xdg-desktop-portal-hyprland",
-                    ],
-                    "KDE Plasma" => vec![
-                        "ark",
-                        "dolphin",
-                        "kate",
-                        "konsole",
-                        "plasma-meta",
-                        "plasma-workspace",
-                    ],
-                    "Lxqt" => vec![
-                        "breeze-icons",
-                        "leafpad",
-                        "oxygen-icons",
-                        "slock",
-                        "ttf-freefont",
-                        "xdg-utils",
-                    ],
-                    "Mate" => vec!["mate", "mate-extra"],
-                    "Qtile" => vec!["alacritty", "qtile"],
-                    "Sway" => vec![
-                        "brightnessctl",
-                        "dmenu",
-                        "foot",
-                        "grim",
-                        "pavucontrol",
-                        "slurp",
-                        "sway",
-                        "swaybg",
-                        "swayidle",
-                        "swaylock",
-                        "waybar",
-                        "xorg-xwayland",
-                    ],
-                    "Xfce4" => vec!["gvfs", "pavucontrol", "xarchiver", "xfce4", "xfce4-goodies"],
-                    "i3-wm" => vec![
-                        "dmenu",
-                        "i3-wm",
-                        "i3blocks",
-                        "i3lock",
-                        "i3status",
-                        "lightdm",
-                        "lightdm-gtk-greeter",
-                        "xss-lock",
-                        "xterm",
-                    ],
-                    _ => Vec::new(),
-                }
-                .into_iter()
-                .map(|s| s.to_string())
-                .collect()
+                crate::common::env_packages::get_env_packages(env)
+                    .into_iter()
+                    .map(|s| s.to_string())
+                    .collect()
             };
             pkgs.sort_unstable();
             let count = pkgs.len();
@@ -275,11 +168,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
             let available_width = area.width.saturating_sub(4) as usize;
             let max_name_len = pkgs.iter().map(|s| s.len()).max().unwrap_or(0).min(32);
             let col_width = (max_name_len + 2).max(6);
-            let mut num_cols = if col_width == 0 {
-                1
-            } else {
-                available_width / col_width
-            };
+            let mut num_cols = available_width.checked_div(col_width).unwrap_or(1);
             if num_cols == 0 {
                 num_cols = 1;
             }

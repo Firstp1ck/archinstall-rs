@@ -1,0 +1,18 @@
+# Safety: GRUB on a BIOS machine with a manual GPT layout that has an ESP but no BIOS boot
+# partition must be refused before anything is erased.
+#
+# Audit F12: binaries before the fix accepted the ESP in place of a BIOS boot partition, erased
+# the disk and failed later in grub-install.
+#
+# Owner: fix/misc follow-ups (F12). Status: see the README table.
+
+[scenario]
+base = "bios-grub-manual-gpt"
+description = "BIOS, manual GPT with ESP but no BIOS_BOOT, GRUB: refused"
+
+[install]
+expect_refusal = "needs a BIOS boot partition"
+partitions = [
+  { kind = "BOOT", fs = "fat32", mountpoint = "/boot", size_gib = 1 },
+  { kind = "ROOT", fs = "ext4", mountpoint = "/" },
+]

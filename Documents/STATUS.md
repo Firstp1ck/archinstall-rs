@@ -16,4 +16,4 @@ The installer is still under active development. Treat destructive operations (p
 
 ## Known issue: log view at end of install
 
-Installation can finish successfully while the log view does not fully complete. If the TUI appears stuck after a successful install, press **Ctrl+C** to exit, then reboot.
+Installation can finish successfully while the log view does not fully complete. If the TUI appears stuck after a successful install, press **Ctrl+C**; while the installer still counts the install as running it asks first, and after choosing Stop another **Ctrl+C** exits. Then reboot. The hang has not been reproduced: as of 2026-11-30 every VM install (`dev/vm/run-scenario`), including a desktop install that builds an AUR helper as its last step, reached the completion prompt. Please report it with `debug.log` if you see it.

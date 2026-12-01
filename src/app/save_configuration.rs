@@ -56,6 +56,12 @@ impl AppState {
                 let mut msg = String::from(
                     "Configuration loaded successfully.\n\nNote: Please re-enter the following sensitive fields:\n  - Disk encryption password\n  - Root password\n  - User passwords",
                 );
+                if !self.last_load_warnings.is_empty() {
+                    msg.push_str("\n\nWarnings:");
+                    for w in &self.last_load_warnings {
+                        msg.push_str(&format!("\n  - {w}"));
+                    }
+                }
                 if !self.last_load_missing_sections.is_empty() {
                     msg.push_str("\n\nMissing sections (not found in file):\n");
                     for (i, section) in self.last_load_missing_sections.iter().enumerate() {

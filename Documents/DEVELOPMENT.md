@@ -11,6 +11,10 @@ cargo fmt
 cargo clippy
 ```
 
+To check that a real install boots, use the headless QEMU/KVM harness:
+`dev/vm/run-scenario <scenario> --binary target/release/archinstall-rs`. See
+[`dev/vm/README.md`](../dev/vm/README.md) for prerequisites, scenarios and artifacts.
+
 ## Project layout
 
 ```

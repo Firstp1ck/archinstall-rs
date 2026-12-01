@@ -25,6 +25,8 @@ pub enum StorageMode {
 pub struct PlannedDevice {
     pub path: String,
     pub label: DiskLabel,
+    /// Always true for planner-built devices: partitioning replaces the whole disk
+    /// (preservation of existing partitions is not supported).
     pub wipe: bool,
     pub partitions: Vec<PlannedPartition>,
 }
@@ -107,7 +109,9 @@ pub struct EncryptionSpec {
     pub method: EncryptionMethod,
     pub mapper_name: String,
     /// Passphrase for LUKS encryption (piped to cryptsetup via stdin at install time).
-    pub passphrase: Option<String>,
+    /// Not optional: without it cryptsetup would prompt on a null stdin and fail after the
+    /// disk was already wiped, so the planner rejects LUKS without a confirmed passphrase.
+    pub passphrase: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,12 +198,12 @@ impl DeviceStack {
                     cmds.push(InstallCmd::shell(
                         "modprobe -q dm_crypt 2>/dev/null || modprobe -q dm-crypt 2>/dev/null || true",
                     ));
-                    cmds.push(Self::luks_format_cmd(&current, enc.passphrase.as_deref()));
+                    cmds.push(Self::luks_format_cmd(&current, &enc.passphrase));
                     cmds.push(InstallCmd::shell("udevadm settle"));
                     cmds.push(Self::luks_open_cmd(
                         &current,
                         &enc.mapper_name,
-                        enc.passphrase.as_deref(),
+                        &enc.passphrase,
                     ));
                     current = format!("/dev/mapper/{}", enc.mapper_name);
                 }
@@ -235,42 +239,35 @@ impl DeviceStack {
         }
 
         if let Some(ref fs) = self.filesystem {
-            cmds.push(InstallCmd::shell(Self::mkfs_command(&fs.fstype, &current)));
+            cmds.push(Self::mkfs_or_fail(&fs.fstype, &current));
         }
 
         cmds
     }
 
-    /// LUKS format step: when a passphrase is set, it is passed via stdin by the runner
-    /// (never embedded in a logged shell string).
-    pub(crate) fn luks_format_cmd(device: &str, passphrase: Option<&str>) -> InstallCmd {
-        match passphrase {
-            Some(pw) => InstallCmd::CryptsetupLuksFormat {
-                device: device.to_string(),
-                passphrase: pw.to_string(),
-            },
-            None => InstallCmd::shell(format!("cryptsetup luksFormat --type luks2 -q {device}")),
+    /// LUKS format step; the runner passes the passphrase via stdin, so it never appears
+    /// in a logged shell string.
+    pub(crate) fn luks_format_cmd(device: &str, passphrase: &str) -> InstallCmd {
+        InstallCmd::CryptsetupLuksFormat {
+            device: device.to_string(),
+            passphrase: passphrase.to_string(),
         }
     }
 
     /// LUKS open step; passphrase handling matches [`Self::luks_format_cmd`].
-    pub(crate) fn luks_open_cmd(
-        device: &str,
-        mapper: &str,
-        passphrase: Option<&str>,
-    ) -> InstallCmd {
-        match passphrase {
-            Some(pw) => InstallCmd::CryptsetupOpen {
-                device: device.to_string(),
-                mapper: mapper.to_string(),
-                passphrase: pw.to_string(),
-            },
-            None => InstallCmd::shell(format!("cryptsetup open --type luks {device} {mapper}")),
+    pub(crate) fn luks_open_cmd(device: &str, mapper: &str, passphrase: &str) -> InstallCmd {
+        InstallCmd::CryptsetupOpen {
+            device: device.to_string(),
+            mapper: mapper.to_string(),
+            passphrase: passphrase.to_string(),
         }
     }
 
-    fn mkfs_command(fstype: &str, device: &str) -> String {
-        match fstype {
+    /// The command that creates `fstype` on `device`, or `None` for a filesystem the installer
+    /// cannot create. [`StoragePlan::validate`] rejects those, so an unknown name never turns
+    /// into a different filesystem.
+    pub(crate) fn mkfs_command(fstype: &str, device: &str) -> Option<String> {
+        Some(match fstype {
             "fat32" => format!("mkfs.fat -F 32 {device}"),
             "fat16" => format!("mkfs.fat -F 16 {device}"),
             "fat12" => format!("mkfs.fat -F 12 {device}"),
@@ -281,7 +278,42 @@ impl DeviceStack {
             "ext2" => format!("mkfs.ext2 -F {device}"),
             "xfs" => format!("mkfs.xfs -f {device}"),
             "f2fs" => format!("mkfs.f2fs -f {device}"),
-            _ => format!("mkfs.ext4 -F {device}"),
+            _ => return None,
+        })
+    }
+
+    /// [`Self::mkfs_command`], or a command that fails the install for an unsupported name.
+    fn mkfs_or_fail(fstype: &str, device: &str) -> InstallCmd {
+        InstallCmd::shell(Self::mkfs_command(fstype, device).unwrap_or_else(|| {
+            format!("echo 'Unsupported filesystem {fstype:?} for {device}' >&2; exit 1")
+        }))
+    }
+}
+
+/// Root filesystem of the Best-effort (automatic) layout.
+///
+/// A short list on purpose: manual mode offers every filesystem `DeviceStack::mkfs_command`
+/// can create, the automatic layout only those that make sense for a new root. On BIOS the
+/// root also holds `/boot`, which GRUB reads, so f2fs (incomplete GRUB support) is left out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutoRootFilesystem {
+    /// The previous fixed choice, so configs without `root_filesystem` install as before.
+    #[default]
+    Btrfs,
+    Ext4,
+    Xfs,
+}
+
+impl AutoRootFilesystem {
+    /// Popup order; the index of each entry is its row.
+    pub const ALL: [AutoRootFilesystem; 3] = [Self::Btrfs, Self::Ext4, Self::Xfs];
+
+    /// The fstype for the planner, the config value and the label shown on the Disks screen.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Btrfs => "btrfs",
+            Self::Ext4 => "ext4",
+            Self::Xfs => "xfs",
         }
     }
 }
@@ -366,7 +398,7 @@ pub struct PlannedMount {
     pub subvolume: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidationError {
     pub message: String,
 }
@@ -428,11 +460,14 @@ impl StoragePlan {
             cmds.push(InstallCmd::shell("udevadm settle"));
 
             for part in &device.partitions {
-                let parted_type = match part.role {
-                    PartitionRole::Esp => "ESP",
-                    PartitionRole::BiosBoot => "biosboot",
-                    PartitionRole::Swap => "swap",
-                    PartitionRole::Root => "root",
+                // GPT takes a partition name here; msdos takes a partition type and refuses
+                // anything but primary/logical/extended ("invalid token").
+                let parted_type = match (&device.label, &part.role) {
+                    (DiskLabel::Msdos, _) => "primary",
+                    (_, PartitionRole::Esp) => "ESP",
+                    (_, PartitionRole::BiosBoot) => "biosboot",
+                    (_, PartitionRole::Swap) => "swap",
+                    (_, PartitionRole::Root) => "root",
                     _ => "primary",
                 };
 
@@ -471,15 +506,12 @@ impl StoragePlan {
                             cmds.push(InstallCmd::shell(
                                 "modprobe -q dm_crypt 2>/dev/null || modprobe -q dm-crypt 2>/dev/null || true",
                             ));
-                            cmds.push(DeviceStack::luks_format_cmd(
-                                &part_path,
-                                enc.passphrase.as_deref(),
-                            ));
+                            cmds.push(DeviceStack::luks_format_cmd(&part_path, &enc.passphrase));
                             cmds.push(InstallCmd::shell("udevadm settle"));
                             cmds.push(DeviceStack::luks_open_cmd(
                                 &part_path,
                                 &enc.mapper_name,
-                                enc.passphrase.as_deref(),
+                                &enc.passphrase,
                             ));
                         }
                     }
@@ -491,29 +523,10 @@ impl StoragePlan {
                     part_path
                 };
 
-                match part.filesystem.fstype.as_str() {
-                    "fat32" => {
-                        cmds.push(InstallCmd::shell(format!("mkfs.fat -F 32 {format_target}")))
-                    }
-                    "fat16" => {
-                        cmds.push(InstallCmd::shell(format!("mkfs.fat -F 16 {format_target}")))
-                    }
-                    "fat12" => {
-                        cmds.push(InstallCmd::shell(format!("mkfs.fat -F 12 {format_target}")))
-                    }
-                    "linux-swap" => {
-                        cmds.push(InstallCmd::shell(format!("mkswap {format_target}")));
-                    }
-                    "btrfs" => {
-                        cmds.push(InstallCmd::shell(format!("mkfs.btrfs -f {format_target}")))
-                    }
-                    "ext4" => cmds.push(InstallCmd::shell(format!("mkfs.ext4 -F {format_target}"))),
-                    "ext3" => cmds.push(InstallCmd::shell(format!("mkfs.ext3 -F {format_target}"))),
-                    "ext2" => cmds.push(InstallCmd::shell(format!("mkfs.ext2 -F {format_target}"))),
-                    "xfs" => cmds.push(InstallCmd::shell(format!("mkfs.xfs -f {format_target}"))),
-                    "f2fs" => cmds.push(InstallCmd::shell(format!("mkfs.f2fs -f {format_target}"))),
-                    _ => cmds.push(InstallCmd::shell(format!("mkfs.ext4 -F {format_target}"))),
-                }
+                cmds.push(DeviceStack::mkfs_or_fail(
+                    &part.filesystem.fstype,
+                    &format_target,
+                ));
 
                 if !part.subvolumes.is_empty() && part.filesystem.fstype == "btrfs" {
                     cmds.push(InstallCmd::shell(format!("mount {format_target} /mnt")));
@@ -623,93 +636,40 @@ impl StoragePlan {
         cmds
     }
 
+    /// Checks that every planned mount and swap is active from its planned device, then writes
+    /// `/etc/fstab` from the live mounts. Each check fails the install instead of printing a
+    /// warning; the fstab is replaced, so a retried install does not list mounts twice.
     pub fn fstab_check_commands(&self) -> Vec<String> {
         let mut cmds = Vec::new();
-
-        if self.mode == StorageMode::PreMounted {
-            // Pre-mounted: skip blkid/format checks — we didn't create these filesystems.
-            // Validate that expected mountpoints are still active and generate fstab.
-            for mount in &self.mounts {
-                if mount.is_swap {
-                    continue;
-                }
-                cmds.push(format!(
-                    "mountpoint -q {} || echo 'ERROR: {} is not mounted'",
-                    mount.target, mount.target
-                ));
-            }
-            for mount in &self.mounts {
-                if mount.is_swap {
-                    cmds.push(
-                        "swapon --noheadings --raw | grep -q '^' || echo 'ERROR: swap not active'"
-                            .into(),
-                    );
-                }
-            }
-            cmds.push("genfstab -U /mnt >> /mnt/etc/fstab".into());
-            return cmds;
-        }
+        let created = self.mode != StorageMode::PreMounted;
 
         for mount in &self.mounts {
-            if mount.is_swap {
-                continue;
+            // Pre-mounted filesystems were not created here, so their type is whatever the
+            // user chose; only that they are still mounted from the same device matters.
+            if created {
+                cmds.push(filesystem_type_check(&mount.source, &mount.fstype));
             }
-            if mount.fstype == "vfat" || mount.fstype == "fat32" {
-                cmds.push(format!(
-                    "blkid -o export {} | grep -Eq 'PARTLABEL=ESP|PARTLABEL=EFI System Partition|PARTTYPE=EF00|PARTUUID=' || echo 'WARN: ESP not detected on {}'",
-                    mount.source, mount.source
-                ));
-            }
+            cmds.push(if mount.is_swap {
+                swap_active_check(&mount.source)
+            } else {
+                mounted_from_check(&mount.target, &mount.source)
+            });
         }
 
-        for mount in &self.mounts {
-            if mount.is_swap {
-                cmds.push(format!(
-                    "blkid {} | grep -q 'TYPE=\"swap\"' || echo 'WARN: swap not found on {}'",
-                    mount.source, mount.source
-                ));
-            }
-        }
-
-        for mount in &self.mounts {
-            if mount.is_swap {
-                continue;
-            }
-            if mount.fstype == "vfat" || mount.fstype == "fat32" {
-                continue;
-            }
-            cmds.push(format!(
-                "blkid {} | grep -q 'TYPE=\"{}\"' || echo 'WARN: {} not found on {}'",
-                mount.source, mount.fstype, mount.fstype, mount.source
-            ));
-        }
-
-        for mount in &self.mounts {
-            if mount.is_swap {
-                continue;
-            }
-            cmds.push(format!(
-                "mountpoint -q {} || echo 'ERROR: {} is not mounted'",
-                mount.target, mount.target
-            ));
-        }
-
-        for mount in &self.mounts {
-            if mount.is_swap {
-                cmds.push(
-                    "swapon --noheadings --raw | grep -q '^' || echo 'ERROR: swap not active'"
-                        .into(),
-                );
-            }
-        }
-
-        cmds.push("genfstab -U /mnt >> /mnt/etc/fstab".into());
-
+        cmds.push(
+            "genfstab -U /mnt > /mnt/etc/fstab.archinstall-rs && \
+             mv /mnt/etc/fstab.archinstall-rs /mnt/etc/fstab"
+                .into(),
+        );
         cmds
     }
 
     pub fn validate(&self) -> Vec<ValidationError> {
         let mut errors = Vec::new();
+
+        if let Err(e) = self.root_subvolume() {
+            errors.push(e);
+        }
 
         if self.mode == StorageMode::PreMounted {
             let has_root = self.mounts.iter().any(|m| m.target == "/mnt");
@@ -731,31 +691,61 @@ impl StoragePlan {
             });
         }
 
-        let has_esp = self
-            .devices
-            .iter()
-            .any(|d| d.partitions.iter().any(|p| p.role == PartitionRole::Esp));
-        let has_biosboot = self.devices.iter().any(|d| {
-            d.partitions
+        // Which boot partitions the firmware and bootloader need is checked by the planner
+        // (`firmware_layout_errors`), which knows the real firmware; auto layouts are built
+        // for it. What the partition table itself can hold is checked here, for every mode.
+        for device in &self.devices {
+            if device.label != DiskLabel::Msdos {
+                continue;
+            }
+            if device
+                .partitions
                 .iter()
                 .any(|p| p.role == PartitionRole::BiosBoot)
-        });
-
-        let is_uefi = self
-            .mounts
-            .iter()
-            .any(|m| m.target == "/mnt/boot" && (m.fstype == "vfat" || m.fstype == "fat32"))
-            || has_esp;
-
-        if is_uefi && !has_esp {
-            errors.push(ValidationError {
-                message: "UEFI mode requires an ESP partition".into(),
-            });
+            {
+                errors.push(ValidationError {
+                    message: "A BIOS boot partition only works on a GPT disk; remove it (GRUB \
+                              and Limine use the gap after the MBR on msdos disks)."
+                        .into(),
+                });
+            }
+            // Every partition is created as primary; logical partitions are not supported.
+            if device.partitions.len() > 4 {
+                errors.push(ValidationError {
+                    message: format!(
+                        "An msdos disk holds at most 4 partitions here, but {} has {}. Use a \
+                         GPT label or fewer partitions.",
+                        device.path,
+                        device.partitions.len()
+                    ),
+                });
+            }
         }
-        if !is_uefi && !has_biosboot && !has_esp {
-            errors.push(ValidationError {
-                message: "BIOS mode requires a BIOS boot partition or ESP".into(),
-            });
+
+        for device in &self.devices {
+            for part in &device.partitions {
+                let fstype = part.filesystem.fstype.as_str();
+                if part.role == PartitionRole::Root
+                    && matches!(fstype, "fat12" | "fat16" | "fat32" | "linux-swap")
+                {
+                    errors.push(ValidationError {
+                        message: format!(
+                            "The root partition #{} on {} cannot use {fstype}: it needs a Linux \
+                             filesystem (btrfs, ext4, ext3, ext2, f2fs or xfs)",
+                            part.number, device.path
+                        ),
+                    });
+                } else if part.role != PartitionRole::BiosBoot
+                    && DeviceStack::mkfs_command(fstype, "").is_none()
+                {
+                    errors.push(ValidationError {
+                        message: format!(
+                            "Unsupported filesystem \"{}\" for partition #{} on {}",
+                            part.filesystem.fstype, part.number, device.path
+                        ),
+                    });
+                }
+            }
         }
 
         let mut mountpoints: Vec<&str> = Vec::new();
@@ -796,6 +786,33 @@ impl StoragePlan {
         errors
     }
 
+    /// Packages with the check and repair tools (fsck, xfs_repair, btrfs check) for every
+    /// filesystem the installer creates or the installed system mounts.
+    ///
+    /// pacstrap pulls in only `e2fsprogs` as a dependency. Without the others the target
+    /// cannot check or repair its own filesystems, and systemd-fsck silently skips them at
+    /// boot. Pre-mounted filesystems are included: the installed system mounts them too.
+    pub fn filesystem_tools_packages(&self) -> std::collections::BTreeSet<&'static str> {
+        let created = self
+            .devices
+            .iter()
+            .flat_map(|d| d.partitions.iter().map(|p| p.filesystem.fstype.as_str()));
+        let stacked = self
+            .stacks
+            .iter()
+            .filter_map(|s| s.filesystem.as_ref().map(|f| f.fstype.as_str()));
+        let mounted = self
+            .mounts
+            .iter()
+            .filter(|m| !m.is_swap)
+            .map(|m| m.fstype.as_str());
+        created
+            .chain(stacked)
+            .chain(mounted)
+            .filter_map(filesystem_tools_package)
+            .collect()
+    }
+
     pub fn root_device_path(&self) -> Option<String> {
         for mount in &self.mounts {
             if mount.target == "/mnt" && !mount.is_swap {
@@ -805,30 +822,65 @@ impl StoragePlan {
         None
     }
 
-    pub fn esp_device_path(&self) -> Option<String> {
-        for mount in &self.mounts {
-            if (mount.target == "/mnt/boot" || mount.target == "/mnt/efi") && !mount.is_swap {
-                return Some(mount.source.clone());
-            }
+    /// What: Returns the btrfs subvolume the installed system's `/` lives on.
+    ///
+    /// Output:
+    /// - `Ok(Some(name))` for a root mount with a subvolume, without a leading `/`
+    ///   (pre-mounted findmnt reports `subvol=/@`, the kernel's `rootflags=subvol=` takes `@`).
+    /// - `Ok(None)` for non-btrfs roots, the flat preset, or the top-level subvolume (`/`).
+    /// - `Err` when the name contains characters outside `[A-Za-z0-9@._/-]`.
+    ///
+    /// Details:
+    /// - The name is embedded unquoted in generated shell, heredocs and the kernel cmdline,
+    ///   so anything outside the safe set is rejected rather than quoted.
+    pub fn root_subvolume(&self) -> Result<Option<String>, ValidationError> {
+        let Some(raw) = self
+            .mounts
+            .iter()
+            .find(|m| m.target == "/mnt" && !m.is_swap)
+            .and_then(|m| m.subvolume.as_deref())
+        else {
+            return Ok(None);
+        };
+        let name = raw.trim_start_matches('/');
+        if name.is_empty() {
+            return Ok(None);
         }
-        None
+        let safe = name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '_' | '/' | '-'));
+        if !safe {
+            return Err(ValidationError {
+                message: format!(
+                    "Root btrfs subvolume name {raw:?} contains characters outside [A-Za-z0-9@._/-]"
+                ),
+            });
+        }
+        Ok(Some(name.to_string()))
+    }
+
+    pub fn esp_device_path(&self) -> Option<String> {
+        self.esp_mount().map(|m| m.source.clone())
     }
 
     /// Returns the chroot-relative ESP mountpoint (`/boot` or `/efi`).
-    /// Checks `/mnt/efi` first: if both exist, `/mnt/efi` is the actual ESP
-    /// and `/mnt/boot` is a separate boot partition.  Falls back to `/boot`.
+    /// `/efi` wins when a FAT filesystem is mounted there (then `/boot` is a separate boot
+    /// partition); otherwise `/boot`.
     pub fn esp_chroot_mountpoint(&self) -> &str {
-        for mount in &self.mounts {
-            if mount.target == "/mnt/efi" && !mount.is_swap {
-                return "/efi";
-            }
+        match self.esp_mount() {
+            Some(m) if m.target == "/mnt/efi" => "/efi",
+            _ => "/boot",
         }
-        for mount in &self.mounts {
-            if mount.target == "/mnt/boot" && !mount.is_swap {
-                return "/boot";
-            }
-        }
-        "/boot"
+    }
+
+    /// The ESP: a FAT filesystem mounted at `/mnt/efi`, else at `/mnt/boot`. Any other
+    /// filesystem at `/efi` is an ordinary data mount, not the ESP.
+    fn esp_mount(&self) -> Option<&PlannedMount> {
+        ["/mnt/efi", "/mnt/boot"].into_iter().find_map(|target| {
+            self.mounts
+                .iter()
+                .find(|m| m.target == target && !m.is_swap && m.fstype == "vfat")
+        })
     }
 
     /// Collect setup commands for all device stacks (LVM, RAID, multi-layer).
@@ -839,6 +891,30 @@ impl StoragePlan {
             cmds.extend(stack.setup_commands());
         }
         cmds
+    }
+
+    /// Whether `/boot` lies on a LUKS volume of this plan: the volume mounted at `/mnt/boot`,
+    /// or the root's when nothing is mounted there (Best-effort on BIOS has no ESP). A boot
+    /// loader then has to unlock the volume itself before it can read its own files.
+    pub fn boot_dir_encrypted(&self) -> bool {
+        let mount = |target: &str| {
+            self.mounts
+                .iter()
+                .find(|m| m.target == target && !m.is_swap)
+        };
+        let Some(source) = mount("/mnt/boot")
+            .or_else(|| mount("/mnt"))
+            .map(|m| &m.source)
+        else {
+            return false;
+        };
+        self.luks_mapper_names()
+            .iter()
+            .any(|name| *source == format!("/dev/mapper/{name}"))
+            || self.stacks.iter().any(|s| {
+                s.final_device_path() == *source
+                    && s.layers.iter().any(|l| matches!(l, VolumeLayer::Luks(_)))
+            })
     }
 
     pub fn has_encryption(&self) -> bool {
@@ -854,9 +930,79 @@ impl StoragePlan {
 
 /// True when `size` is a plain decimal byte length (manual UI and typical configs).
 /// Values like `100%` or `512MiB` are treated as absolute `parted` end coordinates.
+/// The package with the tools for `fstype`, a planner name (`fat32`) or a kernel/findmnt
+/// name (`vfat`). `None` for swap, the BIOS boot partition and types without a known package.
+pub(crate) fn filesystem_tools_package(fstype: &str) -> Option<&'static str> {
+    Some(match fstype {
+        "btrfs" => "btrfs-progs",
+        "ext2" | "ext3" | "ext4" => "e2fsprogs",
+        "xfs" => "xfsprogs",
+        "f2fs" => "f2fs-tools",
+        "vfat" | "fat12" | "fat16" | "fat32" => "dosfstools",
+        "exfat" => "exfatprogs",
+        _ => return None,
+    })
+}
+
 pub(crate) fn spec_size_is_byte_length(size: &str) -> bool {
     let s = size.trim();
     !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// A btrfs source as findmnt prints it carries the subvolume: `/dev/vda2[/@]`.
+fn source_device(source: &str) -> &str {
+    source.split('[').next().unwrap_or(source)
+}
+
+/// Fails unless `target` is a mountpoint whose (top) mount comes from `source`. Both sides are
+/// resolved with `realpath`, so `/dev/mapper/<name>` and `/dev/dm-<n>` compare equal.
+pub(crate) fn mounted_from_check(target: &str, source: &str) -> String {
+    let target = shell_quote(target);
+    let want = shell_quote(source_device(source));
+    format!(
+        "src=$(findmnt -rn -o SOURCE --mountpoint {target} | tail -n 1 | sed 's/\\[.*//'); \
+         [ -n \"$src\" ] && [ \"$(realpath -- \"$src\")\" = \"$(realpath -- {want})\" ] || \
+         {{ echo \"ERROR: {target} is not mounted from {want} (found: ${{src:-nothing}})\" >&2; exit 1; }}"
+    )
+}
+
+/// Fails unless swap is active on `source` itself (not merely on some device).
+pub(crate) fn swap_active_check(source: &str) -> String {
+    let want = shell_quote(source);
+    format!(
+        "swapon --show=NAME --noheadings --raw | while read -r d; do realpath -- \"$d\"; done \
+         | grep -qxF -- \"$(realpath -- {want})\" || \
+         {{ echo \"ERROR: swap on {want} is not active\" >&2; exit 1; }}"
+    )
+}
+
+/// Fails unless `source` holds the filesystem type the plan created (`swap` for swap).
+pub(crate) fn filesystem_type_check(source: &str, fstype: &str) -> String {
+    let want = match fstype {
+        "fat32" | "fat16" | "fat12" => "vfat",
+        other => other,
+    };
+    let dev = shell_quote(source_device(source));
+    format!(
+        "t=$(blkid -s TYPE -o value {dev}); [ \"$t\" = {want} ] || \
+         {{ echo \"ERROR: {dev} holds '${{t:-no filesystem}}', expected {want}\" >&2; exit 1; }}",
+        want = shell_quote(want)
+    )
+}
+
+/// Partitions start on 1 MiB boundaries. The first MiB holds the partition table (and the gap
+/// GRUB uses on msdos disks); on GPT the last MiB is kept free for the backup table.
+pub(crate) const PARTITION_ALIGN_BYTES: u64 = 1024 * 1024;
+
+/// The byte range partitions may use on a disk of `disk_size` bytes, MiB-aligned.
+pub(crate) fn usable_disk_range(disk_size: u64) -> (u64, u64) {
+    let end = disk_size.saturating_sub(PARTITION_ALIGN_BYTES) / PARTITION_ALIGN_BYTES
+        * PARTITION_ALIGN_BYTES;
+    (PARTITION_ALIGN_BYTES, end.max(PARTITION_ALIGN_BYTES))
 }
 
 pub(crate) fn bytes_to_parted_unit(bytes_str: &str) -> String {
@@ -903,6 +1049,71 @@ pub(crate) fn manual_disk_spec_end_for_parted(start: &str, size: &str) -> Result
     }
 }
 
+/// Byte position of a parted-style location: plain bytes, `<n>KiB|MiB|GiB|TiB` (binary),
+/// `<n>KB|MB|GB|TB` (decimal) or `<n>%` of `disk_size`; `<n>` may be fractional. `None` for anything else.
+fn parted_position_bytes(s: &str, disk_size: u64) -> Option<u64> {
+    let s = s.trim();
+    if let Some(p) = s.strip_suffix('%') {
+        let pct = p.trim();
+        if let Ok(pct) = pct.parse::<u64>() {
+            return (pct <= 100).then(|| (u128::from(disk_size) * u128::from(pct) / 100) as u64);
+        }
+        let pct: f64 = pct.parse().ok().filter(|v: &f64| v.is_finite())?;
+        return (0.0..=100.0)
+            .contains(&pct)
+            .then(|| (disk_size as f64 * pct / 100.0) as u64);
+    }
+    const UNITS: [(&str, u64); 8] = [
+        ("KiB", 1 << 10),
+        ("MiB", 1 << 20),
+        ("GiB", 1 << 30),
+        ("TiB", 1 << 40),
+        ("KB", 1_000),
+        ("MB", 1_000_000),
+        ("GB", 1_000_000_000),
+        ("TB", 1_000_000_000_000),
+    ];
+    for (suffix, mult) in UNITS {
+        if let Some(n) = s.strip_suffix(suffix) {
+            return scaled_position(n.trim(), mult);
+        }
+    }
+    s.parse::<u64>().ok()
+}
+
+/// `n * mult` in bytes. Integers stay exact; fractions (`5.5GiB`) are accepted because the
+/// planner passes them to `parted` unchanged. `None` for negative, non-finite or overflowing input.
+fn scaled_position(n: &str, mult: u64) -> Option<u64> {
+    if let Ok(v) = n.parse::<u64>() {
+        return v.checked_mul(mult);
+    }
+    let bytes = n.parse::<f64>().ok()? * mult as f64;
+    (bytes.is_finite() && bytes >= 0.0 && bytes < u64::MAX as f64).then_some(bytes as u64)
+}
+
+/// Byte range `[start, end)` that a manual partition spec occupies on a disk of
+/// `disk_size` bytes, using the planner's semantics: a plain-digit `size` is a length added
+/// to `start`; anything else (`100%`, `<n>MiB`, …) is the absolute end position passed to
+/// `parted`. `None` when the spec cannot be resolved or is empty.
+pub(crate) fn manual_spec_byte_range(
+    start: &str,
+    size: &str,
+    disk_size: u64,
+) -> Option<(u64, u64)> {
+    let start_b = parted_position_bytes(start, disk_size)?;
+    let end_b = if spec_size_is_byte_length(size) {
+        start_b.checked_add(size.trim().parse::<u64>().ok()?)?
+    } else {
+        parted_position_bytes(size, disk_size)?
+    };
+    let end_b = if disk_size > 0 {
+        end_b.min(disk_size)
+    } else {
+        end_b
+    };
+    (end_b > start_b).then_some((start_b, end_b))
+}
+
 fn parse_parted_to_mib(s: &str) -> Result<f64, ()> {
     let s = s.trim();
     if let Some(v) = s.strip_suffix("MiB") {
@@ -913,5 +1124,49 @@ fn parse_parted_to_mib(s: &str) -> Result<f64, ()> {
         Ok(f64::MAX)
     } else {
         s.parse::<f64>().map_err(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PlannedMount, StorageMode, StoragePlan};
+
+    fn mount(source: &str, target: &str, fstype: &str) -> PlannedMount {
+        PlannedMount {
+            source: source.into(),
+            target: target.into(),
+            fstype: fstype.into(),
+            options: Vec::new(),
+            is_swap: false,
+            subvolume: None,
+        }
+    }
+
+    fn plan(mounts: Vec<PlannedMount>) -> StoragePlan {
+        StoragePlan {
+            devices: Vec::new(),
+            mounts,
+            mode: StorageMode::PreMounted,
+            stacks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_a_fat_filesystem_at_efi_is_the_esp() {
+        let data_at_efi = plan(vec![
+            mount("/dev/vda2", "/mnt", "ext4"),
+            mount("/dev/vda1", "/mnt/boot", "vfat"),
+            mount("/dev/vda3", "/mnt/efi", "ext4"),
+        ]);
+        assert_eq!(data_at_efi.esp_chroot_mountpoint(), "/boot");
+        assert_eq!(data_at_efi.esp_device_path(), Some("/dev/vda1".into()));
+
+        let esp_at_efi = plan(vec![
+            mount("/dev/vda2", "/mnt", "ext4"),
+            mount("/dev/vda3", "/mnt/boot", "ext4"),
+            mount("/dev/vda1", "/mnt/efi", "vfat"),
+        ]);
+        assert_eq!(esp_at_efi.esp_chroot_mountpoint(), "/efi");
+        assert_eq!(esp_at_efi.esp_device_path(), Some("/dev/vda1".into()));
     }
 }

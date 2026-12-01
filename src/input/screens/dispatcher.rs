@@ -190,21 +190,6 @@ pub(crate) fn handle_enter(app: &mut AppState) {
     }
 }
 
-// Deprecated local handlers now delegated to modules; keep only wrappers if needed
-fn handle_enter_config(app: &mut AppState) {
-    match app.config_focus_index {
-        0 => {
-            app.save_config();
-            app.open_info_popup("Configuration saved.".into());
-        }
-        1 => {
-            app.open_config_load_popup();
-        }
-        2 => advance(app),
-        _ => {}
-    }
-}
-
 fn handle_enter_locales(app: &mut AppState) {
     locales::handle_enter_locales(app);
 }
@@ -268,39 +253,6 @@ fn handle_enter_experience(app: &mut AppState) {
 }
 
 // The following are screen- and popup-specific helpers moved from input.rs
-pub(crate) fn move_disks_up(app: &mut AppState) {
-    if app.current_screen() != Screen::Disks || app.focus != Focus::Content {
-        return;
-    }
-    if app.disks_focus_index == 0 {
-        app.disks_focus_index = 3;
-    } else {
-        app.disks_focus_index -= 1;
-    }
-}
-pub(crate) fn move_disks_down(app: &mut AppState) {
-    if app.current_screen() != Screen::Disks || app.focus != Focus::Content {
-        return;
-    }
-    app.disks_focus_index = (app.disks_focus_index + 1) % 4;
-}
-pub(crate) fn change_disks_value(app: &mut AppState, next: bool) {
-    if app.current_screen() != Screen::Disks || app.focus != Focus::Content {
-        return;
-    }
-    if app.disks_focus_index <= 2 {
-        let mut idx = app.disks_mode_index;
-        if next {
-            idx = (idx + 1) % 3;
-        } else {
-            idx = (idx + 3 - 1) % 3;
-        }
-        app.disks_mode_index = idx;
-        if idx == 2 {
-            app.refresh_pre_mounted_probe_cache();
-        }
-    }
-}
 pub(crate) fn move_diskenc_up(app: &mut AppState) {
     if app.current_screen() != Screen::DiskEncryption || app.focus != Focus::Content {
         return;

@@ -44,11 +44,7 @@ fn draw_install_split(
     }
     let left_block = Block::default()
         .borders(Borders::ALL)
-        .title(if app.install_running {
-            " Installation in progress "
-        } else {
-            " Installation status "
-        });
+        .title(app.install_status_title());
     let left_par = Paragraph::new(left_lines)
         .block(left_block)
         .wrap(Wrap { trim: true });

@@ -1,0 +1,110 @@
+# Same layout as the baseline (manual 1 GiB FAT32 ESP at /boot + ext4 root, UEFI, Minimal,
+# one sudo user) but with GRUB instead of systemd-boot.
+#
+# Covers: the GRUB UEFI path with the ESP at /boot, and the harness boot phase on a loader
+# whose config generation (grub-mkconfig) handles CPU microcode itself.
+#
+# Owner: F00. Status: validated by F00.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Manual Partitioning"
+label = "gpt"
+wipe = true
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "grub"
+
+[system]
+hostname = "vmhgrub"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+description = "Manual ESP + ext4 root, GRUB (UEFI), Minimal"
+owner = "F00"
+status = "validated"
+firmware = "uefi"
+install_timeout = 2400
+boot_timeout = 240
+
+[credentials]
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+
+[install]
+disk_mode = "manual"
+target_disk = "/dev/vda"
+partitions = [
+  { kind = "BOOT", fs = "fat32", mountpoint = "/boot", size_gib = 1 },
+  # Explicit size, kept from before the F12 fix (the default "rest of disk" used to end
+  # outside the device); bios-grub-manual-gpt covers the default.
+  { kind = "ROOT", fs = "ext4", mountpoint = "/", size_gib = 18 },
+]
+
+[[assert]]
+name = "root filesystem is ext4"
+cmd = "findmnt -no FSTYPE /"
+equals = "ext4"
+
+[[assert]]
+name = "GRUB config at /boot/grub/grub.cfg"
+cmd = "test -s /boot/grub/grub.cfg"
+expect_rc = 0
+
+[[assert]]
+name = "ESP mounted at /boot"
+cmd = "findmnt -no FSTYPE /boot"
+equals = "vfat"
+
+[[assert]]
+name = "hostname from config"
+cmd = "cat /etc/hostname"
+equals = "vmhgrub"
+
+[[assert]]
+name = "user is in the wheel group"
+cmd = "id -nG tester"
+contains = "wheel"

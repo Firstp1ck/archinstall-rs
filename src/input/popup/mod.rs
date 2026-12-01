@@ -9,8 +9,8 @@ mod text;
 
 pub(crate) fn handle_popup_keys(app: &mut AppState, code: KeyCode) -> bool {
     match code {
-        KeyCode::Esc | KeyCode::Char('q') => {
-            app.debug_log("popup: close (ESC/q)");
+        KeyCode::Esc => {
+            app.debug_log("popup: close (ESC)");
             app.close_popup();
             return false;
         }
@@ -28,48 +28,34 @@ pub(crate) fn handle_popup_keys(app: &mut AppState, code: KeyCode) -> bool {
                 return false;
             }
         }
+        // A text field or an active search owns every printable key, so URLs, CIDR addresses
+        // and passwords can contain `q`, `/` and spaces.
+        KeyCode::Char(c) if text::takes_text(app) => {
+            text::handle_text_char(app, c);
+        }
+        KeyCode::Char(c) if app.popup_in_search => {
+            text::handle_search_char(app, c);
+        }
+        KeyCode::Char('q') => {
+            app.debug_log("popup: close (q)");
+            app.close_popup();
+        }
         KeyCode::Char('/') => {
-            // During Manual Partitioning popups, '/' should be typed into fields (e.g., mountpoint)
-            if matches!(
-                app.popup_kind,
-                Some(crate::app::PopupKind::ManualPartitionTable)
-                    | Some(crate::app::PopupKind::ManualPartitionCreate)
-                    | Some(crate::app::PopupKind::ManualPartitionKindSelect)
-                    | Some(crate::app::PopupKind::ManualPartitionFilesystem)
-                    | Some(crate::app::PopupKind::ManualPartitionMountpoint)
-                    | Some(crate::app::PopupKind::ManualPartitionEdit)
-            ) {
-                if text::handle_text_char(app, '/') {
-                    return false;
-                }
-            } else if text::handle_search_slash(app) {
+            // Partition popups have no search; their text fields are handled above.
+            if !text::is_manual_partition_popup(app.popup_kind) && text::handle_search_slash(app) {
                 app.debug_log("popup: enter search mode");
-                return false;
             }
         }
         KeyCode::Char(' ') => {
             return space::handle_space(app);
         }
-        KeyCode::Char(c) => {
-            if text::handle_text_char(app, c) {
-                // do not log text content
-                return false;
-            }
-            if text::handle_search_char(app, c) {
-                app.debug_log(&format!(
-                    "popup: search char (query_len={})",
-                    app.popup_search_query.len()
-                ));
-                return false;
-            }
-            match c {
-                'k' => return nav::handle_nav_up(app),
-                'j' => return nav::handle_nav_down(app),
-                'h' => return left_right::handle_left(app),
-                'l' => return left_right::handle_right(app),
-                _ => {}
-            }
-        }
+        KeyCode::Char(c) => match c {
+            'k' => return nav::handle_nav_up(app),
+            'j' => return nav::handle_nav_down(app),
+            'h' => return left_right::handle_left(app),
+            'l' => return left_right::handle_right(app),
+            _ => {}
+        },
         KeyCode::Up => {
             return nav::handle_nav_up(app);
         }

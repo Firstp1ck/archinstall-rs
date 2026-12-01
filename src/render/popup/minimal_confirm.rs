@@ -18,7 +18,7 @@ pub fn draw(frame: &mut Frame, app: &mut AppState, popup_rect: Rect, title_text:
     let inner = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2),
+            Constraint::Length(3),
             Constraint::Length(1),
             Constraint::Min(3),
         ])
@@ -27,6 +27,7 @@ pub fn draw(frame: &mut Frame, app: &mut AppState, popup_rect: Rect, title_text:
     let desc = vec![
         Line::from("Selecting 'Minimal' will:"),
         Line::from("- Clear Desktop/WM, packages, and Login Manager"),
+        Line::from("- Clear the graphics driver selection"),
     ];
     let desc_widget = Paragraph::new(desc)
         .alignment(Alignment::Left)

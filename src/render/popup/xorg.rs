@@ -56,10 +56,7 @@ pub fn draw(frame: &mut Frame, app: &mut AppState, area: Rect) {
     } else {
         String::new()
     };
-    let pkgs: Vec<&str> = match selected_label.as_str() {
-        "Xorg" => vec!["xorg-server"],
-        _ => Vec::new(),
-    };
+    let pkgs = crate::common::env_packages::get_xorg_packages(&selected_label);
     if !selected_label.is_empty() {
         let set = app
             .selected_xorg_packages

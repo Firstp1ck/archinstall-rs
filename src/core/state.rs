@@ -1,12 +1,12 @@
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 use std::collections::BTreeSet;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 
-use crate::common::InstallLogMsg;
+use crate::common::{InstallLogMsg, InstallOutcome};
 use crate::core::types::{
-    AdditionalPackage, CustomRepo, DiskPartitionSpec, Focus, InstallClickTarget, MenuEntry,
-    NetworkInterfaceConfig, PopupKind, Screen, UserAccount,
+    AdditionalPackage, CustomRepo, DiskPartitionSpec, Focus, InfoReopen, InstallClickTarget,
+    MenuEntry, NetworkInterfaceConfig, PopupKind, Screen, UserAccount,
 };
 
 pub struct AppState {
@@ -60,7 +60,7 @@ pub struct AppState {
     pub cmdline_buffer: String,
 
     // Disk Partitioning screen state
-    pub disks_focus_index: usize, // 0..=2 items + 3 Continue
+    pub disks_focus_index: usize, // see `crate::app::disks::DISKS_ROW_*`
     pub disks_mode_index: usize,  // selected mode index 0..=2
     pub disks_devices: Vec<crate::app::disks::DiskDevice>,
     pub disks_selected_device: Option<String>,
@@ -73,15 +73,23 @@ pub struct AppState {
     pub disks_selected_device_read_only: Option<bool>,
     // Extended disk configuration
     pub disks_label: Option<String>,
+    /// Only read by the legacy partitioning service; the storage planner always wipes.
     pub disks_wipe: bool,
     pub disks_align: Option<String>,
     pub disks_partitions: Vec<DiskPartitionSpec>,
     pub btrfs_subvolume_preset: usize, // 0=Flat, 1=Standard, 2=Extended
+    /// Root filesystem of the Best-effort layout; manual mode sets it per partition.
+    pub auto_root_filesystem: crate::core::storage::AutoRootFilesystem,
     /// Cached output of findmnt/swapon for pre-mounted mode (avoid subprocesses every render).
     pub pre_mounted_cache_mount_lines: Vec<String>,
     pub pre_mounted_cache_findmnt_failed: bool,
     pub pre_mounted_cache_swap_devices: Vec<String>,
     pub pre_mounted_cache_instant: Option<std::time::Instant>,
+    /// Existing partitions of the selected disk for the Manual mode info panel, refreshed by
+    /// `maybe_refresh_manual_existing_cache` so rendering does not run lsblk every frame.
+    pub manual_existing_cache_lines: Vec<String>,
+    /// Device and time of the last refresh of `manual_existing_cache_lines`.
+    pub manual_existing_cache_key: Option<(String, std::time::Instant)>,
 
     // Manual Partitioning: create partition popup state
     pub manual_create_units_index: usize, // 0: B, 1: KiB/KB, 2: MiB/MB, 3: GiB/GB
@@ -89,7 +97,7 @@ pub struct AppState {
     pub manual_create_free_end_bytes: u64,
     pub manual_create_selected_size_bytes: u64,
     pub manual_create_focus_units: bool,
-    pub manual_create_kind_index: usize, // 0: BOOT, 1: SWAP, 2: ROOT, 3: OTHER
+    pub manual_create_kind_index: usize, // 0: BOOT, 1: SWAP, 2: ROOT, 3: OTHER, 4: BIOS_BOOT
     pub manual_create_fs_options: Vec<String>,
     pub manual_create_fs_index: usize,
     pub manual_create_mountpoint: String,
@@ -121,12 +129,15 @@ pub struct AppState {
     pub disk_encryption_type_index: usize, // 0: None, 1: LUKS
     pub disk_encryption_password: String,
     pub disk_encryption_password_confirm: String,
-    pub diskenc_reopen_after_info: bool,
+    /// Input popup that Enter on the open Info popup returns to; any other close clears it.
+    pub info_reopen: Option<InfoReopen>,
     pub disk_encryption_selected_partition: Option<String>,
 
     // Swap Partition state
     pub swap_focus_index: usize, // 0: toggle, 1: Continue
     pub swap_enabled: bool,
+    pub detected_ram_mib: u64,
+    pub swap_size_mib: u64,
 
     // Unified Kernel Images state
     pub uki_focus_index: usize, // 0: toggle, 1: Continue
@@ -137,6 +148,12 @@ pub struct AppState {
     pub bootloader_index: usize,       // 0: systemd-boot, 1: grub, 2: efistub, 3: limine
     /// When `Some`, install code treats the host as UEFI or BIOS without probing `/sys/firmware/efi` (tests).
     pub firmware_uefi_override: Option<bool>,
+    /// `lsblk -J -o NAME,PATH,MOUNTPOINTS <disk>` output used instead of running lsblk when
+    /// checking whether the target disk is in use (tests only; `None` runs lsblk).
+    pub target_lsblk_override: Option<String>,
+    /// `findmnt -rn -o SOURCE,TARGET` output used instead of running findmnt in the same check
+    /// (tests only; `None` runs findmnt).
+    pub mnt_findmnt_override: Option<String>,
     /// Secure Boot status detected at startup (or forced in tests via override).
     pub secure_boot_enabled: bool,
     /// True when Secure Boot status was detected confidently.
@@ -163,9 +180,6 @@ pub struct AppState {
     pub network_draft_ip_cidr: String,
     pub network_draft_gateway: String,
     pub network_draft_dns: String,
-    pub network_reopen_after_info_ip: bool,
-    pub network_reopen_after_info_gateway: bool,
-    pub network_reopen_after_info_dns: bool,
 
     // Experience Mode state
     pub experience_focus_index: usize, // 0..=3 items + 4 Continue
@@ -198,7 +212,6 @@ pub struct AppState {
     // Hostname state
     pub hostname_focus_index: usize, // 0 input, 1 Continue
     pub hostname_value: String,
-    pub hostname_reopen_after_info: bool,
 
     // Timezone state
     pub timezone_focus_index: usize, // 0: select, 1: Continue
@@ -213,7 +226,6 @@ pub struct AppState {
     pub root_password: String,
     pub root_password_confirm: String,
     pub root_password_hash: Option<String>,
-    pub rootpass_reopen_after_info: bool,
 
     // User Account state
     pub user_focus_index: usize, // 0: Add user, 1: Continue
@@ -223,9 +235,9 @@ pub struct AppState {
     pub draft_user_password: String,
     pub draft_user_password_confirm: String,
     pub draft_user_is_sudo: bool,
-    pub username_reopen_after_info: bool,
-    pub userpass_reopen_after_info: bool,
-    pub useredit_reopen_after_info: bool,
+    /// Set while Edit user walks through the password and sudo popups: the final step then
+    /// updates this account instead of adding a new one.
+    pub user_edit_index: Option<usize>,
 
     // Configuration screen state
     pub config_focus_index: usize, // 0: Save, 1: Load, 2: Continue
@@ -234,12 +246,13 @@ pub struct AppState {
 
     // Load feedback
     pub last_load_missing_sections: Vec<String>,
+    /// Notes about config values that were accepted but changed on load.
+    pub last_load_warnings: Vec<String>,
 
     // Additional Packages state
     pub addpkgs_focus_index: usize, // 0: Add package, 1: Select groups, 2: Continue
     pub additional_packages: Vec<AdditionalPackage>,
     pub addpkgs_selected_index: usize, // highlighted row in the package list (↑/↓, j/k)
-    pub addpkgs_reopen_after_info: bool,
     // Additional Packages: groups
     pub addpkgs_group_focus: bool, // focus within groups vs main
     pub addpkgs_group_names: Vec<String>,
@@ -255,22 +268,24 @@ pub struct AppState {
     pub processed_sections: BTreeSet<Screen>,
 
     // Install flow temp state
-    pub pending_wipe_confirm: Option<bool>,
+    /// Set by answering Yes in WipeConfirm; consumed by the next `start_install`.
+    pub pending_wipe_confirm: bool,
+    /// Body of the WipeConfirm popup, built when it opens so rendering runs no lsblk.
+    pub wipe_confirm_message: String,
 
     // Live install logging state
     pub install_running: bool,
     pub install_log: Vec<String>,
-    pub install_log_tx: Option<Sender<InstallLogMsg>>,
     pub install_log_rx: Option<Receiver<InstallLogMsg>>,
     // Install progress (for in-TUI progress view)
     pub install_section_titles: Vec<String>,
     pub install_section_done: Vec<bool>,
     pub install_current_section: Option<usize>,
 
-    // Request to exit TUI and run install in stdout mode
-    pub exit_tui_after_install: bool,
-    pub pending_install_sections:
-        Option<Vec<(String, Vec<crate::common::install_cmd::InstallCmd>)>>,
+    /// How the last install run ended; `None` while it runs or before the first run.
+    pub install_outcome: Option<InstallOutcome>,
+    /// Lets the TUI stop the running install step (Ctrl+C, then confirm).
+    pub install_control: Option<std::sync::Arc<crate::common::InstallControl>>,
 
     // Clickable targets in Install decision menu (computed each render)
     pub install_click_targets: Vec<(ratatui::layout::Rect, InstallClickTarget)>,
@@ -395,6 +410,9 @@ impl AppState {
         let mut list_state = ListState::default();
         list_state.select(Some(0));
 
+        let detected_ram = crate::common::utils::detect_ram_mib();
+        let swap_size = crate::common::utils::compute_swap_size_mib(detected_ram);
+
         let mut s = Self {
             install_completed: false,
             reboot_prompt_open: false,
@@ -452,10 +470,13 @@ impl AppState {
             disks_align: Some("1MiB".into()),
             disks_partitions: Vec::new(),
             btrfs_subvolume_preset: 0, // Flat (no subvolumes) by default
+            auto_root_filesystem: crate::core::storage::AutoRootFilesystem::default(),
             pre_mounted_cache_mount_lines: Vec::new(),
             pre_mounted_cache_findmnt_failed: false,
             pre_mounted_cache_swap_devices: Vec::new(),
             pre_mounted_cache_instant: None,
+            manual_existing_cache_lines: Vec::new(),
+            manual_existing_cache_key: None,
 
             manual_create_units_index: 0,
             manual_create_free_start_bytes: 0,
@@ -494,11 +515,13 @@ impl AppState {
             disk_encryption_type_index: 0,
             disk_encryption_password: String::new(),
             disk_encryption_password_confirm: String::new(),
-            diskenc_reopen_after_info: false,
+            info_reopen: None,
             disk_encryption_selected_partition: None,
 
             swap_focus_index: 0,
             swap_enabled: true,
+            detected_ram_mib: detected_ram,
+            swap_size_mib: swap_size,
 
             uki_focus_index: 0,
             uki_enabled: false,
@@ -506,6 +529,8 @@ impl AppState {
             bootloader_focus_index: 0,
             bootloader_index: 0,
             firmware_uefi_override: None,
+            target_lsblk_override: None,
+            mnt_findmnt_override: None,
             secure_boot_enabled: false,
             secure_boot_known: false,
             secure_boot_setup_mode: false,
@@ -529,9 +554,6 @@ impl AppState {
             network_draft_ip_cidr: String::new(),
             network_draft_gateway: String::new(),
             network_draft_dns: String::new(),
-            network_reopen_after_info_ip: false,
-            network_reopen_after_info_gateway: false,
-            network_reopen_after_info_dns: false,
 
             experience_focus_index: 0,
             experience_mode_index: 0,
@@ -571,7 +593,6 @@ impl AppState {
 
             hostname_focus_index: 0,
             hostname_value: "Archlinux".into(),
-            hostname_reopen_after_info: false,
 
             timezone_focus_index: 0,
             timezone_value: "Europe/London".into(),
@@ -583,7 +604,6 @@ impl AppState {
             root_password: String::new(),
             root_password_confirm: String::new(),
             root_password_hash: None,
-            rootpass_reopen_after_info: false,
 
             user_focus_index: 0,
             users: Vec::new(),
@@ -592,20 +612,18 @@ impl AppState {
             draft_user_password: String::new(),
             draft_user_password_confirm: String::new(),
             draft_user_is_sudo: false,
-            username_reopen_after_info: false,
-            userpass_reopen_after_info: false,
-            useredit_reopen_after_info: false,
+            user_edit_index: None,
 
             config_focus_index: 0,
             config_preset_rows: Vec::new(),
             config_popup_rows: Vec::new(),
 
             last_load_missing_sections: Vec::new(),
+            last_load_warnings: Vec::new(),
 
             addpkgs_focus_index: 0,
             additional_packages: Vec::new(),
             addpkgs_selected_index: 0,
-            addpkgs_reopen_after_info: false,
             addpkgs_group_focus: false,
             addpkgs_group_names: vec![
                 "Terminals".into(),
@@ -622,18 +640,18 @@ impl AppState {
 
             processed_sections: BTreeSet::new(),
 
-            pending_wipe_confirm: None,
+            pending_wipe_confirm: false,
+            wipe_confirm_message: String::new(),
 
             install_running: false,
             install_log: Vec::new(),
-            install_log_tx: None,
             install_log_rx: None,
             install_section_titles: Vec::new(),
             install_section_done: Vec::new(),
             install_current_section: None,
 
-            exit_tui_after_install: false,
-            pending_install_sections: None,
+            install_outcome: None,
+            install_control: None,
             install_click_targets: Vec::new(),
             install_focus_index: 0,
 
@@ -763,6 +781,7 @@ impl AppState {
                 // No log line limit: allow install_log to grow as needed
                 self.refresh_install_info_popup_body();
             }
+            InstallLogMsg::Finished(outcome) => self.finish_install(outcome),
             InstallLogMsg::ReplaceLastLine(line) => {
                 if line.is_empty() {
                     return;
@@ -776,6 +795,88 @@ impl AppState {
                 self.refresh_install_info_popup_body();
             }
         }
+    }
+
+    /// Title of the install progress pane.
+    pub fn install_status_title(&self) -> &'static str {
+        match (&self.install_outcome, self.install_running) {
+            (_, true) => " Installation in progress ",
+            (Some(InstallOutcome::Succeeded), _) => " Installation complete ",
+            (Some(InstallOutcome::Failed(_)), _) => " Installation failed ",
+            (Some(InstallOutcome::Cancelled), _) => " Installation cancelled ",
+            (None, false) => " Installation status ",
+        }
+    }
+
+    /// Records the install thread's result and ends the log with what it means for the user.
+    fn finish_install(&mut self, outcome: InstallOutcome) {
+        self.debug_log(&format!("state: install_outcome={outcome:?}"));
+        match &outcome {
+            InstallOutcome::Succeeded if self.dry_run => {
+                self.install_log.push("Dry-run completed.".into());
+            }
+            InstallOutcome::Succeeded => self.install_log.push("Installation completed.".into()),
+            InstallOutcome::Failed(reason) => {
+                self.install_log
+                    .push(format!("Installation failed: {reason}"));
+                self.install_log.push(
+                    "The target is incomplete and may still be mounted at /mnt. \
+                     The full output is in run.log."
+                        .into(),
+                );
+            }
+            InstallOutcome::Cancelled => self.install_log.push(
+                "Installation cancelled. The target is incomplete and may still be mounted \
+                 at /mnt."
+                    .into(),
+            ),
+        }
+        self.install_outcome = Some(outcome);
+        // A stop prompt left open when the install ends has nothing left to stop.
+        if matches!(self.popup_kind, Some(PopupKind::StopInstallConfirm)) {
+            self.close_popup();
+        }
+        self.refresh_install_info_popup_body();
+    }
+
+    /// Ctrl+C while an install runs: the first press asks before stopping it; once a stop
+    /// was requested, another press quits even if the running step ignores the stop.
+    /// Returns true when the TUI should quit.
+    pub fn handle_quit_request(&mut self) -> bool {
+        if !self.install_running {
+            return true;
+        }
+        if self
+            .install_control
+            .as_ref()
+            .is_some_and(|c| c.cancel_requested())
+        {
+            self.debug_log("quit: second Ctrl+C after a stop request, quitting");
+            return true;
+        }
+        self.popup_kind = Some(PopupKind::StopInstallConfirm);
+        self.popup_items = vec!["Stop the installation".into(), "Keep installing".into()];
+        self.popup_visible_indices = vec![0, 1];
+        // Stopping leaves an incomplete target, so the safe answer is preselected.
+        self.popup_selected_visible = 1;
+        self.popup_in_search = false;
+        self.popup_search_query.clear();
+        self.popup_open = true;
+        false
+    }
+
+    /// Stops the running install: the current step gets SIGTERM and no further step starts.
+    pub fn stop_install(&mut self) {
+        let Some(control) = self.install_control.clone() else {
+            return;
+        };
+        if !self.install_running || control.cancel_requested() {
+            return;
+        }
+        self.debug_log("install: stop requested by the user");
+        self.install_log
+            .push("Stopping the installation after the running step ends...".into());
+        control.request_cancel();
     }
 
     pub fn drain_install_logs(&mut self) {
@@ -816,13 +917,15 @@ impl AppState {
             }
         }
         if disconnected {
+            if self.install_outcome.is_none() {
+                self.finish_install(InstallOutcome::Failed(
+                    "the install thread stopped without reporting a result".into(),
+                ));
+            }
             self.install_running = false;
             self.install_log_rx = None;
-            self.install_log_tx = None;
+            self.install_control = None;
             self.debug_log("drain_install_logs: install_running set to false");
-            // Show a message in the TUI log output when channel is disconnected
-            self.install_log
-                .push("[Install process ended: no more output will be received.]".to_string());
         } else {
             self.install_log_rx = Some(rx);
         }

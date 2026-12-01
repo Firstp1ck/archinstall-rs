@@ -4,7 +4,8 @@ version = "0.2.3"
 edition = "2024"
 
 [dependencies]
-ratatui = { version = "0.30.0", default-features = false, features = ["crossterm"] }
+# unstable-rendered-line-info: Paragraph::line_count sizes the Info popup to its wrapped text.
+ratatui = { version = "0.30.0", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 crossterm = "0.29.0"
 serde_json = "1.0.149"
 serde = { version = "1.0.228", features = ["derive"] }

@@ -1,0 +1,117 @@
+# Pre-mounted mode on UEFI with the FAT ESP at /boot and an ordinary ext4 partition mounted at
+# /efi, systemd-boot without UKI, Minimal experience.
+#
+# Covers: follow-up "an OTHER partition mounted at /efi is read as the ESP". Before the fix any
+# mount at /efi counted as the ESP, so this layout was refused as "systemd-boot without UKI at
+# /efi" and the ESP device was taken from /efi. Only a FAT filesystem at /efi is the ESP now.
+#
+# Owner: fix/misc follow-ups. Status: see the README table.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Pre-mounted configuration"
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "systemd-boot"
+
+[system]
+hostname = "vmhdataefi"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+
+[scenario]
+description = "Pre-mounted: FAT ESP at /boot, ext4 data at /efi, systemd-boot without UKI (UEFI)"
+owner = "fix/misc"
+status = "validated"
+firmware = "uefi"
+install_timeout = 2400
+boot_timeout = 240
+
+[credentials]
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+
+[install]
+disk_mode = "premounted"
+target_disk = "/dev/vda"
+pre_install = '''
+parted -s /dev/vda mklabel gpt \
+  mkpart ESP fat32 1MiB 1025MiB set 1 esp on \
+  mkpart data ext4 1025MiB 2049MiB \
+  mkpart root ext4 2049MiB 100%
+udevadm settle
+mkfs.fat -F 32 /dev/vda1
+mkfs.ext4 -F -q /dev/vda2
+mkfs.ext4 -F -q /dev/vda3
+mount /dev/vda3 /mnt
+mount --mkdir /dev/vda1 /mnt/boot
+mount --mkdir /dev/vda2 /mnt/efi
+'''
+
+[[assert]]
+name = "the vfat ESP is mounted at /boot"
+cmd = "findmnt -no TARGET -t vfat"
+equals = "/boot"
+
+[[assert]]
+name = "the ext4 data partition is mounted at /efi"
+cmd = "findmnt -no FSTYPE /efi"
+equals = "ext4"
+
+[[assert]]
+name = "systemd-boot is installed on the ESP at /boot"
+cmd = "bootctl --esp-path=/boot is-installed"
+expect_rc = 0
+
+[[assert]]
+name = "the boot entry loads the kernel from the ESP"
+cmd = "sh -c 'grep -h ^linux /boot/loader/entries/*.conf'"
+contains = "/vmlinuz-linux"
+
+[[assert]]
+name = "no bootloader files were written to /efi"
+cmd = "sh -c 'ls -A /efi | grep -v lost+found | wc -l'"
+equals = "0"

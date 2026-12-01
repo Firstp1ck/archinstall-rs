@@ -53,21 +53,11 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
         if let Some(label) = &app.disks_label {
             left_info.push(Line::from(format!("Label: {label}")));
         }
-        left_info.push(Line::from(format!(
-            "Wipe: {}",
-            if app.disks_wipe { "Yes" } else { "No" }
-        )));
+        left_info.push(Line::from(app.disk_erase_notice()));
         if let Some(align) = &app.disks_align {
             left_info.push(Line::from(format!("Align: {align}")));
         }
-        let has_btrfs_root = app.disks_partitions.iter().any(|p| {
-            p.role
-                .as_deref()
-                .map(|r| r.eq_ignore_ascii_case("ROOT"))
-                .unwrap_or(false)
-                && p.fs.as_deref() == Some("btrfs")
-        });
-        if has_btrfs_root {
+        if app.btrfs_preset_available() {
             let btrfs_preset_label = match app.btrfs_subvolume_preset {
                 1 => "Standard (@, @home, @snapshots)",
                 2 => "Extended (@, @home, @var_log, @snapshots)",
@@ -123,61 +113,21 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
             right_lines.push(line.trim().to_string());
         }
 
-        let mut left_lines: Vec<String> = Vec::new();
-        if let Some(dev) = &app.disks_selected_device
-            && let Ok(output) = std::process::Command::new("lsblk")
-                .args([
-                    "-J",
-                    "-b",
-                    "-o",
-                    "NAME,PATH,TYPE,SIZE,FSTYPE,START,PHY-SEC,LOG-SEC",
-                ])
-                .output()
-            && output.status.success()
-            && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
-            && let Some(blockdevices) = json.get("blockdevices").and_then(|v| v.as_array())
-        {
-            for devnode in blockdevices {
-                let path = devnode.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                if !path.starts_with(dev) {
-                    continue;
+        // Filled by AppState::maybe_refresh_manual_existing_cache; lsblk is too slow per frame.
+        let left_lines: Vec<String> =
+            match (&app.disks_selected_device, &app.manual_existing_cache_key) {
+                (Some(dev), Some((cached, _))) if dev == cached => {
+                    app.manual_existing_cache_lines.clone()
                 }
-                let sector_size = devnode
-                    .get("phy-sec")
-                    .and_then(|v| v.as_u64())
-                    .or_else(|| devnode.get("log-sec").and_then(|v| v.as_u64()))
-                    .unwrap_or(512);
-                if let Some(children) = devnode.get("children").and_then(|v| v.as_array()) {
-                    for ch in children {
-                        let ch_type = ch.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        if ch_type != "part" {
-                            continue;
-                        }
-                        let name = ch.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                        let size_b = ch.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let start_sectors = ch.get("start").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let start_b = start_sectors.saturating_mul(sector_size);
-                        let end_b = start_b.saturating_add(size_b);
-                        let fs = ch.get("fstype").and_then(|v| v.as_str()).unwrap_or("");
-                        left_lines.push(format!(
-                            "{} {} [{}..{}] {}",
-                            name,
-                            crate::app::AppState::human_bytes(size_b),
-                            start_b,
-                            end_b,
-                            fs
-                        ));
-                    }
-                }
-            }
-        }
+                _ => Vec::new(),
+            };
 
         let right_block = Block::default().borders(Borders::ALL).title(" Partitions ");
         frame.render_widget(right_block.clone(), cols[1]);
         let right_inner = right_block.inner(cols[1]);
         let mut combined: Vec<String> = Vec::new();
         if !left_lines.is_empty() {
-            combined.push("Existing:".into());
+            combined.push("Existing (will be deleted):".into());
             combined.extend(left_lines.into_iter().map(|s| format!("- {s}")));
         }
         if !right_lines.is_empty() {
@@ -212,29 +162,30 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
         if let Some(dev) = &app.disks_selected_device {
             info_lines.push(Line::from(format!("Selected drive: {dev}")));
         }
+        info_lines.push(Line::from(app.disk_erase_notice()));
         info_lines.push(Line::from("Planned layout:"));
+        let swap_gib = app.swap_size_mib as f64 / 1024.0;
+        let root_fs = app.auto_root_filesystem.name();
+        let enc = if app.disk_encryption_type_index == 1 {
+            " (LUKS)"
+        } else {
+            ""
+        };
         if app.is_uefi() {
             info_lines.push(Line::from("- gpt: 1024MiB EFI (FAT, ESP) -> /boot"));
             if app.swap_enabled {
-                info_lines.push(Line::from("- swap: 4GiB"));
+                info_lines.push(Line::from(format!("- swap: {swap_gib:.2}GiB")));
             }
-            let enc = if app.disk_encryption_type_index == 1 {
-                " (LUKS)"
-            } else {
-                ""
-            };
-            info_lines.push(Line::from(format!("- root: btrfs{enc} (rest)")));
+            info_lines.push(Line::from(format!("- root: {root_fs}{enc} (rest)")));
         } else {
             info_lines.push(Line::from("- gpt: 1MiB bios_boot [bios_grub]"));
-            if app.swap_enabled {
-                info_lines.push(Line::from("- swap: 4GiB"));
+            if bl == "Limine" {
+                info_lines.push(Line::from("- boot: 1024MiB FAT32 -> /boot"));
             }
-            let enc = if app.disk_encryption_type_index == 1 {
-                " (LUKS)"
-            } else {
-                ""
-            };
-            info_lines.push(Line::from(format!("- root: btrfs{enc} (rest)")));
+            if app.swap_enabled {
+                info_lines.push(Line::from(format!("- swap: {swap_gib:.2}GiB")));
+            }
+            info_lines.push(Line::from(format!("- root: {root_fs}{enc} (rest)")));
             if bl != "GRUB" && bl != "Limine" {
                 info_lines.push(Line::from(
                     "Warning: Selected bootloader requires UEFI; choose GRUB or Limine for BIOS.",
@@ -242,14 +193,16 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
             }
         }
 
-        let btrfs_preset_label = match app.btrfs_subvolume_preset {
-            1 => "Standard (@, @home, @snapshots)",
-            2 => "Extended (@, @home, @var_log, @snapshots)",
-            _ => "Flat (no subvolumes)",
-        };
-        info_lines.push(Line::from(format!(
-            "Btrfs subvolumes: {btrfs_preset_label}"
-        )));
+        if app.btrfs_preset_available() {
+            let btrfs_preset_label = match app.btrfs_subvolume_preset {
+                1 => "Standard (@, @home, @snapshots)",
+                2 => "Extended (@, @home, @var_log, @snapshots)",
+                _ => "Flat (no subvolumes)",
+            };
+            info_lines.push(Line::from(format!(
+                "Btrfs subvolumes: {btrfs_preset_label}"
+            )));
+        }
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -294,6 +247,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
         info_lines.push(Line::from(
             "Filesystems should be mounted at /mnt before proceeding.",
         ));
+        info_lines.push(Line::from(app.disk_erase_notice()));
         info_lines.push(Line::from(""));
 
         // Pre-mounted mount/swap data (refreshed in AppState, not here — see refresh_pre_mounted_probe_cache)

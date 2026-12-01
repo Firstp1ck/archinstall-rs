@@ -10,12 +10,13 @@
 - **Packages and mirrors**: Mirror selection, optional repositories, extra packages
 - **Users**: User creation, sudo, password handling
 - **Bootloaders**: systemd-boot and GRUB (and room for more over time)
-- **Audio**: Subsystem selection (e.g. PipeWire, PulseAudio, ALSA-only, none)
+- **Audio**: PipeWire, PulseAudio, or no audio server (kernel ALSA only)
 - **Networking**: Target network configuration modes
 - **Kernels**: Multiple kernel packages selectable in the UI
 - **Swap**: Optional swap setup
 - **Theme**: Catppuccin Mocha palette across the TUI
 - **Truecolor**: Best results with `TERM=xterm-256color` and `COLORTERM=truecolor`
 - **Copy ISO network**: Replicates the live ISO network stack on the installed system where selected
-- **Desktop NM guard**: For KDE Plasma and GNOME, prompts to use NetworkManager when appropriate
+- **Experience modes**: Desktop, Minimal, Server and Xorg; only the active mode decides experience packages and enabled services (display manager, `sshd`), while other modes' selections are kept for switching back
+- **Desktop NM guard**: For KDE Plasma and GNOME in Desktop mode, prompts to use NetworkManager when appropriate
 - **`boot.sh`**: Optional minimal GUI bootstrap (cage + foot) with logging

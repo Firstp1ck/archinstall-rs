@@ -33,7 +33,7 @@ Logs go to the path printed at startup.
 | `←/→` or `h/l` | Change value/selection in the active control |
 | `Enter` | Select / confirm / run |
 | `Esc` or `q` | Close popup or return focus to menu (does not quit the app) |
-| `Ctrl+C` | Quit |
+| `Ctrl+C` | Quit. During an install it first asks whether to stop it; a stop ends the running step and leaves an incomplete target. Once a stop was requested, `Ctrl+C` quits. |
 | `Tab` / `Shift+Tab` | Next / previous field (Locales screen) |
 | `:` | Open command line (Locales screen) |
 
@@ -83,15 +83,40 @@ Logs go to the path printed at startup.
 
 1. **Locales** — Keyboard layout, language, encoding.
 2. **Mirrors & repositories** — Regions, optional repos (e.g. multilib), custom mirrors/repos.
-3. **Disks** — Automatic best-effort layout with btrfs subvolume presets (flat / standard / extended) when btrfs is root; pre-mounted mode if targets are already under `/mnt` (`findmnt`); manual selection and filesystem options.
+3. **Disks** — Automatic best-effort layout (ESP or BIOS boot partition, a FAT `/boot` for Limine on BIOS, optional swap, root on the rest of the disk, optional LUKS) with a btrfs (default), ext4 or xfs root, chosen on the "Root Filesystem" row; in every mode the installed system gets the check and repair tools of each filesystem it mounts (`btrfs-progs`, `e2fsprogs`, `xfsprogs`, `f2fs-tools`, `dosfstools`, `exfatprogs`); btrfs subvolume presets (flat / standard / extended) when btrfs is root (with a standard or extended preset, or a pre-mounted root on a subvolume, systemd-boot, Limine, EFISTUB and the UKI `/etc/kernel/cmdline` get `rootflags=subvol=<root subvolume>`; GRUB's `grub-mkconfig` adds it itself; the default subvolume is not changed; a pre-mounted root subvolume name may only use letters, digits and `@ . _ / -`, for every bootloader); pre-mounted mode if targets are already under `/mnt` (`findmnt`); manual selection and filesystem options. Automatic and manual modes both erase the **entire** selected disk: the manual editor lists existing partitions only as "will be deleted" rows, and free space covers the whole disk minus the partitions you create (the first and last MiB stay free for the partition tables, and partitions start on MiB boundaries). Partition types: BOOT (the EFI system partition, FAT), SWAP, ROOT (btrfs, ext2/3/4, f2fs or xfs), OTHER and BIOS_BOOT (1 MiB, no filesystem; GRUB and Limine on a BIOS machine with a GPT disk need one, and the installer refuses those combinations without it). A UEFI machine needs a BOOT partition. Limine on a BIOS machine reads its files and the kernels only from FAT, so the automatic layout adds a 1 GiB FAT32 `/boot` partition after the BIOS boot partition (which `limine bios-install` needs on GPT), and other layouts without a FAT `/boot` are refused. On an msdos label (`[disks] label = "msdos"` in a configuration) every partition is created as a primary partition, so a layout may have at most four, and there is no BIOS boot partition: GRUB and Limine use the gap after the MBR. Keeping or reusing partitions is not supported; mount existing filesystems under `/mnt` and use pre-mounted mode instead. Starting the install in automatic or manual mode asks for confirmation (preselected: No) before anything is written.
 4. **Disk encryption** — Experimental LUKS on supported automatic layouts; passwords; per-layout options.
 5. **Swap** — Enable/disable, sizing, custom swap.
-6. **Bootloader** — systemd-boot (UEFI only; blocked on legacy BIOS); GRUB (UEFI/BIOS); EFISTUB (UEFI only — direct firmware boot of kernel or UKI); Limine (UEFI/BIOS, `limine.conf` + EFI or BIOS install).
+6. **Bootloader** — systemd-boot (UEFI only; on legacy BIOS Install switches to GRUB); GRUB (UEFI/BIOS); EFISTUB (UEFI only, switched to GRUB on BIOS — direct firmware boot of kernel or UKI); Limine (UEFI/BIOS, `limine.conf` + EFI or BIOS install; on BIOS `/boot` must be a FAT partition). See [Supported boot layouts](#supported-boot-layouts) for where the ESP may be mounted.
 7. **Unified kernel images** — Toggle UKI when not using GRUB: adds `systemd-ukify`, adjusts mkinitcpio `linux.preset`, writes `/etc/kernel/cmdline`, and switches bootloader entries to `/EFI/Linux/arch-linux.efi` (see [STATUS.md](STATUS.md)).
 8. **System** — Hostname, root password, users, sudo.
-9. **Experience mode** — Desktop environment, display manager, base package sets.
-10. **Audio** — PulseAudio, PipeWire, ALSA-only, or none.
+9. **Experience mode** — Desktop, Minimal, Server or Xorg. Only the active mode's selections are installed and enabled:
+   - **Desktop**: desktop environments and their packages (an environment whose package list was never opened, or that a config names without `desktop_env_packages`, gets the list's defaults), the display (login) manager (installed and enabled), polkit for Hyprland/Sway, graphics drivers.
+   - **Minimal**: no experience packages, no display manager, no graphics drivers.
+   - **Server**: server types and their packages (for example `sshd` installs `openssh` and enables `sshd`), graphics drivers if selected.
+   - **Xorg**: Xorg types and their packages, graphics drivers; no display manager.
+
+   Selections made in another mode are kept, so switching back restores them, and they are still saved to the config file, but they have no effect on the install. Choosing Minimal clears the desktop, display-manager and graphics-driver selections after confirmation. Packages added under **Additional packages** are installed in every mode.
+10. **Audio** — PipeWire, PulseAudio, or no audio server. With no audio server, programs use the kernel's ALSA drivers directly; no ALSA utilities are installed.
 11. **Kernels** — e.g. `linux`, `linux-lts`, `linux-hardened`, `linux-zen`.
 12. **Network** — NetworkManager; copy ISO network; manual options. KDE/GNOME paths may prompt for NetworkManager.
-13. **Additional packages** — Extra packages and AUR helper options where applicable.
+13. **Additional packages** — Extra packages from the official and enabled optional repositories. Selecting AUR under Mirrors & Repositories installs only the helper (yay or paru); install AUR packages with it after the first boot.
 14. **Timezone & time sync** — Timezone and NTP-style sync options.
+
+## Supported boot layouts
+
+Automatic mode and the manual editor always mount the ESP (the manual BOOT partition) at `/boot`. Only pre-mounted mode can have it at `/efi`. Kernels and initramfs images are installed to `/boot`: on the ESP when it is mounted there, on the root filesystem when the ESP is at `/efi`. For systemd-boot and Limine the installer sets up no XBOOTLDR partition and no hook that copies kernels to the ESP; EFISTUB without UKI copies them with its own pacman hook, but only to an ESP at `/boot`. The Disks screen notes when the layout conflicts with the current Bootloader/UKI selection (those screens come later, so it does not block there); Install refuses the combination before anything is written.
+
+| Bootloader | Firmware | UKI | ESP at `/boot` | ESP at `/efi` |
+| --- | --- | --- | --- | --- |
+| systemd-boot | UEFI | off | supported | refused: entries would name kernels that are not on the ESP |
+| systemd-boot | UEFI | on | supported | supported |
+| GRUB | UEFI | (not used) | supported | supported: `grub-install --efi-directory=/efi --boot-directory=/boot`, config in `/boot/grub/grub.cfg` |
+| GRUB | BIOS | (not used) | supported | supported: config in `/boot/grub/grub.cfg` |
+| EFISTUB | UEFI | off | supported | refused: the firmware loads the kernel from the ESP |
+| EFISTUB | UEFI | on | supported | supported |
+| Limine | UEFI | off | supported | refused: `boot():` paths point at the ESP |
+| Limine | UEFI | on | supported | supported |
+| Limine | BIOS | off | supported when `/boot` is a FAT partition (plus a BIOS_BOOT partition on GPT); refused otherwise (Limine's BIOS stage reads only FAT), which includes the best-effort layout, whose `/boot` is on the root | refused: `boot():` paths point at the `/efi` partition; mount it at `/boot` or choose GRUB |
+| Limine | BIOS | on | refused: Limine cannot boot UKIs (EFI executables) from BIOS | refused |
+
+On BIOS firmware, systemd-boot and EFISTUB are not available: Install switches them to GRUB. Limine's UKI entries use the EFI protocol, so Install refuses UKI with Limine on BIOS. Secure Boot with EFISTUB requires UKI.

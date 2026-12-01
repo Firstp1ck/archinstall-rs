@@ -1,0 +1,106 @@
+# GRUB on BIOS with Best-effort partitioning on an msdos (MBR) label.
+#
+# parted's msdos mkpart takes a partition type (primary/logical/extended) where the GPT
+# path passes a name, and msdos has no bios_grub flag: the layout's `mkpart biosboot`,
+# `mkpart swap` and `mkpart root` all failed after `mklabel msdos` had erased the disk.
+# GRUB on msdos embeds its core image in the gap after the MBR, so the layout has no BIOS
+# boot partition there.
+#
+# Owner: fix/misc follow-ups. Status: see the README table.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Best-effort partition layout"
+btrfs_subvolume_preset = "standard"
+label = "msdos"
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = true
+
+[bootloader]
+kind = "grub"
+
+[system]
+hostname = "vmhmsdosgrub"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+description = "BIOS, Best-effort layout on an msdos label, swap + btrfs root, GRUB"
+owner = "fix/misc"
+status = "validated"
+firmware = "bios"
+install_timeout = 2400
+boot_timeout = 240
+
+[credentials]
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+
+[install]
+disk_mode = "auto"
+target_disk = "/dev/vda"
+
+[[assert]]
+name = "the disk has an msdos label"
+cmd = "lsblk -dno PTTYPE /dev/vda"
+equals = "dos"
+
+[[assert]]
+name = "two primary partitions: swap then btrfs root, no BIOS boot partition"
+cmd = "lsblk -nro NAME,PARTTYPE,FSTYPE /dev/vda"
+equals = "vda  \nvda1 0x82 swap\nvda2 0x83 btrfs"
+
+[[assert]]
+name = "swap partition is active"
+cmd = "swapon --show=NAME --noheadings"
+equals = "/dev/vda1"
+
+[[assert]]
+name = "GRUB loaded the kernel"
+cmd = "grep -o 'BOOT_IMAGE=[^ ]*' /proc/cmdline"
+equals = "BOOT_IMAGE=/@/boot/vmlinuz-linux"
+
+[[assert]]
+name = "hostname from config"
+cmd = "cat /etc/hostname"
+equals = "vmhmsdosgrub"

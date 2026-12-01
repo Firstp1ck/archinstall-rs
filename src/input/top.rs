@@ -12,13 +12,21 @@ use crate::app::{AppState, Focus, Screen};
 pub fn handle_event(app: &mut AppState, ev: Event) -> bool {
     match ev {
         Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
-            // Quit only with Ctrl-C; ESC never quits
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return true,
+            // Quit only with Ctrl-C; ESC never quits. A running install is stopped first.
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return app.handle_quit_request();
+            }
+            // Popups and the command line route their own keys first: `q` is text there
+            // (a password, a URL, the `:wq` command), and only Esc closes them.
+            _ if app.popup_open => {
+                return handle_popup_keys(app, key.code);
+            }
+            _ if app.cmdline_open => {
+                app.debug_log("handle_event: cmdline_open branch");
+                return handle_cmdline_keys(app, key.code);
+            }
             KeyCode::Esc | KeyCode::Char('q') => {
-                if app.popup_open {
-                    app.debug_log("handle_event: ESC/q in popup -> close_popup");
-                    app.close_popup();
-                } else if app.focus == Focus::Content {
+                if app.focus == Focus::Content {
                     if app.current_screen() == Screen::Locales {
                         app.discard_locales_edit();
                     }
@@ -26,16 +34,6 @@ pub fn handle_event(app: &mut AppState, ev: Event) -> bool {
                     app.focus = Focus::Menu;
                 }
                 return false;
-            }
-            // When popup is open, handle popup keys only
-            _ if app.popup_open => {
-                // noisy: removed per-key debug log "handle_event: popup_open branch"
-                return handle_popup_keys(app, key.code);
-            }
-            // When command line is open, handle only command keys
-            _ if app.cmdline_open => {
-                app.debug_log("handle_event: cmdline_open branch");
-                return handle_cmdline_keys(app, key.code);
             }
             // Vim motions for menu and decision navigation
             KeyCode::Up => {
@@ -122,12 +120,10 @@ pub fn handle_event(app: &mut AppState, ev: Event) -> bool {
                 }
             }
             // Open command line (Locales)
-            KeyCode::Char(':') => {
-                if app.focus == Focus::Content {
-                    app.debug_log("handle_event: entering cmdline");
-                    app.cmdline_open = true;
-                    app.cmdline_buffer.clear();
-                }
+            KeyCode::Char(':') if app.focus == Focus::Content => {
+                app.debug_log("handle_event: entering cmdline");
+                app.cmdline_open = true;
+                app.cmdline_buffer.clear();
             }
             _ => {}
         },
@@ -180,4 +176,88 @@ pub fn handle_event(app: &mut AppState, ev: Event) -> bool {
         _ => {}
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::types::PopupKind;
+    use crossterm::event::KeyEvent;
+
+    fn press(app: &mut AppState, code: KeyCode) {
+        handle_event(app, Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    fn type_str(app: &mut AppState, text: &str) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+    }
+
+    fn text_popup(kind: PopupKind) -> AppState {
+        let mut app = AppState::new(true);
+        app.popup_open = true;
+        app.popup_kind = Some(kind);
+        app.custom_input_buffer.clear();
+        app
+    }
+
+    #[test]
+    fn text_fields_keep_q_slash_and_space() {
+        for (kind, text) in [
+            (PopupKind::NetworkIP, "10.0.0.2/24"),
+            (
+                PopupKind::MirrorsCustomServerInput,
+                "https://quick.example/$repo/os/$arch",
+            ),
+            (PopupKind::RootPassword, "a q/b"),
+            (PopupKind::AdditionalPackageInput, "qemu-full"),
+        ] {
+            let mut app = text_popup(kind);
+            type_str(&mut app, text);
+            assert!(app.popup_open, "{kind:?} closed while typing {text:?}");
+            assert!(!app.popup_in_search, "{kind:?} entered search");
+            assert_eq!(app.custom_input_buffer, text, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn q_and_escape_still_close_list_popups() {
+        let mut app = AppState::new(true);
+        app.open_kernels_popup();
+        assert!(app.popup_open);
+        press(&mut app, KeyCode::Char('q'));
+        assert!(!app.popup_open);
+        let mut app = text_popup(PopupKind::HostnameInput);
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.popup_open);
+    }
+
+    #[test]
+    fn search_takes_q_as_a_query_character() {
+        let mut app = AppState::new(true);
+        app.open_kernels_popup();
+        type_str(&mut app, "/q");
+        assert!(app.popup_open);
+        assert!(app.popup_in_search);
+        assert_eq!(app.popup_search_query, "q");
+    }
+
+    #[test]
+    fn command_line_accepts_q_and_wq() {
+        let mut app = AppState::new(true);
+        app.focus = Focus::Content;
+        type_str(&mut app, ":q");
+        assert!(app.cmdline_open);
+        assert_eq!(app.cmdline_buffer, "q");
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.cmdline_open);
+        assert_eq!(app.focus, Focus::Menu);
+
+        app.focus = Focus::Content;
+        type_str(&mut app, ":wq");
+        assert_eq!(app.cmdline_buffer, "wq");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.focus, Focus::Menu);
+    }
 }

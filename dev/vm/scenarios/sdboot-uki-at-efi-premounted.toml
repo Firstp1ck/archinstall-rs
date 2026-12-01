@@ -1,0 +1,113 @@
+# Pre-mounted mode on UEFI with the ESP mounted at /efi, ext4 root, systemd-boot with unified
+# kernel images, Minimal experience. The UKI lives on the ESP, so this layout stays supported
+# while non-UKI systemd-boot at /efi is refused.
+#
+# Covers: F04 optional check -- the /efi refusal does not block systemd-boot + UKI.
+#
+# Owner: F04. Status: validated with F04 (boots through systemd-stub, UKI on the ESP at /efi).
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Pre-mounted configuration"
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "systemd-boot"
+
+[system]
+hostname = "vmhukiefi"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = true
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+description = "Pre-mounted ext4 root, ESP at /efi, systemd-boot + UKI (UEFI)"
+owner = "F04"
+status = "validated"
+firmware = "uefi"
+install_timeout = 2400
+boot_timeout = 240
+
+[credentials]
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+
+[install]
+disk_mode = "premounted"
+target_disk = "/dev/vda"
+pre_install = '''
+parted -s /dev/vda mklabel gpt \
+  mkpart ESP fat32 1MiB 1025MiB set 1 esp on \
+  mkpart root ext4 1025MiB 100%
+udevadm settle
+mkfs.fat -F 32 /dev/vda1
+mkfs.ext4 -F -q /dev/vda2
+mount /dev/vda2 /mnt
+mount --mkdir /dev/vda1 /mnt/efi
+'''
+
+[[assert]]
+name = "root filesystem is ext4"
+cmd = "findmnt -no FSTYPE /"
+equals = "ext4"
+
+[[assert]]
+name = "the vfat ESP is mounted at /efi"
+cmd = "findmnt -no TARGET -t vfat"
+equals = "/efi"
+
+[[assert]]
+# systemd-stub sets StubInfo only when it started this boot.
+name = "this boot went through systemd-stub (a UKI)"
+cmd = "test -e /sys/firmware/efi/efivars/StubInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+expect_rc = 0
+
+[[assert]]
+name = "the UKI is on the ESP at /efi"
+cmd = "test -s /efi/EFI/Linux/arch-linux.efi"
+expect_rc = 0
+
+[[assert]]
+name = "systemd-boot is installed"
+cmd = "bootctl is-installed"
+expect_rc = 0

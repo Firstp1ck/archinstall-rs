@@ -38,27 +38,7 @@ pub fn draw(frame: &mut Frame, app: &mut AppState, popup_rect: Rect, title_text:
         .constraints([Constraint::Min(1), Constraint::Length(2)])
         .split(inner);
 
-    let mut lines: Vec<Line> = Vec::new();
-    for raw_line in body.split('\n') {
-        if raw_line.is_empty() {
-            lines.push(Line::from(""));
-            continue;
-        }
-
-        let style = if raw_line.starts_with("Note:") {
-            Style::default().fg(t.warning)
-        } else if raw_line.starts_with("Missing") {
-            Style::default().fg(t.warning).add_modifier(Modifier::BOLD)
-        } else if raw_line.starts_with("  - ") {
-            Style::default().fg(t.subtext)
-        } else {
-            Style::default().fg(t.text)
-        };
-
-        lines.push(Line::from(Span::styled(raw_line.to_string(), style)));
-    }
-
-    let content = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let content = body_paragraph(&body);
     frame.render_widget(content, body_chunks[0]);
 
     let hint = Line::from(vec![
@@ -80,4 +60,26 @@ pub fn draw(frame: &mut Frame, app: &mut AppState, popup_rect: Rect, title_text:
     ]);
     let hint_para = Paragraph::new(vec![Line::from(""), hint]);
     frame.render_widget(hint_para, body_chunks[1]);
+}
+
+/// The Info popup's message as a wrapping paragraph. The popup is sized from this paragraph's
+/// wrapped line count, so drawing and sizing must use the same one.
+pub(super) fn body_paragraph(body: &str) -> Paragraph<'static> {
+    let t = crate::render::theme::catppuccin_mocha();
+    let lines: Vec<Line> = body
+        .split('\n')
+        .map(|raw_line| {
+            let style = if raw_line.starts_with("Note:") {
+                Style::default().fg(t.warning)
+            } else if raw_line.starts_with("Missing") {
+                Style::default().fg(t.warning).add_modifier(Modifier::BOLD)
+            } else if raw_line.starts_with("  - ") {
+                Style::default().fg(t.subtext)
+            } else {
+                Style::default().fg(t.text)
+            };
+            Line::from(Span::styled(raw_line.to_string(), style))
+        })
+        .collect();
+    Paragraph::new(lines).wrap(Wrap { trim: false })
 }
