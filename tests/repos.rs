@@ -323,6 +323,7 @@ fn every_host_package_command_uses_the_effective_configuration() {
         plan[pacstrap + 1..],
         [
             "install -m 0644 /run/archinstall-rs/pacman.conf /mnt/etc/pacman.conf".to_string(),
+            "install -m 0644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist".to_string(),
             format!(
                 "pacman-key --export {FPR} | arch-chroot /mnt pacman-key --add - && arch-chroot /mnt pacman-key --lsign-key {FPR}"
             ),

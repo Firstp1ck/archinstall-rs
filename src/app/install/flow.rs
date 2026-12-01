@@ -889,8 +889,8 @@ impl AppState {
         let has_regions = !country_args.is_empty();
         let has_custom_servers = !self.mirrors_custom_servers.is_empty();
 
-        // The live system's mirrorlist is built first, because pacstrap downloads with it;
-        // the target gets a copy. Custom servers come first, then the region mirrors.
+        // The live system's mirrorlist is built first, because pacstrap downloads with it.
+        // Custom servers come first, then the region mirrors.
         if has_custom_servers {
             let lines = self
                 .mirrors_custom_servers
@@ -916,8 +916,9 @@ impl AppState {
                 cmds.push(format!("{reflector_cmd} --save /etc/pacman.d/mirrorlist"));
             }
         }
-        // With neither, the ISO's own mirrorlist is used as it is.
-        cmds.push("install -Dm644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist".into());
+        // With neither, the ISO's own mirrorlist is used as it is. The target gets its copy
+        // after pacstrap (see build_pacstrap_plan); writing it here, before pacman-mirrorlist
+        // is installed, left pacman's version as mirrorlist.pacnew.
 
         cmds
     }
@@ -1776,7 +1777,7 @@ mod tests {
     }
 
     #[test]
-    fn the_target_mirrorlist_is_written_after_mounting() {
+    fn the_target_mirrorlist_is_written_after_pacstrap() {
         let mut state = ready_auto_state();
         state
             .mirrors_custom_servers
@@ -1799,12 +1800,26 @@ mod tests {
                     .to_string()
             })
             .collect();
-        let target_writes: Vec<&String> = mirrors.iter().filter(|c| c.contains("/mnt/")).collect();
-        assert_eq!(
-            target_writes,
-            ["install -Dm644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist"],
-            "{mirrors:#?}"
+        assert!(
+            !mirrors.iter().any(|c| c.contains("/mnt/")),
+            "the target is written after pacstrap, or pacman leaves a .pacnew: {mirrors:#?}"
         );
+        let packages: Vec<String> = sections[position("System package installations")]
+            .1
+            .iter()
+            .filter_map(|c| c.as_shell().map(str::to_string))
+            .collect();
+        let pacstrap = packages
+            .iter()
+            .position(|c| c.contains("pacstrap "))
+            .expect("pacstrap step");
+        let copy = packages
+            .iter()
+            .position(|c| {
+                c == "install -m 0644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist"
+            })
+            .unwrap_or_else(|| panic!("no mirrorlist copy: {packages:#?}"));
+        assert!(pacstrap < copy, "{packages:#?}");
         assert!(
             mirrors[1].starts_with(
                 "printf '%s\\n' 'Server = https://mirror.example/it'\\''s/$repo/os/$arch' > "

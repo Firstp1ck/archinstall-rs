@@ -233,9 +233,10 @@ impl SystemService {
             cmds.push(format!("{pacstrap} || ({refresh} && {pacstrap} )"));
         }
 
-        // The target gets the same repositories the install used. Replacing pacman's own copy
-        // after pacstrap leaves no .pacnew behind.
+        // The target gets the same repositories and mirrors the install used. Replacing
+        // pacman's own copies after pacstrap leaves no .pacnew behind.
         cmds.push(format!("install -m 0644 {conf} /mnt/etc/pacman.conf"));
+        cmds.push("install -m 0644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist".into());
         // pacstrap -K gave the target a fresh keyring; it gets the keys from the live keyring,
         // which the pre-install step already fetched, instead of a second keyserver fetch.
         for fpr in signed_repo_keys(state) {
