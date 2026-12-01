@@ -182,3 +182,17 @@ different disks installs stage 1 to the root's disk (Neon item 21). Recorded as 
 | 19 | VM: manual encrypted root (+ encrypted data volume) boots | VM |
 | 20 | VM: pre-mounted btrfs-on-LUKS root boots (UEFI); BIOS GRUB with /boot inside it boots (cryptodisk with `[/@]` source) | VM |
 | 21 | E1-E20 each have a test or VM check | tests |
+
+## Built so far (orchestrator keeps this current)
+
+- **B (F18, F19)** merged at `c436fe5` (worker `25e3724`, `1d7c135`; fixes `84d9bda`, `7d45deb`,
+  `18d6794`, `c436fe5`). `AppState::uki_offered()` (UEFI and not GRUB) and `uki_applies()` (plus
+  the flag) in `src/app/unified_kernel_images.rs` are the only UKI decision; `uki_requested` is
+  gone. `SecureBootState` (`Enforced`, `Disabled`, `SetupMode`, `Unknown`) in `core/types.rs`;
+  `secure_boot_override: Option<SecureBootState>`; detection goes through the `FirmwareProbe`
+  trait in `src/app/secure_boot.rs` (tests install `secure_boot::fake`; a test that would probe
+  the host panics). The gate re-detects and refuses `Enforced` before anything else, including
+  the NetworkManager switch offer. The install review counts rendered (wrapped) lines for click
+  targets. Tests: `src/app/install/boot_rules_tests.rs`. Reviews: Astra round 1 (1 minor), Neon
+  diff (11 accepted, audit-mode item rejected: UEFI sets SecureBoot=0 in Audit Mode), Astra
+  round 2 (all resolved after `c436fe5`).
