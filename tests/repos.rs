@@ -205,7 +205,7 @@ fn only_the_header_and_its_sources_are_uncommented() {
 #[test]
 fn missing_or_misplaced_sections_are_added_in_the_right_place() {
     // A live system without the commented templates, with core-testing after core and an
-    // extra unofficial repository first.
+    // extra unofficial repository first (disabled: see the EndeavourOS test).
     let base = "[options]\nArchitecture = auto\n\n[vendor]\nServer = https://vendor.example/$arch\n\n\
                 [core]\nInclude = /etc/pacman.d/mirrorlist\n\n[core-testing]\nInclude = /etc/pacman.d/mirrorlist\n\n\
                 [extra]\nInclude = /etc/pacman.d/mirrorlist\n";
@@ -218,7 +218,6 @@ fn missing_or_misplaced_sections_are_added_in_the_right_place() {
     assert_eq!(
         pacman_conf(&conf).repos,
         [
-            "vendor",
             "core-testing",
             "core",
             "extra-testing",
@@ -230,11 +229,170 @@ fn missing_or_misplaced_sections_are_added_in_the_right_place() {
         "{conf}"
     );
     let conf = effective(base, false, false, &[]);
+    assert_eq!(pacman_conf(&conf).repos, ["core", "extra"], "{conf}");
+    assert!(conf.contains("#[vendor]\n#Server = https://vendor.example/$arch"));
+}
+
+/// An EndeavourOS live system: its repository lives in an `Include` file the installed system
+/// does not have.
+fn endeavouros_conf() -> String {
+    ARCH_PACMAN_CONF.replace(
+        "[core]\n",
+        "[endeavouros]\nSigLevel = PackageRequired\nInclude = /etc/pacman.d/endeavouros-mirrorlist\n\n[core]\n",
+    )
+}
+
+#[test]
+fn foreign_live_repositories_are_disabled_for_install_and_target() {
+    let base = endeavouros_conf();
+    assert!(repos::section_names(&base).contains(&"endeavouros".to_string()));
+    // pacman-conf refuses the file while the section is active (its Include does not exist in
+    // the test), so parsing it at all shows the section is gone.
+    let conf = effective(&base, true, false, &[]);
     assert_eq!(
         pacman_conf(&conf).repos,
-        ["vendor", "core", "extra"],
+        ["core", "extra", "multilib"],
         "{conf}"
     );
+    assert!(
+        conf.contains(
+            "#[endeavouros]\n#SigLevel = PackageRequired\n#Include = /etc/pacman.d/endeavouros-mirrorlist"
+        ),
+        "{conf}"
+    );
+    // The stock file has none.
+    assert!(repos::disabled_live_sections(ARCH_PACMAN_CONF).is_empty());
+}
+
+#[test]
+fn the_mirrors_screen_names_the_disabled_live_repositories() {
+    let mut app = on_mirrors_screen();
+    let mut host = fake_pacman_host();
+    host.pacman_conf = endeavouros_conf();
+    app.pacman_host_override = Some(host);
+    assert_eq!(app.disabled_live_sections(), ["endeavouros"]);
+    let text = screen(&mut app);
+    assert!(text.contains("Disabled live repositories"), "{text}");
+    assert!(text.contains("endeavouros"), "{text}");
+
+    // Added back as a custom repository, it is no longer reported as disabled.
+    app.custom_repos
+        .push(custom("endeavouros", RepoSignature::Never, None));
+    assert!(
+        app.repository_errors().is_empty(),
+        "{:?}",
+        app.repository_errors()
+    );
+    assert!(app.disabled_live_sections().is_empty());
+    assert!(!screen(&mut app).contains("Disabled live repositories"));
+
+    app.pacman_host_override = Some(fake_pacman_host());
+    assert!(!screen(&mut app).contains("Disabled live repositories"));
+}
+
+#[test]
+fn header_like_prose_in_options_does_not_split_options() {
+    let base = ARCH_PACMAN_CONF.replace(
+        "[options]\n",
+        "[options]\n# Steam and Wine need 32-bit libraries from\n# [multilib]\n",
+    );
+    let conf = effective(&base, true, false, &[]);
+    let parsed = pacman_conf(&conf);
+    assert_eq!(parsed.repos, ["core", "extra", "multilib"], "{conf}");
+    assert!(conf.contains("# [multilib]\n"), "{conf}");
+    // HoldPkg is an [options] directive below the prose; it still belongs to [options].
+    assert_eq!(parsed.run(&["HoldPkg"]).trim(), "pacman\nglibc", "{conf}");
+}
+
+#[test]
+fn doubly_commented_directives_stay_disabled_for_pacman() {
+    let base = ARCH_PACMAN_CONF.replace(
+        "#[multilib]\n#Include = /etc/pacman.d/mirrorlist\n",
+        "#[multilib]\n##Server = https://retired.example/$repo/os/$arch\n#Include = /etc/pacman.d/mirrorlist\n",
+    );
+    let conf = effective(&base, true, false, &[]);
+    let servers = pacman_conf(&conf).run(&["--repo", "multilib", "Server"]);
+    assert!(!servers.contains("retired.example"), "{servers}");
+    assert!(servers.contains("mirror.example"), "{servers}");
+}
+
+#[test]
+fn duplicate_live_testing_sections_become_one() {
+    let base = ARCH_PACMAN_CONF.replace(
+        "[extra]\n",
+        "[core-testing]\nInclude = /etc/pacman.d/mirrorlist\n\n[extra]\n",
+    );
+    let base = base.replace("#[core-testing]\n#Include", "[core-testing]\nInclude");
+    assert_eq!(
+        repos::section_names(&base)
+            .iter()
+            .filter(|s| *s == "core-testing")
+            .count(),
+        2
+    );
+    let conf = effective(&base, false, true, &[]);
+    assert_eq!(
+        pacman_conf(&conf).repos,
+        ["core-testing", "core", "extra-testing", "extra"],
+        "{conf}"
+    );
+}
+
+#[test]
+fn local_cannot_be_a_custom_repository() {
+    let mut app = on_mirrors_screen();
+    press(&mut app, KeyCode::Enter);
+    type_str(&mut app, "local");
+    press(&mut app, KeyCode::Enter);
+    assert!(info_text(&app).contains("reserved"), "{}", info_text(&app));
+    let mut loaded = state();
+    loaded
+        .custom_repos
+        .push(custom("local", RepoSignature::Never, None));
+    assert!(
+        loaded
+            .repository_errors()
+            .iter()
+            .any(|e| e.contains("'local'")),
+        "{:?}",
+        loaded.repository_errors()
+    );
+}
+
+/// `-Si` knows `probe` unless the configuration pacman reads holds the injected section.
+fn injection_sensitive_query(conf: &str, args: &[&str]) -> Option<String> {
+    if args.first() == Some(&"-Si") && !conf.contains("[evil]") {
+        return Some(
+            "Repository      : extra\nName            : probe\nVersion         : 1-1\nDescription     : x\n\n"
+                .into(),
+        );
+    }
+    Some(String::new())
+}
+
+#[test]
+fn lookups_leave_out_custom_repositories_that_fail_validation() {
+    let mut app = state();
+    let mut host = fake_pacman_host();
+    host.query = injection_sensitive_query;
+    app.pacman_host_override = Some(host);
+    let mut injected = custom("inj", RepoSignature::Never, None);
+    injected.url = "https://repo.example.org/x\n[evil]\nServer = https://evil.example".into();
+    app.custom_repos.push(injected);
+    assert!(
+        !app.repository_errors().is_empty(),
+        "the gate still refuses it"
+    );
+    assert!(
+        matches!(app.lookup_package("probe"), PackageLookup::Package { .. }),
+        "the lookup configuration has no [evil] section"
+    );
+}
+
+#[test]
+#[should_panic(expected = "set pacman_host_override")]
+fn an_integration_test_without_the_override_fails_instead_of_reading_the_host() {
+    let _ = ai::app::AppState::new(true).host_pacman_conf();
 }
 
 /// A dry-run state on the fake live system with everything the install gate needs.
@@ -268,7 +426,15 @@ fn every_host_package_command_uses_the_effective_configuration() {
         .custom_repos
         .push(custom("plainrepo", RepoSignature::Never, None));
 
-    let pre = ai::core::services::system::SystemService::build_pre_install_plan(&state).commands;
+    let pre_cmds = ai::core::services::system::SystemService::build_pre_install_plan(&state);
+    let pre: Vec<String> = pre_cmds
+        .iter()
+        .map(|c| {
+            c.as_shell()
+                .expect("pre-install steps are shell steps")
+                .to_string()
+        })
+        .collect();
     assert!(
         pre[0].starts_with("install -d -m 0700 /run/archinstall-rs && printf '%s' '"),
         "{pre:#?}"
@@ -278,6 +444,15 @@ fn every_host_package_command_uses_the_effective_configuration() {
             .ends_with("mv -f /run/archinstall-rs/pacman.conf.tmp /run/archinstall-rs/pacman.conf")
     );
     let written = state.effective_pacman_conf().unwrap();
+    assert_eq!(
+        pre_cmds[0].for_log(),
+        format!(
+            "write /run/archinstall-rs/pacman.conf ({} lines)",
+            written.lines().count()
+        ),
+        "the install log pane gets a label, not the whole file"
+    );
+    assert!(pre_cmds[0].for_full_log().contains("[signedrepo]"));
     assert!(
         written.contains("\n[core-testing]\nInclude = "),
         "{written}"
@@ -289,10 +464,12 @@ fn every_host_package_command_uses_the_effective_configuration() {
     );
     assert_eq!(
         pre[1..],
-        [format!(
-            "pacman-key --recv-keys {FPR} && pacman-key --lsign-key {FPR}"
-        )],
-        "one live key import, only for the signed repository"
+        [
+            format!("pacman-key --recv-keys {FPR} && pacman-key --lsign-key {FPR}"),
+            "gpgconf --homedir /etc/pacman.d/gnupg --kill all".to_string(),
+        ],
+        "one live key import, only for the signed repository, then the live agent stops \
+         so no chroot gpg can reach it"
     );
     assert!(
         !pre.iter().any(|c| c.contains("/mnt/etc/pacman.conf")),
@@ -325,10 +502,20 @@ fn every_host_package_command_uses_the_effective_configuration() {
         [
             "install -m 0644 /run/archinstall-rs/pacman.conf /mnt/etc/pacman.conf".to_string(),
             "install -m 0644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist".to_string(),
+            "rm -f /mnt/etc/pacman.conf.pacnew /mnt/etc/pacman.d/mirrorlist.pacnew".to_string(),
             format!(
-                "pacman-key --export {FPR} | arch-chroot /mnt pacman-key --add - && arch-chroot /mnt pacman-key --lsign-key {FPR}"
+                "(umask 077 && pacman-key --export {FPR} > /run/archinstall-rs/key-{FPR}.asc) \
+                 && test -s /run/archinstall-rs/key-{FPR}.asc \
+                 && pacman-key --gpgdir /mnt/etc/pacman.d/gnupg --add /run/archinstall-rs/key-{FPR}.asc \
+                 && pacman-key --gpgdir /mnt/etc/pacman.d/gnupg --lsign-key {FPR}; \
+                 rc=$?; rm -f /run/archinstall-rs/key-{FPR}.asc; exit $rc"
             ),
+            "gpgconf --homedir /mnt/etc/pacman.d/gnupg --kill all".to_string(),
         ]
+    );
+    assert!(
+        !plan.iter().any(|c| c.contains("arch-chroot")),
+        "the target keyring is written from the live side: {plan:#?}"
     );
 }
 
@@ -338,12 +525,13 @@ fn unsigned_custom_repositories_import_no_keys() {
     state
         .custom_repos
         .push(custom("plainrepo", RepoSignature::Never, None));
-    let pre = ai::core::services::system::SystemService::build_pre_install_plan(&state).commands;
+    let pre = ai::core::services::system::SystemService::build_pre_install_plan(&state);
     assert_eq!(pre.len(), 1, "{pre:#?}");
     let plan =
         ai::core::services::system::SystemService::build_pacstrap_plan(&state, &no_storage())
             .commands;
     assert!(!plan.iter().any(|c| c.contains("pacman-key")), "{plan:#?}");
+    assert!(!plan.iter().any(|c| c.contains("gpgconf")), "{plan:#?}");
 }
 
 #[test]
@@ -571,7 +759,7 @@ fn a_signed_custom_repository_is_added_through_validated_text_fields() {
 fn an_unsigned_custom_repository_needs_no_fingerprint() {
     let mut app = on_mirrors_screen();
     press(&mut app, KeyCode::Enter);
-    type_str(&mut app, "local");
+    type_str(&mut app, "localrepo");
     press(&mut app, KeyCode::Enter);
     type_str(&mut app, "http://127.0.0.1:8080/repo");
     press(&mut app, KeyCode::Enter);
@@ -581,6 +769,30 @@ fn an_unsigned_custom_repository_needs_no_fingerprint() {
     assert!(!app.popup_open, "{:?}", app.popup_kind);
     assert_eq!(app.custom_repos[0].signature, RepoSignature::Never);
     assert_eq!(app.custom_repos[0].key_fingerprint, None);
+}
+
+#[test]
+fn the_custom_server_popup_is_a_text_field() {
+    let mut app = on_mirrors_screen();
+    app.mirrors_focus_index = 1;
+    // Left over from a list popup: must not be drawn as rows of the text field.
+    app.popup_items = vec!["stale-row".into()];
+    app.popup_visible_indices = vec![0];
+    app.open_mirrors_custom_server_input();
+    assert_eq!(app.popup_kind, Some(PopupKind::MirrorsCustomServerInput));
+    assert!(app.popup_items.is_empty() && app.popup_visible_indices.is_empty());
+    type_str(&mut app, "https://mirror.example/$repo/os/$arch");
+    let text = screen(&mut app);
+    assert!(
+        text.contains("> https://mirror.example/$repo/os/$arch"),
+        "the typed URL is visible: {text}"
+    );
+    assert!(!text.contains("stale-row"), "{text}");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.mirrors_custom_servers,
+        ["https://mirror.example/$repo/os/$arch"]
+    );
 }
 
 #[test]

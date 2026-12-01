@@ -561,9 +561,8 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
         }
         Some(PopupKind::MirrorsCustomRepoName) => {
             let name = app.custom_input_buffer.trim().to_string();
-            let sections = app.host_pacman_sections();
             let earlier: Vec<&str> = app.custom_repos.iter().map(|r| r.name.as_str()).collect();
-            match crate::core::repos::custom_repo_name_error(&name, &sections, &earlier) {
+            match crate::core::repos::custom_repo_name_error(&name, &earlier) {
                 Some(e) => {
                     app.info_reopen = Some(InfoReopen::CustomRepoName);
                     app.open_info_popup(format!("{e}."));

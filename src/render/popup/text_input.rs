@@ -44,6 +44,9 @@ pub fn draw(frame: &mut Frame, app: &mut AppState, popup_rect: Rect, title_text:
         Some(PopupKind::MirrorsCustomRepoName) => "Repository name (letters, digits, _ . -):",
         Some(PopupKind::MirrorsCustomRepoUrl) => "Server URL (http://, https:// or ftp://):",
         Some(PopupKind::MirrorsCustomRepoKey) => "Fingerprint of the repository's signing key:",
+        Some(PopupKind::MirrorsCustomServerInput) => {
+            "Server URL, e.g. https://host/$repo/os/$arch:"
+        }
         _ => "Enter value:",
     };
     let prompt = Paragraph::new(Line::from(prompt_text))

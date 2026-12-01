@@ -109,9 +109,8 @@ impl AppState {
         if self.current_screen() != Screen::MirrorsRepos || self.focus != super::Focus::Content {
             return;
         }
-        self.popup_kind = Some(PopupKind::MirrorsCustomServerInput);
         self.custom_input_buffer.clear();
-        self.popup_open = true;
+        self.show_custom_repo_text(PopupKind::MirrorsCustomServerInput);
     }
 
     pub fn open_mirrors_custom_repo_flow(&mut self) {
@@ -205,6 +204,10 @@ impl AppState {
     /// Removes the highlighted custom repository (Del/Backspace on "Add custom repository"),
     /// so one that fails the install gate can be removed and added again correctly.
     pub fn remove_selected_custom_repo(&mut self) {
+        // The highlight can be stale (state built elsewhere); the drawn row is the clamped one.
+        self.mirrors_custom_repo_index = self
+            .mirrors_custom_repo_index
+            .min(self.custom_repos.len().saturating_sub(1));
         if self.mirrors_custom_repo_index < self.custom_repos.len() {
             self.custom_repos.remove(self.mirrors_custom_repo_index);
         }
@@ -219,6 +222,7 @@ impl AppState {
         if n == 0 {
             return;
         }
+        self.mirrors_custom_repo_index = self.mirrors_custom_repo_index.min(n - 1);
         self.mirrors_custom_repo_index = if next {
             (self.mirrors_custom_repo_index + 1) % n
         } else {
@@ -282,6 +286,17 @@ pub fn draw_mirrors_repos(frame: &mut ratatui::Frame, app: &mut AppState, area: 
         lines.push(line);
     }
 
+    let disabled = app.disabled_live_sections();
+    if !disabled.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  Disabled live repositories (the installed system would lack their mirrorlist and keys): {} — add one back as a custom repository",
+                disabled.join(", ")
+            ),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+
     if !app.custom_repos.is_empty() {
         lines.push(Line::from(
             "  Custom repositories: ←/→ — highlight   Del/Backspace — remove (on \"Add custom repository\")",
@@ -338,6 +353,36 @@ pub fn draw_mirrors_repos(frame: &mut ratatui::Frame, app: &mut AppState, area: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stale_highlight_still_removes_and_moves() {
+        let mut app = crate::app::AppState::new(true);
+        for name in ["a", "b"] {
+            app.custom_repos.push(crate::core::types::CustomRepo {
+                name: name.into(),
+                url: "https://repo.example.org/x".into(),
+                signature: crate::core::types::RepoSignature::Never,
+                sign_option: None,
+                key_fingerprint: None,
+            });
+        }
+        app.mirrors_custom_repo_index = 7;
+        app.cycle_custom_repo_selection(false);
+        assert_eq!(
+            app.mirrors_custom_repo_index, 0,
+            "from the clamped last row"
+        );
+        app.mirrors_custom_repo_index = 7;
+        app.cycle_custom_repo_selection(true);
+        assert_eq!(
+            app.mirrors_custom_repo_index, 0,
+            "wraps from the clamped last row"
+        );
+        app.mirrors_custom_repo_index = 7;
+        app.remove_selected_custom_repo();
+        assert_eq!(app.custom_repos.len(), 1);
+        assert_eq!(app.custom_repos[0].name, "a", "the drawn (last) row goes");
+    }
+
     #[test]
     fn country_rows_leave_out_the_header_and_rule() {
         let text = "Country              Code Count\n\
