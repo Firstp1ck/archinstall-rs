@@ -196,3 +196,19 @@ different disks installs stage 1 to the root's disk (Neon item 21). Recorded as 
   targets. Tests: `src/app/install/boot_rules_tests.rs`. Reviews: Astra round 1 (1 minor), Neon
   diff (11 accepted, audit-mode item rejected: UEFI sets SecureBoot=0 in Audit Mode), Astra
   round 2 (all resolved after `c436fe5`).
+- **R (F32)** merged at `e65c3ca` (worker `6f9d5dd`, `1e33cce`, `30a5158`, `095ce17`). Pure
+  builder and rules in `src/core/repos.rs`, lookup seam in `src/app/repos.rs`
+  (`pacman_host_override`, `test_pacman_host()`). One file `/run/archinstall-rs/pacman.conf`
+  for refresh, both pacstrap calls and lookups; copied to the target after pacstrap together
+  with the mirrorlist (deviation from F33's order, avoids `mirrorlist.pacnew`). Reviews: Fable
+  round 1 (1 blocker `local` name, 3 minor), Neon diff (15 items: 11 accepted, 4 rejected or
+  deferred: Included repos are a known limitation, non-x86_64 multilib, `[ core ]` trimming,
+  interrupted-pacstrap keyring). Orchestrator decision from that round: active live sections that
+  are neither official nor custom are commented out of the effective config, with a note. Fix
+  worker `fix/p1-repos-r1` (from `4a10156`) is running.
+- **S (F09, F10)** merged at `4a10156` (worker `5585cca`, `a6e8979`, `e9a6b3b`, `6b02a90`,
+  `3daded3`). Merge renamed S's `uki_enabled`/`uki_requested` checks to `uki_applies()`.
+  `StoragePlan.existing_luks`, `existing_mappers_override` (tests), `root_encrypted()`,
+  `whole_disk_behind` (BIOS disk behind a pre-mounted LUKS root). Behavior changes: E6 boot
+  options fail when the root mapper is not open; E10 `/boot` in LUKS only with GRUB. Five new VM
+  scenarios pass. Astra round 1 and Neon diff search are running.
