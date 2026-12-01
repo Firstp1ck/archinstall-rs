@@ -349,8 +349,10 @@ fn a_failed_efivarfs_mount_is_logged_and_detection_continues() {
         "{log:?}"
     );
 
-    let mut fw = FakeFirmware::default();
-    fw.dir = EfivarsDir::Unreadable("Permission denied (os error 13)".into());
+    let mut fw = FakeFirmware {
+        dir: EfivarsDir::Unreadable("Permission denied (os error 13)".into()),
+        ..FakeFirmware::default()
+    };
     let mut log = Vec::new();
     probe_firmware(&mut fw, true, &mut log);
     assert!(
