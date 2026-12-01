@@ -1403,6 +1403,10 @@ pub fn luks_credentials_error(state: &AppState) -> Option<ValidationError> {
 }
 
 #[cfg(test)]
+#[path = "planner_luks_tests.rs"]
+mod luks_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

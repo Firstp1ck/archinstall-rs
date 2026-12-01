@@ -176,6 +176,32 @@ mod tests {
         assert!(!plain.contains("Note for"), "{plain}");
     }
 
+    #[test]
+    fn any_mode_change_clears_the_passphrase() {
+        for (from, to) in [(0, 1), (1, 0), (1, 2), (2, 1)] {
+            let mut app = AppState::new(true);
+            app.disks_mode_index = from;
+            app.disk_encryption_password = "pass".into();
+            app.disk_encryption_password_confirm = "pass".into();
+            app.disks_focus_index = to;
+            handle_enter_disks(&mut app);
+            assert!(
+                app.disk_encryption_password.is_empty()
+                    && app.disk_encryption_password_confirm.is_empty(),
+                "{from} -> {to}"
+            );
+        }
+        let mut app = AppState::new(true);
+        app.disks_mode_index = 1;
+        app.disk_encryption_password = "pass".into();
+        app.disks_focus_index = 1;
+        handle_enter_disks(&mut app);
+        assert_eq!(
+            app.disk_encryption_password, "pass",
+            "re-choosing manual keeps it"
+        );
+    }
+
     fn auto_state() -> AppState {
         let mut state = AppState::new(true);
         state.disks_mode_index = 0;

@@ -71,3 +71,76 @@ pub(crate) fn handle_enter_diskenc(app: &mut AppState) {
         super::common::advance(app);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::types::DiskPartitionSpec;
+
+    fn on_disk_encryption(mode: usize) -> AppState {
+        let mut app = AppState::new(true);
+        app.selected_index = app
+            .menu_entries
+            .iter()
+            .position(|e| e.screen == Screen::DiskEncryption)
+            .expect("Disk Encryption entry");
+        app.focus = Focus::Content;
+        app.disks_mode_index = mode;
+        app
+    }
+
+    #[test]
+    fn manual_mode_offers_passphrase_confirm_and_continue_only() {
+        let mut app = on_disk_encryption(1);
+        assert_eq!(app.diskenc_row_count(), 3);
+        handle_enter_diskenc(&mut app);
+        assert_eq!(
+            app.popup_kind,
+            Some(crate::core::types::PopupKind::DiskEncryptionPassword)
+        );
+        app.close_popup();
+        move_diskenc_down(&mut app);
+        handle_enter_diskenc(&mut app);
+        assert_eq!(
+            app.popup_kind,
+            Some(crate::core::types::PopupKind::DiskEncryptionPasswordConfirm)
+        );
+        app.close_popup();
+        move_diskenc_down(&mut app);
+        let screen = app.selected_index;
+        handle_enter_diskenc(&mut app);
+        assert_eq!(app.selected_index, screen + 1, "row 2 is Continue");
+        // The type selector of best-effort mode does nothing here.
+        app.selected_index = screen;
+        app.diskenc_focus_index = 0;
+        change_diskenc_value(&mut app, true);
+        assert_eq!(app.disk_encryption_type_index, 0);
+    }
+
+    #[test]
+    fn manual_mode_lists_the_marked_partitions_with_their_mappers() {
+        let mut app = on_disk_encryption(1);
+        app.disks_selected_device = Some("/dev/vda".into());
+        let part = |mp: &str, encrypt| DiskPartitionSpec {
+            name: Some("/dev/vda".into()),
+            role: Some(if mp == "/" { "ROOT" } else { "OTHER" }.into()),
+            mountpoint: Some(mp.into()),
+            encrypt: Some(encrypt),
+            ..Default::default()
+        };
+        app.disks_partitions = vec![part("/", true), part("/srv", false), part("/home/", true)];
+        assert_eq!(
+            app.encrypted_partition_labels(),
+            ["/ (cryptroot)", "/home (crypt-home)"]
+        );
+    }
+
+    #[test]
+    fn best_effort_rows_are_unchanged() {
+        let mut app = on_disk_encryption(0);
+        assert_eq!(app.diskenc_row_count(), 2);
+        app.disk_encryption_type_index = 1;
+        assert_eq!(app.diskenc_row_count(), 5);
+        assert_eq!(on_disk_encryption(2).diskenc_row_count(), 1);
+    }
+}
