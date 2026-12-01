@@ -23,8 +23,6 @@ exit with status 2 and create no run directory.
 - An Arch ISO, default `/mnt/SSD_NVME_4TB/ISO/archlinux-x86_64.iso` (`--iso <path>` to
   override). Tested with the 2026.03 ISO (volume `ARCH_202603`).
 - Network access for the guest (SLIRP user networking); packages are downloaded per run.
-- The configured `~/.local/bin/t3-build` host resource launcher. `run-scenario` refuses
-  to start without it, or when the launcher cannot verify the configured resource limits.
 
 ## How it works
 
@@ -111,14 +109,9 @@ device is touched.
 
 ## Lock
 
-`run-scenario` starts the whole invocation through `t3-build`, so Python, QEMU, image
-preparation and cleanup share the host's build/test memory and disk budget. It holds
-`/mnt/SSD_NVME_4TB/Development/Build/tmp/archinstall-rs-vm.lock` for the whole run, so only
-one scenario VM runs at a time on the host. The outer `timeout` remains Python's direct
-parent, preserving signal handling and cleanup.
-
-For harness development, invoke `t3-build python3 dev/vm/run_scenario.py ...` to retain
-the resource budget. Direct Python invocation skips the wrapper's lock and outer timeout.
+`run-scenario` holds `/mnt/SSD_NVME_4TB/Development/Build/tmp/archinstall-rs-vm.lock` for the
+whole run, so only one VM runs at a time on the host. Calling `run_scenario.py` directly
+skips the lock; do that only for development.
 
 ## Options
 
