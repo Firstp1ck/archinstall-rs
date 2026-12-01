@@ -7,12 +7,12 @@
 - **Save/load configuration**: TOML format for reproducible installs
 - **Disk encryption (experimental)**: LUKS on automatic layouts with non-interactive `cryptsetup` (passphrase via stdin so logs stay readable), early `dm-crypt`, mkinitcpio hooks (`sd-encrypt` or classic `encrypt` as needed), and bootloader kernel options aligned with the hook style (`rd.luks.name=` vs `cryptdevice=` / `root=`) for systemd-boot and GRUB when encryption is enabled
 - **Localization**: Locale, timezone, and keyboard layout
-- **Packages and mirrors**: Mirror selection, optional repositories, extra packages
+- **Packages and mirrors**: Mirror selection, optional repositories (multilib, testing, AUR helper), custom repositories with signature checks, extra packages. One pacman.conf, built from the live system's `/etc/pacman.conf` and the selection, is used for the database refresh, pacstrap and package lookups, and becomes the installed system's `/etc/pacman.conf`
 - **Users**: User creation, sudo, password handling
-- **Bootloaders**: systemd-boot and GRUB (and room for more over time)
+- **Bootloaders**: systemd-boot (UEFI), GRUB (UEFI/BIOS), EFISTUB (UEFI, experimental) and Limine (UEFI/BIOS). Optional unified kernel images (UKI) on UEFI with any of them except GRUB; on BIOS or with GRUB the UKI flag has no effect. Nothing is signed, so Install refuses while Secure Boot is enforced; Setup Mode and an unknown state are allowed and shown
 - **Audio**: PipeWire, PulseAudio, or no audio server (kernel ALSA only)
 - **Networking**: Target network configuration modes
-- **Kernels**: Multiple kernel packages selectable in the UI
+- **Kernels**: `linux`, `linux-lts`, `linux-zen` and `linux-hardened`, one or several. Each selected kernel gets its own boot entry, and its own mkinitcpio preset and UKI when UKI is used
 - **Swap**: Optional swap setup
 - **Theme**: Catppuccin Mocha palette across the TUI
 - **Truecolor**: Best results with `TERM=xterm-256color` and `COLORTERM=truecolor`

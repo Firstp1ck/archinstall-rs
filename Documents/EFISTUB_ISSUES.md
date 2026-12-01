@@ -240,6 +240,8 @@ For UKI, the preset path is also hardcoded to `linux.preset` and
 
 **Impact:** Medium for users who select alternative kernels (common use case).
 
+**Status:** Fixed. EFISTUB, Limine and systemd-boot entries, UKI presets and UKIs are generated for each selected kernel (`kernel_artifacts` in `src/core/services/bootloader.rs`, preset loop in `src/core/services/sysconfig.rs`).
+
 ---
 
 ### 9. UKI fallback hook only copies default, not fallback UKI

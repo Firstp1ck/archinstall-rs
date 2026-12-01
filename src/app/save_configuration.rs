@@ -2,11 +2,6 @@ use super::{AppState, PopupKind};
 use crate::app::config::presets::{ConfigPresetTableRow, search_blob_for_row};
 
 impl AppState {
-    #[allow(dead_code)]
-    pub fn init_save_configuration(&mut self) {
-        // TODO: Implement Save/Load configuration actions UI (TOML IO).
-    }
-
     pub fn open_config_load_popup(&mut self) {
         self.popup_kind = Some(PopupKind::ConfigLoadSelect);
         self.popup_open = true;

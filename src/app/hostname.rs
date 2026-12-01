@@ -4,13 +4,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
-impl AppState {
-    #[allow(dead_code)]
-    pub fn init_hostname(&mut self) {
-        // TODO: Implement hostname input dialog and validation rules.
-    }
-}
-
 pub fn draw_hostname(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
     let title = Span::styled(
         "Hostname",

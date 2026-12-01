@@ -28,18 +28,17 @@
 - Installation progress visualization
 - Profile system (Desktop, Server, Minimal)
 - AUR helper integration
-- Post-installation script support
+- Post-installation script support: not implemented
 - Configuration validation
 - Log viewer
 
 ## v0.3.0 — Advanced disk and system features
 
-- LVM support
-- RAID configuration
+- LVM support and RAID configuration. The storage model can already describe these stacks, but no screen or planner path creates them, and a pre-mounted root on LVM or RAID is refused.
 - Multi-language UI
 - Advanced partition editor
 
-**Done (boot — see `Documents/Plans/BOOT_AND_KERNEL_DELIVERY_PLAN.md`):** EFISTUB and Limine install paths; UKI via mkinitcpio + systemd-boot/EFISTUB/Limine (multi-kernel UKI presets still open).
+**Done (boot — see `Documents/Plans/BOOT_AND_KERNEL_DELIVERY_PLAN.md`):** EFISTUB and Limine install paths; UKI via mkinitcpio + systemd-boot/EFISTUB/Limine on UEFI; each selected kernel gets its own boot entry, mkinitcpio preset and UKI.
 
 ## v0.4.0 — Advanced features
 

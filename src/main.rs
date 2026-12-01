@@ -53,7 +53,7 @@ fn main() -> std::io::Result<()> {
             "preflight: warnings detected; continuing without prompt",
         );
     }
-    // TODO(v0.5.0): Parse config path and unattended flags to run non-interactively.
+    // TODO(v0.4.0, Documents/ROADMAP.md): Parse config path and unattended flags to run non-interactively.
     runner::run_with_debug(dry_run, debug_enabled)
 }
 
