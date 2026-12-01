@@ -362,6 +362,32 @@ fn a_failed_efivarfs_mount_is_logged_and_detection_continues() {
     );
 }
 
+#[test]
+fn an_unreadable_efivar_is_logged_and_detection_falls_through() {
+    use crate::app::secure_boot::{SECURE_BOOT_EFIVAR, SETUP_MODE_EFIVAR};
+    let mut fw =
+        FakeFirmware::default().with_output("bootctl", "Secure Boot: enabled (user)\n", false);
+    fw.efivar_errors
+        .insert(SECURE_BOOT_EFIVAR, "Permission denied (os error 13)".into());
+    fw.efivars.insert(SETUP_MODE_EFIVAR, vec![6, 0, 0, 0, 7]);
+    let mut log = Vec::new();
+    assert_eq!(
+        probe_firmware(&mut fw, false, &mut log),
+        (SecureBootState::Enforced, "bootctl")
+    );
+    assert!(
+        log.iter().any(|l| l.contains("cannot read")
+            && l.contains(SECURE_BOOT_EFIVAR)
+            && l.contains("os error 13")),
+        "{log:?}"
+    );
+    assert!(
+        log.iter()
+            .any(|l| l.contains(SETUP_MODE_EFIVAR) && l.contains("not a boolean")),
+        "{log:?}"
+    );
+}
+
 // F18: the one UKI rule.
 
 #[test]

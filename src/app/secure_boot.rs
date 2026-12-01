@@ -55,7 +55,8 @@ pub(crate) trait FirmwareProbe {
     fn efivars_dir(&mut self) -> EfivarsDir;
     /// Mount efivarfs on the efivars directory; `Err` carries the reason.
     fn mount_efivarfs(&mut self) -> Result<(), String>;
-    fn read_efivar(&mut self, path: &str) -> Option<Vec<u8>>;
+    /// `Ok(None)` when the variable does not exist; `Err` carries why it could not be read.
+    fn read_efivar(&mut self, path: &str) -> Result<Option<Vec<u8>>, String>;
     /// `None` when the program could not be started.
     fn run(&mut self, cmd: &ProbeCommand) -> Option<ProbeOutput>;
 }
@@ -96,8 +97,12 @@ impl FirmwareProbe for HostProbe {
         }
     }
 
-    fn read_efivar(&mut self, path: &str) -> Option<Vec<u8>> {
-        std::fs::read(path).ok()
+    fn read_efivar(&mut self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     fn run(&mut self, cmd: &ProbeCommand) -> Option<ProbeOutput> {
@@ -213,7 +218,23 @@ pub(crate) fn probe_firmware(
     if mount_efivarfs {
         ensure_efivarfs_mounted(probe, log);
     }
-    let mut efivar = |path: &str| probe.read_efivar(path).as_deref().and_then(efivar_bool);
+    let mut efivar = |path: &str| match probe.read_efivar(path) {
+        Ok(Some(bytes)) => {
+            let value = efivar_bool(&bytes);
+            if value.is_none() {
+                log.push(format!(
+                    "{path} is not a boolean efivar ({} bytes)",
+                    bytes.len()
+                ));
+            }
+            value
+        }
+        Ok(None) => None,
+        Err(e) => {
+            log.push(format!("cannot read {path}: {e}"));
+            None
+        }
+    };
     let secure_boot = efivar(SECURE_BOOT_EFIVAR);
     let setup_mode = efivar(SETUP_MODE_EFIVAR);
     if let Some(s) = state_from_efivars(secure_boot, setup_mode) {
@@ -324,6 +345,8 @@ pub(crate) mod fake {
     pub(crate) struct FakeFirmware {
         pub dir: EfivarsDir,
         pub efivars: HashMap<&'static str, Vec<u8>>,
+        /// Efivars whose read fails with this reason.
+        pub efivar_errors: HashMap<&'static str, String>,
         pub outputs: HashMap<&'static str, ProbeOutput>,
         /// Every command run, in order.
         pub ran: Vec<ProbeCommand>,
@@ -336,6 +359,7 @@ pub(crate) mod fake {
             Self {
                 dir: EfivarsDir::Populated,
                 efivars: HashMap::new(),
+                efivar_errors: HashMap::new(),
                 outputs: HashMap::new(),
                 ran: Vec::new(),
                 mount_attempts: 0,
@@ -375,8 +399,11 @@ pub(crate) mod fake {
             self.mount_attempts += 1;
             self.mount_result.clone()
         }
-        fn read_efivar(&mut self, path: &str) -> Option<Vec<u8>> {
-            self.efivars.get(path).cloned()
+        fn read_efivar(&mut self, path: &str) -> Result<Option<Vec<u8>>, String> {
+            match self.efivar_errors.get(path) {
+                Some(e) => Err(e.clone()),
+                None => Ok(self.efivars.get(path).cloned()),
+            }
         }
         fn run(&mut self, cmd: &ProbeCommand) -> Option<ProbeOutput> {
             self.ran.push(cmd.clone());
