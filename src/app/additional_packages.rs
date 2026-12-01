@@ -197,8 +197,9 @@ impl AppState {
     }
 }
 
-/// The list entry for `name` after a lookup; `fallback` describes a name the lookup could not
-/// resolve (callers decide whether such a name may be added at all).
+/// The list entry for `name` after a lookup; `fallback` is the caller's description of a name
+/// the lookup could not resolve, kept (with a note) when the name is only unverifiable.
+/// Callers decide whether such a name may be added at all.
 pub(crate) fn additional_package_from(
     name: &str,
     lookup: &crate::core::repos::PackageLookup,
@@ -217,11 +218,15 @@ pub(crate) fn additional_package_from(
             String::new(),
             format!("package group ({members} packages)"),
         ),
-        PackageLookup::Unverified { .. } => (
-            String::new(),
-            String::new(),
-            "not verified: its repository has no database on the live system yet".into(),
-        ),
+        PackageLookup::Unverified { .. } => {
+            let note = "not verified: its repository has no database on the live system yet";
+            let description = if fallback.is_empty() {
+                note.to_string()
+            } else {
+                format!("{fallback} ({note})")
+            };
+            (String::new(), String::new(), description)
+        }
         PackageLookup::NotFound => (String::new(), String::new(), fallback.into()),
     };
     crate::app::AdditionalPackage {
@@ -362,4 +367,29 @@ pub fn draw_additional_packages(frame: &mut ratatui::Frame, app: &mut AppState, 
         )
         .wrap(Wrap { trim: false });
     frame.render_widget(content, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::core::repos::PackageLookup;
+
+    #[test]
+    fn an_unverified_name_keeps_the_callers_description() {
+        let unverified = PackageLookup::Unverified {
+            note: "no database".into(),
+        };
+        let p = super::additional_package_from("dhcp", &unverified, "DHCP client");
+        assert!(
+            p.description.starts_with("DHCP client ("),
+            "{}",
+            p.description
+        );
+        assert!(p.description.contains("not verified"), "{}", p.description);
+        let p = super::additional_package_from("x", &unverified, "");
+        assert!(
+            p.description.starts_with("not verified"),
+            "{}",
+            p.description
+        );
+    }
 }

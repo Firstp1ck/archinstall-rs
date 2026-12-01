@@ -3988,6 +3988,7 @@ mod tests {
                     opens += 1;
                 }
                 InstallCmd::Chpasswd { .. } => panic!("storage plan must not set passwords"),
+                InstallCmd::Labeled { label, .. } => panic!("unexpected labeled step {label}"),
             }
         }
         assert!(

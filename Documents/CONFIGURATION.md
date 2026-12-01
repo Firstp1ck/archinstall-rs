@@ -34,13 +34,14 @@ custom_repos = []
 # selects AUR.
 # Custom repositories end up last in the installed /etc/pacman.conf:
 # [[mirrors.custom_repos]]
-# name = "vendor"                                   # not a section the live pacman.conf has
+# name = "vendor"                                   # not options, local or an official repo
 # url = "https://vendor.example/$repo/os/$arch"     # http, https or ftp; not file://
 # signature = "Required"                            # "Never" | "Optional" | "Required"
 # sign_option = "TrustedOnly"                       # optional: "TrustedOnly" | "TrustAll"
 # key_fingerprint = "0123456789ABCDEF0123456789ABCDEF01234567"
 # key_fingerprint is required unless signature = "Never" (spaces are allowed). Files from
-# earlier releases load: sign_option "TrustedAll" is read as pacman's "TrustAll", and a signed
+# earlier releases load: sign_option "TrustedAll" is read as pacman's "TrustAll" (an unknown
+# sign_option loads as "TrustedOnly" with a warning), and a signed
 # repository without key_fingerprint loads with a warning and blocks the install until you
 # remove it and add it again with its fingerprint, or add key_fingerprint here.
 

@@ -390,6 +390,10 @@ impl AppState {
                         let line = format!("[Dry-Run] $ {}", cmd.for_log());
                         write_log(&mut log_file, &line);
                         send_line(&tx, line);
+                        let full = cmd.for_full_log();
+                        if full != cmd.for_log() {
+                            write_log(&mut log_file, &format!("[Dry-Run]   full step: {full}"));
+                        }
                         std::thread::sleep(std::time::Duration::from_millis(8));
                     }
                     let done = format!("::section_done::{title}");
@@ -735,11 +739,7 @@ impl AppState {
         ));
         sections.push((
             "System pre-install".into(),
-            SystemService::build_pre_install_plan(self)
-                .commands
-                .into_iter()
-                .map(InstallCmd::shell)
-                .collect(),
+            SystemService::build_pre_install_plan(self),
         ));
         sections.push((
             "System package installations".into(),
@@ -1114,7 +1114,7 @@ pub(crate) fn run_install_thread(
                 }
                 let red = cmd.for_log();
                 send(&tx, format!("$ {red}"));
-                dbg(&format!("spawn: '{red}'"));
+                dbg(&format!("spawn: '{}'", cmd.for_full_log()));
                 // Force all output through our pipe using `script` to avoid /dev/tty writes.
                 // -q: quiet (no start/stop banner), -f: flush, -e: return child status, -c: command
                 let (mut child, output) = match cmd.spawn_logged() {
@@ -1262,6 +1262,7 @@ mod tests {
 
     fn luks_state() -> AppState {
         let mut state = AppState::new(true);
+        state.pacman_host_override = Some(crate::app::repos::test_pacman_host());
         state.firmware_uefi_override = Some(true);
         state.secure_boot_override = Some(crate::core::types::SecureBootState::Disabled);
         state.disks_selected_device = Some("/dev/sda".into());
@@ -1300,6 +1301,7 @@ mod tests {
     #[test]
     fn validation_rejects_manual_encrypt_without_passphrase() {
         let mut state = AppState::new(true);
+        state.pacman_host_override = Some(crate::app::repos::test_pacman_host());
         state.disks_mode_index = 1;
         state.disks_selected_device = Some("/dev/sda".into());
         state
@@ -1320,6 +1322,7 @@ mod tests {
     #[test]
     fn validation_reports_efistub_layout_error_alongside_missing_passphrase() {
         let mut state = AppState::new(true);
+        state.pacman_host_override = Some(crate::app::repos::test_pacman_host());
         state.disks_mode_index = 1;
         state.disks_selected_device = Some("/dev/sda".into());
         state.firmware_uefi_override = Some(true);
@@ -1360,6 +1363,7 @@ mod tests {
 
     fn manual_state_with_esp_at(esp: &str, bootloader: usize, uki: bool, uefi: bool) -> AppState {
         let mut state = AppState::new(true);
+        state.pacman_host_override = Some(crate::app::repos::test_pacman_host());
         state.disks_mode_index = 1;
         state.disks_selected_device = Some("/dev/sda".into());
         state.firmware_uefi_override = Some(uefi);
@@ -2271,6 +2275,7 @@ mod tests {
     #[test]
     fn validation_accepts_shell_metacharacters_and_colons_in_passwords() {
         let mut state = AppState::new(true);
+        state.pacman_host_override = Some(crate::app::repos::test_pacman_host());
         let pw = "a$ `id` $(x) \\ \" ' :b";
         state.root_password = pw.into();
         state.root_password_confirm = pw.into();
@@ -2282,6 +2287,7 @@ mod tests {
     #[test]
     fn validation_requires_a_usable_account_for_every_listed_user() {
         let mut state = AppState::new(true);
+        state.pacman_host_override = Some(crate::app::repos::test_pacman_host());
         state.root_password = "r".into();
         state.root_password_confirm = "r".into();
         // A loaded configuration restores names but never passwords.
@@ -2308,6 +2314,7 @@ mod tests {
     #[test]
     fn validation_rejects_chpasswd_line_breaks_and_invalid_usernames() {
         let mut state = AppState::new(true);
+        state.pacman_host_override = Some(crate::app::repos::test_pacman_host());
         state.root_password = "x\nroot:y".into();
         state.root_password_confirm = "x\nroot:y".into();
         state.users.push(user("Eve:x", "ok"));

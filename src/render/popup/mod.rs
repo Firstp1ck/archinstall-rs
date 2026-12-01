@@ -187,6 +187,7 @@ pub fn draw_popup(frame: &mut Frame, app: &mut AppState) {
                 | PopupKind::MirrorsCustomRepoName
                 | PopupKind::MirrorsCustomRepoUrl
                 | PopupKind::MirrorsCustomRepoKey
+                | PopupKind::MirrorsCustomServerInput
         )
     ) {
         text_input::draw(frame, app, popup_rect, title_text);

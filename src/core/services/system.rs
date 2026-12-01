@@ -1,3 +1,4 @@
+use crate::common::install_cmd::InstallCmd;
 use crate::core::repos::{self, PackageLookup};
 use crate::core::state::AppState;
 use std::collections::BTreeSet;
@@ -35,6 +36,10 @@ impl SystemPlan {
 
 pub struct SystemService;
 
+/// The live keyring's directory, and the target's as the live system sees it.
+const LIVE_GNUPG: &str = "/etc/pacman.d/gnupg";
+const TARGET_GNUPG: &str = "/mnt/etc/pacman.d/gnupg";
+
 impl SystemService {
     /// Writes the effective pacman.conf (see [`crate::core::repos`]) to its private live path
     /// and imports the keys of signed custom repositories into the live keyring, so the
@@ -43,24 +48,60 @@ impl SystemService {
     /// The target's `/etc/pacman.conf` is not touched here: pacstrap installs pacman's own
     /// copy, and [`Self::build_pacstrap_plan`] replaces it afterwards. Creating it earlier
     /// would make pacman leave its version as `pacman.conf.pacnew`.
-    pub fn build_pre_install_plan(state: &AppState) -> SystemPlan {
-        let mut cmds: Vec<String> = Vec::new();
+    ///
+    /// The file is written by one shell step whose install-log line is only a short label:
+    /// the whole configuration would fill the log pane (the debug log keeps the full step).
+    pub fn build_pre_install_plan(state: &AppState) -> Vec<InstallCmd> {
+        let mut cmds: Vec<InstallCmd> = Vec::new();
+        if state.host_pacman_conf_is_builtin() {
+            cmds.push(InstallCmd::shell(format!(
+                "echo {}",
+                sh_quote(
+                    "Dry run: this host has no /etc/pacman.conf, so the preview uses a built-in \
+                     stock configuration (core, extra, multilib commented out). A live install \
+                     refuses to start without the live system's file."
+                )
+            )));
+        }
         match state.effective_pacman_conf() {
             Ok(conf) => {
-                cmds.push(format!(
-                    "install -d -m 0700 {dir} && printf '%s' {body} > {path}.tmp && chmod 0600 {path}.tmp && mv -f {path}.tmp {path}",
-                    dir = repos::EFFECTIVE_PACMAN_CONF_DIR,
-                    body = sh_quote(&conf),
-                    path = repos::EFFECTIVE_PACMAN_CONF,
+                cmds.push(InstallCmd::labeled(
+                    format!(
+                        "write {} ({} lines)",
+                        repos::EFFECTIVE_PACMAN_CONF,
+                        conf.lines().count()
+                    ),
+                    format!(
+                        "install -d -m 0700 {dir} && printf '%s' {body} > {path}.tmp && chmod 0600 {path}.tmp && mv -f {path}.tmp {path}",
+                        dir = repos::EFFECTIVE_PACMAN_CONF_DIR,
+                        body = sh_quote(&conf),
+                        path = repos::EFFECTIVE_PACMAN_CONF,
+                    ),
                 ));
             }
             // The install gate refuses this case; the step fails instead of using another file.
-            Err(e) => cmds.push(format!("echo {} >&2; exit 1", sh_quote(&e))),
+            Err(e) => cmds.push(InstallCmd::shell(format!(
+                "echo {} >&2; exit 1",
+                sh_quote(&e)
+            ))),
         }
-        for fpr in signed_repo_keys(state) {
-            cmds.push(format!(
+        let keys = signed_repo_keys(state);
+        for fpr in &keys {
+            cmds.push(InstallCmd::shell(format!(
                 "pacman-key --recv-keys {fpr} && pacman-key --lsign-key {fpr}"
-            ));
+            )));
+        }
+        if !keys.is_empty() {
+            // gpg keys an agent socket by the hash of its homedir path, under /run/user/0 in
+            // the live root's login session. A chroot that saw that directory would hash its
+            // own /etc/pacman.d/gnupg to the same socket and talk to this agent, which holds
+            // the live keyring's secret key. pacstrap and arch-chroot bind /run without its
+            // submounts today, and the target's keys are imported from the live side with
+            // --gpgdir, so this is not known to happen; nothing on the live side needs the
+            // agent again, so stopping it removes the case outright.
+            cmds.push(InstallCmd::shell(format!(
+                "gpgconf --homedir {LIVE_GNUPG} --kill all"
+            )));
         }
 
         state.debug_log(&format!(
@@ -70,7 +111,7 @@ impl SystemService {
             signed_repo_keys(state).len()
         ));
 
-        SystemPlan::new(cmds)
+        cmds
     }
 
     /// Every package pacstrap installs from the selections in `state`. `build_pacstrap_plan`
@@ -234,15 +275,27 @@ impl SystemService {
         }
 
         // The target gets the same repositories and mirrors the install used. Replacing
-        // pacman's own copies after pacstrap leaves no .pacnew behind.
+        // pacman's own copies after pacstrap leaves no .pacnew behind; on a retried install
+        // pacstrap may reinstall pacman over an earlier run's files and leave one, so any
+        // left is removed.
         cmds.push(format!("install -m 0644 {conf} /mnt/etc/pacman.conf"));
         cmds.push("install -m 0644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist".into());
+        cmds.push("rm -f /mnt/etc/pacman.conf.pacnew /mnt/etc/pacman.d/mirrorlist.pacnew".into());
         // pacstrap -K gave the target a fresh keyring; it gets the keys from the live keyring,
         // which the pre-install step already fetched, instead of a second keyserver fetch.
-        for fpr in signed_repo_keys(state) {
+        // pacman-key runs on the live side with --gpgdir, as pacstrap's own --init does, so no
+        // chroot gpg can meet another keyring's agent. The export goes through a file so an
+        // empty or failed export stops the step.
+        let keys = signed_repo_keys(state);
+        for fpr in &keys {
+            let file = format!("{}/key-{fpr}.asc", repos::EFFECTIVE_PACMAN_CONF_DIR);
             cmds.push(format!(
-                "pacman-key --export {fpr} | arch-chroot /mnt pacman-key --add - && arch-chroot /mnt pacman-key --lsign-key {fpr}"
+                "(umask 077 && pacman-key --export {fpr} > {file}) && test -s {file} && pacman-key --gpgdir {TARGET_GNUPG} --add {file} && pacman-key --gpgdir {TARGET_GNUPG} --lsign-key {fpr}; rc=$?; rm -f {file}; exit $rc"
             ));
+        }
+        if !keys.is_empty() {
+            // The agent the target keyring started would otherwise outlive the install.
+            cmds.push(format!("gpgconf --homedir {TARGET_GNUPG} --kill all"));
         }
 
         // Debug summary

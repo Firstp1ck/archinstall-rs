@@ -655,6 +655,7 @@ fn start_install_does_not_persist_legacy_bootloader_autocorrect_on_early_return(
     // Ensure we don't rely on host firmware (tests run on whatever CI/host).
     // Use the explicit override instead.
     let mut state = ai::app::AppState::new(true);
+    state.pacman_host_override = Some(pacman_support::fake_pacman_host());
     state.firmware_uefi_override = Some(false);
 
     state.bootloader_index = 0; // systemd-boot (invalid on legacy)
@@ -675,6 +676,7 @@ fn start_install_does_not_persist_legacy_bootloader_autocorrect_on_early_return(
 #[test]
 fn start_install_does_not_persist_legacy_bootloader_autocorrect_when_nm_confirm_popup_opens() {
     let mut state = ai::app::AppState::new(true);
+    state.pacman_host_override = Some(pacman_support::fake_pacman_host());
     state.firmware_uefi_override = Some(false);
     state.bootloader_index = 0; // systemd-boot (invalid on legacy)
 

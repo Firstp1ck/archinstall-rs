@@ -1,0 +1,187 @@
+# A signed custom repository served from the live ISO, with one of its packages.
+#
+# Review round 1 of F32 (finding 5): the live key import ran `pacman-key --lsign-key` in the
+# root login session, which starts a gpg-agent for /etc/pacman.d/gnupg with its socket under
+# /run/user/0/gnupg/d.<hash of the homedir>. pacstrap and arch-chroot bind-mount /run into the
+# target, where /etc/pacman.d/gnupg hashes to the same directory, so archlinux-keyring's
+# `pacman-key --populate` and the old `arch-chroot /mnt pacman-key --lsign-key` could talk to
+# the live keyring's agent. The install now stops the live agents after the live import and
+# writes the target keyring from the live side with `--gpgdir /mnt/etc/pacman.d/gnupg`.
+#
+# pre_install imports a test-only signing key (generated for this harness, no passphrase,
+# never used anywhere else), builds a minimal `any` package, signs it and the database,
+# serves the repository on 127.0.0.1:8080 and answers HKP key lookups from the same server
+# (python's http.server ignores the query string, so /pks/lookup always returns the key).
+# The live keyring's keyserver is pointed there, so the installer's own
+# `pacman-key --recv-keys` runs unchanged.
+#
+# Owner: fix/p1-repos-r1 (F32 round 1). Status: see the README table.
+
+config = '''
+[[additional_packages]]
+repo = "vmhsigned"
+name = "vmh-signed"
+version = "1.0-1"
+description = "VM harness signed test package"
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+
+[[mirrors.custom_repos]]
+name = "vmhsigned"
+url = "http://127.0.0.1:8080/$repo"
+signature = "Required"
+sign_option = "TrustedOnly"
+key_fingerprint = "9E68DB2D8216FCECDE0F1C418E6256F051786E9D"
+
+[disks]
+mode = "Manual Partitioning"
+label = "gpt"
+wipe = true
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "systemd-boot"
+
+[system]
+hostname = "vmhsigned"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+
+[scenario]
+base = "baseline-ext4-sdboot"
+description = "Signed custom repository on 127.0.0.1 (key via a local HKP stub) with one of its packages"
+owner = "fix/p1-repos-r1"
+status = "unvalidated"
+
+[install]
+pre_install = '''
+fpr=9E68DB2D8216FCECDE0F1C418E6256F051786E9D
+work=/root/vmhsigned-build
+srv=/root/vmhsigned-srv
+repo=$srv/vmhsigned
+rm -rf "$work" "$srv" /root/vmh-signer
+mkdir -p "$work/usr/share/vmh-signed" "$repo" "$srv/pks"
+install -d -m 0700 /root/vmh-signer
+export GNUPGHOME=/root/vmh-signer
+gpg --batch --import <<'KEY'
+-----BEGIN PGP PRIVATE KEY BLOCK-----
+
+lFgEaw9SOhYJKwYBBAHaRw8BAQdAvP957nY0Pgw+lG1rkKjJ2VC5Iuk/byGcEkS/
+EqBfl/MAAQCG6juomTE4zXVyj65/fPiCiWrpDuQt2736Ox4tErHkdhDstERhcmNo
+aW5zdGFsbC1ycyBWTSBoYXJuZXNzIHRlc3QgcmVwb3NpdG9yeSA8dm1oLXJlcG9A
+ZXhhbXBsZS5pbnZhbGlkPoiQBBMWCgA4FiEEnmjbLYIW/OzeDxxBjmJW8FF4bp0F
+AmsPUjoCGwMFCwkIBwIGFQoJCAsCBBYCAwECHgECF4AACgkQjmJW8FF4bp2lBgD/
+XvTipOWQEXwsRO6IEDj9FzN+ol0vbLCPa6L45gO/c7wA/RXiszJS6j1DJrM2m77Q
+iVCC1k1FQnhHRoxJ4dIjUVkJ
+=lbXH
+-----END PGP PRIVATE KEY BLOCK-----
+KEY
+echo "installed from vmhsigned" > "$work/usr/share/vmh-signed/marker"
+cat > "$work/.PKGINFO" <<PKGINFO
+pkgname = vmh-signed
+pkgbase = vmh-signed
+pkgver = 1.0-1
+pkgdesc = VM harness signed test package
+url = https://example.invalid/
+builddate = $(date +%s)
+packager = VM harness <vmh-repo@example.invalid>
+size = 25
+arch = any
+license = MIT
+PKGINFO
+pkg="$repo/vmh-signed-1.0-1-any.pkg.tar.zst"
+(cd "$work" && bsdtar --zstd -cf "$pkg" .PKGINFO usr)
+gpg --batch --pinentry-mode loopback --passphrase '' --local-user "$fpr" --detach-sign --no-armor "$pkg"
+repo-add -q --sign --key "$fpr" "$repo/vmhsigned.db.tar.gz" "$pkg"
+gpg --batch --armor --export "$fpr" > "$srv/pks/lookup"
+gpgconf --kill all
+unset GNUPGHOME
+
+# The live keyring must exist before its keyserver is changed.
+for _ in $(seq 120); do
+  systemctl is-active -q pacman-init.service && break
+  sleep 1
+done
+systemctl is-active -q pacman-init.service
+sed -i '/^keyserver /d' /etc/pacman.d/gnupg/gpg.conf
+echo 'keyserver hkp://127.0.0.1:8080' >> /etc/pacman.d/gnupg/gpg.conf
+gpgconf --homedir /etc/pacman.d/gnupg --kill dirmngr
+
+setsid python -m http.server 8080 --bind 127.0.0.1 --directory "$srv" \
+  > /root/vmhsigned-http.log 2>&1 < /dev/null &
+for _ in $(seq 50); do
+  curl -sfo /dev/null http://127.0.0.1:8080/vmhsigned/vmhsigned.db.sig && exit 0
+  sleep 0.2
+done
+echo "the signed test repository is not served" >&2
+exit 1
+'''
+post_install_check = '''
+# No gpg-agent or dirmngr of the target keyring outlives the install.
+if pgrep -a -x 'gpg-agent|dirmngr' | grep -F /mnt/etc/pacman.d/gnupg; then
+  echo "a gpg daemon of the target keyring is still running" >&2
+  exit 1
+fi
+# The test key reached the live keyring through the installer's own --recv-keys.
+grep -q 'GET /pks/lookup' /root/vmhsigned-http.log
+'''
+
+[[assert]]
+name = "the signed custom package is installed"
+cmd = "sh -c 'pacman -Q vmh-signed | cat'"
+equals = "vmh-signed 1.0-1"
+
+[[assert]]
+name = "the custom section requires signatures from trusted keys"
+cmd = "sh -c 'pacman-conf --repo vmhsigned | grep ^SigLevel | paste -sd,'"
+equals = "SigLevel = PackageRequired,SigLevel = PackageTrustedOnly,SigLevel = DatabaseRequired,SigLevel = DatabaseTrustedOnly"
+
+[[assert]]
+name = "the repository key is locally signed (fully valid) in the target keyring"
+cmd = "sh -c 'gpg --homedir /etc/pacman.d/gnupg --with-colons --list-keys 9E68DB2D8216FCECDE0F1C418E6256F051786E9D 2>/dev/null | grep ^pub: | cut -d: -f2'"
+equals = "f"
+
+[[assert]]
+name = "archlinux-keyring was populated in the target (Arch keys are valid)"
+cmd = "sh -c 'gpg --homedir /etc/pacman.d/gnupg --with-colons --list-keys 2>/dev/null | grep ^pub:f: | grep -v 8E6256F051786E9D | grep -q . && echo populated'"
+equals = "populated"
+
+[[assert]]
+name = "pacman left no .pacnew file"
+cmd = "sh -c 'find /etc -name \\*.pacnew | paste -sd,'"
+equals = ""

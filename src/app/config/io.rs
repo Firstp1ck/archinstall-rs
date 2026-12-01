@@ -592,13 +592,14 @@ impl AppState {
                     "TrustedOnly" => RepoSignOption::TrustedOnly,
                     // "TrustedAll" is what earlier releases saved for pacman's TrustAll.
                     "TrustAll" | "TrustedAll" => RepoSignOption::TrustAll,
+                    // The strictest option: an unreadable value must not widen trust.
                     other => {
                         self.last_load_warnings.push(format!(
                             "Mirrors: custom repository '{}' sign option '{other}' is not \
-                             known; using 'TrustAll'.",
+                             known; using 'TrustedOnly'.",
                             r.name
                         ));
-                        RepoSignOption::TrustAll
+                        RepoSignOption::TrustedOnly
                     }
                 }),
                 // Kept as written when it is malformed, so the install gate names the problem.
@@ -609,10 +610,9 @@ impl AppState {
                 url: r.url,
             })
             .collect();
-        for problem in crate::core::repos::custom_repos_errors(
-            &self.custom_repos,
-            &self.host_pacman_sections(),
-        ) {
+        // A shorter list must not leave the highlight past its end, or Delete does nothing.
+        self.mirrors_custom_repo_index = 0;
+        for problem in crate::core::repos::custom_repos_errors(&self.custom_repos) {
             self.last_load_warnings.push(format!("Mirrors: {problem}"));
         }
         if self.custom_repos.is_empty() {
@@ -956,6 +956,7 @@ mod tests {
     /// keymaps, locale.gen or reflector.
     fn state_with_fixed_options() -> AppState {
         let mut app = AppState::new(true);
+        app.pacman_host_override = Some(crate::app::repos::test_pacman_host());
         app.keyboard_layout_options = vec!["de".into(), "us".into()];
         app.locale_language_options = vec!["de_DE.UTF-8".into(), "en_US.UTF-8".into()];
         app.locale_encoding_options = vec!["ISO-8859-1".into(), "UTF-8".into()];
@@ -1484,6 +1485,44 @@ sign_option = "TrustedAll"
             Some("0123456789ABCDEF0123456789ABCDEF01234567")
         );
         assert!(app.repository_errors().is_empty());
+    }
+
+    #[test]
+    fn an_unknown_sign_option_loads_as_the_strictest_one() {
+        let mut app = state_with_fixed_options();
+        let text = SIGNED_REPO_WITHOUT_KEY.replace("\"TrustedAll\"", "\"TrustEverything\"");
+        load(&mut app, &text);
+        assert_eq!(
+            app.custom_repos[0].sign_option,
+            Some(crate::core::types::RepoSignOption::TrustedOnly)
+        );
+        assert!(
+            app.last_load_warnings
+                .iter()
+                .any(|w| w.contains("TrustEverything") && w.contains("using 'TrustedOnly'")),
+            "{:?}",
+            app.last_load_warnings
+        );
+    }
+
+    #[test]
+    fn loading_fewer_custom_repositories_resets_the_highlight() {
+        let mut app = state_with_fixed_options();
+        for name in ["a", "b", "c"] {
+            app.custom_repos.push(crate::core::types::CustomRepo {
+                name: name.into(),
+                url: "https://repo.example.org/x".into(),
+                signature: crate::core::types::RepoSignature::Never,
+                sign_option: None,
+                key_fingerprint: None,
+            });
+        }
+        app.mirrors_custom_repo_index = 2;
+        load(&mut app, SIGNED_REPO_WITHOUT_KEY);
+        assert_eq!(app.custom_repos.len(), 1);
+        assert_eq!(app.mirrors_custom_repo_index, 0);
+        app.remove_selected_custom_repo();
+        assert!(app.custom_repos.is_empty(), "the first Delete removes it");
     }
 
     #[test]

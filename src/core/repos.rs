@@ -64,11 +64,13 @@ impl OptionalRepo {
     }
 }
 
-/// Section names a custom repository may not use: `options`, and every official, staging,
-/// unstable, debug and legacy repository, so a custom repository can never shadow or
-/// duplicate one of them.
+/// Section names a custom repository may not use: `options`, `local` (pacman's name for the
+/// database of installed packages, which it refuses to register as a repository), and every
+/// official, staging, unstable, debug and legacy repository, so a custom repository can never
+/// shadow or duplicate one of them.
 pub const RESERVED_SECTION_NAMES: &[&str] = &[
     "options",
+    "local",
     "core",
     "extra",
     "multilib",
@@ -96,15 +98,20 @@ pub const RESERVED_SECTION_NAMES: &[&str] = &[
     "community-staging",
 ];
 
+/// Whether `name` is an official Arch repository section (any of [`RESERVED_SECTION_NAMES`]
+/// except `options` and `local`). Only these sections of the live configuration stay active
+/// in the effective one.
+pub fn is_official_repo(name: &str) -> bool {
+    name != "options" && name != "local" && RESERVED_SECTION_NAMES.contains(&name)
+}
+
 /// Returns why `name` cannot be the section name of a custom repository, or `None`.
 ///
-/// `base_sections` are the sections of the live `/etc/pacman.conf`; `earlier` are the names
-/// of the custom repositories already listed before this one.
-pub fn custom_repo_name_error(
-    name: &str,
-    base_sections: &[String],
-    earlier: &[&str],
-) -> Option<String> {
+/// `earlier` are the names of the custom repositories already listed before this one. A name
+/// of an unofficial section of the live `/etc/pacman.conf` is allowed: the effective
+/// configuration disables those sections (see [`effective_pacman_conf`]), so the custom
+/// repository is how such a repository is added back.
+pub fn custom_repo_name_error(name: &str, earlier: &[&str]) -> Option<String> {
     if name.is_empty() {
         return Some("Repository name must not be empty".into());
     }
@@ -123,13 +130,8 @@ pub fn custom_repo_name_error(
         .any(|r| r.eq_ignore_ascii_case(name))
     {
         return Some(format!(
-            "Repository name '{name}' is reserved for an official repository or pacman's \
-             options"
-        ));
-    }
-    if base_sections.iter().any(|s| s.eq_ignore_ascii_case(name)) {
-        return Some(format!(
-            "Repository '{name}' is already a section of the live /etc/pacman.conf"
+            "Repository name '{name}' is reserved for an official repository, pacman's \
+             options or its local database"
         ));
     }
     if earlier.iter().any(|s| s.eq_ignore_ascii_case(name)) {
@@ -171,14 +173,20 @@ pub fn custom_repo_url_error(url: &str) -> Option<String> {
             "Repository URL '{url}' must start with http://, https:// or ftp://"
         ));
     };
-    let authority = rest.split('/').next().unwrap_or("");
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or("");
-    let host = if host_port.starts_with('[') {
-        host_port
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('[')
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        let Some((host, after)) = bracketed.split_once(']') else {
+            return Some(format!(
+                "Repository URL '{url}' opens an IPv6 address with '[' but never closes it"
+            ));
+        };
+        if !(after.is_empty() || after.starts_with(':')) {
+            return Some(format!(
+                "Repository URL '{url}' has text after the IPv6 address that is not a port"
+            ));
+        }
+        host
     } else {
         host_port.split(':').next().unwrap_or("")
     };
@@ -214,11 +222,11 @@ pub fn needs_key(sig: RepoSignature) -> bool {
 /// Every problem with the custom repositories, each naming the repository and how to fix it.
 /// Used by the add popups (through the single-field rules), configuration load and the
 /// install gate.
-pub fn custom_repos_errors(repos: &[CustomRepo], base_sections: &[String]) -> Vec<String> {
+pub fn custom_repos_errors(repos: &[CustomRepo]) -> Vec<String> {
     let mut errors = Vec::new();
     for (i, repo) in repos.iter().enumerate() {
         let earlier: Vec<&str> = repos[..i].iter().map(|r| r.name.as_str()).collect();
-        if let Some(e) = custom_repo_name_error(&repo.name, base_sections, &earlier) {
+        if let Some(e) = custom_repo_name_error(&repo.name, &earlier) {
             errors.push(format!("{e}."));
         }
         if let Some(e) = custom_repo_url_error(&repo.url) {
@@ -240,6 +248,22 @@ pub fn custom_repos_errors(repos: &[CustomRepo], base_sections: &[String]) -> Ve
         }
     }
     errors
+}
+
+/// The custom repositories that pass every rule of [`custom_repos_errors`]. Lookups build their
+/// configuration from these only, so a hand-edited configuration with, for example, a newline
+/// in a URL cannot inject directives into the file pacman reads.
+pub fn valid_custom_repos(repos: &[CustomRepo]) -> Vec<CustomRepo> {
+    let mut valid: Vec<CustomRepo> = Vec::new();
+    for repo in repos {
+        let earlier: Vec<&str> = valid.iter().map(|r| r.name.as_str()).collect();
+        if custom_repos_errors(std::slice::from_ref(repo)).is_empty()
+            && custom_repo_name_error(&repo.name, &earlier).is_none()
+        {
+            valid.push(repo.clone());
+        }
+    }
+    valid
 }
 
 pub fn signature_name(sig: RepoSignature) -> &'static str {
@@ -280,23 +304,28 @@ fn active_header(line: &str) -> Option<&str> {
     t.strip_prefix('[')?.strip_suffix(']').map(str::trim)
 }
 
-/// `name` when `line` is a commented-out header such as `#[multilib]`.
+/// The text of `line` after exactly one leading `#`, or `None` when `line` is not commented
+/// or is commented twice (`##`). A doubly commented line is a deliberate note in the live
+/// configuration and is never enabled.
+fn single_commented(line: &str) -> Option<&str> {
+    let t = line.trim_start().strip_prefix('#')?.trim_start();
+    (!t.starts_with('#')).then_some(t)
+}
+
+/// `name` when `line` is a commented-out header such as `#[multilib]` (one `#` only).
 fn commented_header(line: &str) -> Option<&str> {
-    let t = line.trim_start().strip_prefix('#')?;
-    active_header(t.trim_start_matches('#'))
+    active_header(single_commented(line)?)
 }
 
-/// The text of `line` without its leading comment markers.
-fn uncomment(line: &str) -> String {
-    line.trim_start()
-        .trim_start_matches('#')
-        .trim_start()
-        .to_string()
-}
-
-/// The directive key of `line` (commented or not), such as `Include` for `#Include = x`.
+/// The directive key of `line` (active or commented once), such as `Include` for
+/// `#Include = x`.
 fn directive_key(line: &str) -> Option<String> {
-    let t = line.trim_start().trim_start_matches('#').trim_start();
+    let t = line.trim_start();
+    let t = if t.starts_with('#') {
+        single_commented(t)?
+    } else {
+        t
+    };
     let (key, _) = t.split_once('=')?;
     let key = key.trim();
     (!key.is_empty() && key.chars().all(|c| c.is_ascii_alphabetic())).then(|| key.to_string())
@@ -320,12 +349,56 @@ pub fn repo_names(conf: &str) -> Vec<String> {
         .collect()
 }
 
+/// The active sections of the live configuration that the effective configuration disables:
+/// every repository that is not an official Arch repository (an EndeavourOS, CachyOS or
+/// Chaotic-AUR section, for example). The installed system has neither their `Include` files
+/// nor their keys, so pacman there would refuse to start with them. A custom repository of the
+/// same name is how the user adds one back.
+pub fn disabled_live_sections(base: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in repo_names(base) {
+        if !is_official_repo(&name) && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 fn find_active(lines: &[String], name: &str) -> Option<usize> {
     lines.iter().position(|l| active_header(l) == Some(name))
 }
 
+/// Line ranges that belong to an active `[options]` section: from its header to its last
+/// active line. Comments there are prose about options (`# [multilib] needs ...`), never a
+/// repository template, because enabling one would split `[options]` in two. The commented
+/// repository templates of the stock file follow the last option, so they stay outside.
+fn options_bodies(lines: &[String]) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    for (start, line) in lines.iter().enumerate() {
+        if active_header(line) != Some("options") {
+            continue;
+        }
+        let end = next_active_after(lines, start).unwrap_or(lines.len());
+        let last_active = (start..end)
+            .rev()
+            .find(|&i| {
+                let t = lines[i].trim();
+                !t.is_empty() && !t.starts_with('#')
+            })
+            .unwrap_or(start);
+        ranges.push(start..last_active + 1);
+    }
+    ranges
+}
+
+/// Whether line `idx` is a commented `[name]` header that may be enabled.
+fn is_template_header(lines: &[String], idx: usize, name: &str) -> bool {
+    commented_header(&lines[idx]) == Some(name)
+        && !options_bodies(lines).iter().any(|r| r.contains(&idx))
+}
+
 fn find_commented(lines: &[String], name: &str) -> Option<usize> {
-    lines.iter().position(|l| commented_header(l) == Some(name))
+    (0..lines.len()).find(|&i| is_template_header(lines, i, name))
 }
 
 /// The first active header after `idx`.
@@ -347,10 +420,13 @@ fn comment_out_section(lines: &mut [String], header: usize) {
 }
 
 /// Enables the commented section starting at `header`: the header and its own `Include` and
-/// `Server` lines (the commented directives directly below it). Commented `SigLevel` or
-/// `Usage` lines stay commented. A section without any source gets the mirrorlist include.
+/// `Server` lines (the commented directives directly below it), each losing exactly one `#`.
+/// Commented `SigLevel` or `Usage` lines and doubly commented lines stay as they are. A
+/// section without any source gets the mirrorlist include.
 fn uncomment_section(lines: &mut Vec<String>, header: usize) {
-    lines[header] = uncomment(&lines[header]);
+    lines[header] = single_commented(&lines[header])
+        .expect("only commented headers are enabled")
+        .to_string();
     let mut i = header + 1;
     let mut has_source = false;
     while i < lines.len() {
@@ -359,10 +435,21 @@ fn uncomment_section(lines: &mut Vec<String>, header: usize) {
         if !t.starts_with('#') || commented_header(line).is_some() {
             break;
         }
+        let Some(text) = single_commented(line) else {
+            // `##Server = ...`: a disabled line of this section, kept disabled.
+            let inner = t.trim_start_matches('#').trim_start();
+            match inner.split_once('=') {
+                Some((k, _)) if REPO_DIRECTIVES.contains(&k.trim()) => {
+                    i += 1;
+                    continue;
+                }
+                _ => break,
+            }
+        };
         match directive_key(line) {
             Some(k) if REPO_DIRECTIVES.contains(&k.as_str()) => {
                 if k == "Include" || k == "Server" {
-                    lines[i] = uncomment(line);
+                    lines[i] = text.to_string();
                     has_source = true;
                 }
             }
@@ -396,27 +483,43 @@ fn append_section(lines: &mut Vec<String>, name: &str) {
     lines.push(MIRRORLIST_INCLUDE.into());
 }
 
-/// Makes `[{base}-testing]` active directly before the active `[{base}]` section.
+/// Makes exactly one `[{base}-testing]` active, directly before the active `[{base}]`
+/// section. Other active copies are commented out, since pacman refuses a repository that is
+/// registered twice.
 fn enable_testing_before(lines: &mut Vec<String>, base: &str) {
     let testing = format!("{base}-testing");
+    let actives = |lines: &[String]| -> Vec<usize> {
+        (0..lines.len())
+            .filter(|&i| active_header(&lines[i]) == Some(testing.as_str()))
+            .collect()
+    };
     let Some(base_idx) = find_active(lines, base) else {
         // No base section to sit before: the testing section goes last, so it still wins
         // over nothing it should not.
-        if find_active(lines, &testing).is_none() {
+        let found = actives(lines);
+        for &t in found.iter().skip(1) {
+            comment_out_section(lines, t);
+        }
+        if found.is_empty() {
             append_section(lines, &testing);
         }
         return;
     };
-    if let Some(t) = find_active(lines, &testing) {
-        if t < base_idx && next_active_after(lines, t) == Some(base_idx) {
-            return;
+    let keep = actives(lines)
+        .into_iter()
+        .find(|&t| t < base_idx && next_active_after(lines, t) == Some(base_idx));
+    for t in actives(lines) {
+        if Some(t) != keep {
+            comment_out_section(lines, t);
         }
-        comment_out_section(lines, t);
+    }
+    if keep.is_some() {
+        return;
     }
     let base_idx = find_active(lines, base).expect("commenting does not remove the base");
-    let candidate = lines[..base_idx]
-        .iter()
-        .rposition(|l| commented_header(l) == Some(testing.as_str()))
+    let candidate = (0..base_idx)
+        .rev()
+        .find(|&t| is_template_header(lines, t, &testing))
         .filter(|&t| (t + 1..base_idx).all(|i| active_header(&lines[i]).is_none()));
     match candidate {
         Some(t) => uncomment_section(lines, t),
@@ -425,13 +528,21 @@ fn enable_testing_before(lines: &mut Vec<String>, base: &str) {
 }
 
 /// The effective pacman.conf: `base` (the live `/etc/pacman.conf`) with the selected
-/// optional sections enabled, deselected ones that `base` has active commented out, and the
-/// custom repositories appended. Only the touched lines change; comments and options stay.
+/// optional sections enabled, deselected ones that `base` has active commented out, every
+/// unofficial live section commented out (see [`disabled_live_sections`]), and the custom
+/// repositories appended. Only the touched lines change; comments and options stay.
 ///
 /// Testing sections sit directly before their base section, because pacman takes a package
 /// from the first repository that has it.
 pub fn effective_pacman_conf(base: &str, sel: RepoSelection, custom: &[CustomRepo]) -> String {
     let mut lines: Vec<String> = base.lines().map(str::to_string).collect();
+
+    while let Some(idx) = lines
+        .iter()
+        .position(|l| active_header(l).is_some_and(|h| h != "options" && !is_official_repo(h)))
+    {
+        comment_out_section(&mut lines, idx);
+    }
 
     let wanted = [
         ("multilib", sel.multilib),
@@ -472,6 +583,25 @@ pub fn effective_pacman_conf(base: &str, sel: RepoSelection, custom: &[CustomRep
     }
     out
 }
+
+/// A minimal stock configuration for a dry run on a host without `/etc/pacman.conf` (a
+/// development machine that is not Arch): `[options]`, core and extra, and a commented
+/// `[multilib]`. A live install never uses it.
+pub const BUILTIN_STOCK_PACMAN_CONF: &str = "[options]\n\
+HoldPkg = pacman glibc\n\
+Architecture = auto\n\
+CheckSpace\n\
+SigLevel = Required DatabaseOptional\n\
+LocalFileSigLevel = Optional\n\
+\n\
+[core]\n\
+Include = /etc/pacman.d/mirrorlist\n\
+\n\
+[extra]\n\
+Include = /etc/pacman.d/mirrorlist\n\
+\n\
+#[multilib]\n\
+#Include = /etc/pacman.d/mirrorlist\n";
 
 /// The database directory of a pacman.conf (`DBPath` in `[options]`, default
 /// `/var/lib/pacman/`).
@@ -584,7 +714,8 @@ pub fn parse_sg(stdout: &str) -> Vec<(String, usize)> {
 /// `unsynced` are the repositories of the effective configuration that have no database on
 /// the live system (testing, custom, or multilib the host never enabled). A name found
 /// nowhere is [`PackageLookup::Unverified`] when there is any, else
-/// [`PackageLookup::NotFound`]. A pacman that cannot run counts as not found.
+/// [`PackageLookup::NotFound`]. When pacman cannot run, every name is
+/// [`PackageLookup::NotFound`]: nothing was looked up, so nothing is "only unverifiable".
 pub fn lookup_packages(
     names: &[&str],
     unsynced: &[String],
@@ -596,7 +727,10 @@ pub fn lookup_packages(
     if !wanted.is_empty() {
         let mut args = vec!["-Si", "--"];
         args.extend(wanted.iter().copied());
-        let found = query(&args).map(|s| parse_si(&s)).unwrap_or_default();
+        let Some(stdout) = query(&args) else {
+            return vec![PackageLookup::NotFound; names.len()];
+        };
+        let found = parse_si(&stdout);
         for (i, n) in names.iter().enumerate() {
             results[i] = found
                 .iter()
@@ -613,7 +747,13 @@ pub fn lookup_packages(
     if !missing.is_empty() {
         let mut args = vec!["-Sg", "--"];
         args.extend(missing.iter().copied());
-        let groups = query(&args).map(|s| parse_sg(&s)).unwrap_or_default();
+        let Some(stdout) = query(&args) else {
+            return results
+                .into_iter()
+                .map(|r| r.unwrap_or(PackageLookup::NotFound))
+                .collect();
+        };
+        let groups = parse_sg(&stdout);
         for (i, n) in names.iter().enumerate() {
             if results[i].is_none()
                 && let Some((g, members)) = groups.iter().find(|(g, _)| g == n)
@@ -680,9 +820,11 @@ mod tests {
 
     #[test]
     fn custom_repo_names() {
-        let base = vec!["options".to_string(), "core".into(), "endeavouros".into()];
-        assert_eq!(custom_repo_name_error("myrepo", &base, &[]), None);
-        assert_eq!(custom_repo_name_error("my_repo.v2-x", &base, &[]), None);
+        assert_eq!(custom_repo_name_error("myrepo", &[]), None);
+        assert_eq!(custom_repo_name_error("my_repo.v2-x", &[]), None);
+        // An unofficial live section is disabled in the effective configuration, so a custom
+        // repository is how it comes back.
+        assert_eq!(custom_repo_name_error("endeavouros", &[]), None);
         for bad in [
             "",
             "-x",
@@ -698,11 +840,21 @@ mod tests {
             "kde-unstable",
             "community",
             "testing",
-            "endeavouros",
+            "local",
+            "LOCAL",
         ] {
-            assert!(custom_repo_name_error(bad, &base, &[]).is_some(), "{bad:?}");
+            assert!(custom_repo_name_error(bad, &[]).is_some(), "{bad:?}");
         }
-        assert!(custom_repo_name_error("dup", &base, &["dup"]).is_some());
+        assert!(custom_repo_name_error("dup", &["dup"]).is_some());
+    }
+
+    #[test]
+    fn local_is_refused_because_pacman_reserves_it() {
+        let e = custom_repo_name_error("local", &[]).expect("refused");
+        assert!(e.contains("local database"), "{e}");
+        assert!(!is_official_repo("local"));
+        assert!(!is_official_repo("options"));
+        assert!(is_official_repo("extra-testing"));
     }
 
     #[test]
@@ -713,6 +865,8 @@ mod tests {
             "ftp://mirror.example/x",
             "https://user@host.example/x",
             "http://[::1]:8000/x",
+            "http://[::1]/x",
+            "https://host.example?arch=$arch",
         ] {
             assert_eq!(custom_repo_url_error(ok), None, "{ok}");
         }
@@ -729,6 +883,12 @@ mod tests {
             "https://host/a\nServer = http://evil",
             "https://a https://b",
             "gopher://host",
+            "https://?x",
+            "https://user@?x",
+            "http://[::1/repo",
+            "http://[::1",
+            "http://[]/repo",
+            "http://[::1]x/repo",
         ] {
             assert!(custom_repo_url_error(bad).is_some(), "{bad:?}");
         }
@@ -747,26 +907,37 @@ mod tests {
 
     #[test]
     fn signed_custom_repos_need_a_fingerprint() {
-        let base = vec!["core".to_string()];
-        assert!(custom_repos_errors(&[repo("a", RepoSignature::Never, None)], &base).is_empty());
+        assert!(custom_repos_errors(&[repo("a", RepoSignature::Never, None)]).is_empty());
         for sig in [RepoSignature::Optional, RepoSignature::Required] {
-            let errs = custom_repos_errors(&[repo("a", sig, None)], &base);
+            let errs = custom_repos_errors(&[repo("a", sig, None)]);
             assert_eq!(errs.len(), 1, "{errs:?}");
             assert!(errs[0].contains("no key fingerprint"), "{errs:?}");
             assert!(errs[0].contains("Mirrors & Repositories"), "{errs:?}");
-            assert!(
-                custom_repos_errors(&[repo("a", sig, Some(&"0a".repeat(20)))], &base).is_empty()
-            );
-            assert!(!custom_repos_errors(&[repo("a", sig, Some("123"))], &base).is_empty());
+            assert!(custom_repos_errors(&[repo("a", sig, Some(&"0a".repeat(20)))]).is_empty());
+            assert!(!custom_repos_errors(&[repo("a", sig, Some("123"))]).is_empty());
         }
-        let dup = custom_repos_errors(
-            &[
-                repo("a", RepoSignature::Never, None),
-                repo("a", RepoSignature::Never, None),
-            ],
-            &base,
-        );
+        let dup = custom_repos_errors(&[
+            repo("a", RepoSignature::Never, None),
+            repo("a", RepoSignature::Never, None),
+        ]);
         assert_eq!(dup.len(), 1, "{dup:?}");
+    }
+
+    #[test]
+    fn only_valid_custom_repos_reach_lookups() {
+        let mut injected = repo("inj", RepoSignature::Never, None);
+        injected.url = "https://repo.example.org/x\n[evil]\nServer = https://evil".into();
+        let mut bad_name = repo("a\nb", RepoSignature::Never, None);
+        bad_name.url = "https://repo.example.org/y".into();
+        let valid = valid_custom_repos(&[
+            repo("good", RepoSignature::Never, None),
+            injected,
+            bad_name,
+            repo("good", RepoSignature::Never, None),
+            repo("nokey", RepoSignature::Required, None),
+        ]);
+        let names: Vec<&str> = valid.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["good"]);
     }
 
     #[test]
@@ -849,6 +1020,184 @@ Description     : Minimal package set\n\
         assert_eq!(
             lookup_packages(&["x"], &[], &|_| None)[0],
             PackageLookup::NotFound
+        );
+    }
+
+    #[test]
+    fn a_pacman_that_cannot_run_finds_nothing_even_with_unsynced_repositories() {
+        let unsynced = ["myrepo".to_string()];
+        assert_eq!(
+            lookup_packages(&["x", "y"], &unsynced, &|_| None),
+            [PackageLookup::NotFound, PackageLookup::NotFound]
+        );
+        // -Si ran, -Sg could not: what -Si found stays, the rest is not found.
+        let si_only = |args: &[&str]| (args[0] == "-Si").then(|| SI.to_string());
+        let got = lookup_packages(&["base", "nothere"], &unsynced, &si_only);
+        assert!(matches!(&got[0], PackageLookup::Package { name, .. } if name == "base"));
+        assert_eq!(got[1], PackageLookup::NotFound);
+    }
+
+    fn conf_lines(base: &str, sel: RepoSelection) -> Vec<String> {
+        effective_pacman_conf(base, sel, &[])
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn doubly_commented_lines_stay_commented() {
+        let base = "[options]\nArchitecture = auto\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n\n\
+                    #[multilib]\n##Server = https://old.example/$repo\n#Include = /etc/pacman.d/mirrorlist\n";
+        let lines = conf_lines(
+            base,
+            RepoSelection {
+                multilib: true,
+                testing: false,
+            },
+        );
+        assert!(lines.contains(&"[multilib]".to_string()), "{lines:?}");
+        assert!(
+            lines.contains(&"##Server = https://old.example/$repo".to_string()),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(&"Include = /etc/pacman.d/mirrorlist".to_string()),
+            "{lines:?}"
+        );
+        assert_eq!(uncomment_once("##Include = x"), None);
+        assert_eq!(commented_header("##[multilib]"), None);
+        assert_eq!(commented_header("# [multilib]"), Some("multilib"));
+
+        // A doubly commented header is no template: a new section is appended instead.
+        let base = "[options]\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n\n##[multilib]\n##Include = /x\n";
+        let lines = conf_lines(
+            base,
+            RepoSelection {
+                multilib: true,
+                testing: false,
+            },
+        );
+        assert!(lines.contains(&"##[multilib]".to_string()), "{lines:?}");
+        assert!(lines.contains(&"##Include = /x".to_string()), "{lines:?}");
+        assert_eq!(repo_names(&lines.join("\n")), ["core", "multilib"]);
+    }
+
+    fn uncomment_once(line: &str) -> Option<&str> {
+        single_commented(line)
+    }
+
+    #[test]
+    fn duplicate_testing_sections_are_reduced_to_one_before_the_base() {
+        let base = "[options]\n\n[core-testing]\nInclude = /etc/pacman.d/mirrorlist\n\n\
+                    [core]\nInclude = /etc/pacman.d/mirrorlist\n\n\
+                    [core-testing]\nServer = https://dup.example/$repo\n\n\
+                    [extra]\nInclude = /etc/pacman.d/mirrorlist\n";
+        let conf = effective_pacman_conf(
+            base,
+            RepoSelection {
+                multilib: false,
+                testing: true,
+            },
+            &[],
+        );
+        assert_eq!(
+            repo_names(&conf),
+            ["core-testing", "core", "extra-testing", "extra"],
+            "{conf}"
+        );
+        assert!(
+            conf.contains("#Server = https://dup.example/$repo"),
+            "{conf}"
+        );
+
+        // Two active copies, neither directly before the base: both go, one is added there.
+        let base = "[options]\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n\n\
+                    [core-testing]\nInclude = /a\n\n[core-testing]\nInclude = /b\n\n\
+                    [extra]\nInclude = /etc/pacman.d/mirrorlist\n";
+        let conf = effective_pacman_conf(
+            base,
+            RepoSelection {
+                multilib: false,
+                testing: true,
+            },
+            &[],
+        );
+        assert_eq!(
+            repo_names(&conf),
+            ["core-testing", "core", "extra-testing", "extra"],
+            "{conf}"
+        );
+    }
+
+    #[test]
+    fn header_like_prose_inside_options_is_never_enabled() {
+        let base = "[options]\n# 32-bit software needs\n# [multilib]\nArchitecture = auto\n\n\
+                    #[core-testing]\n#Include = /etc/pacman.d/mirrorlist\n\n\
+                    [core]\nInclude = /etc/pacman.d/mirrorlist\n\n\
+                    [extra]\nInclude = /etc/pacman.d/mirrorlist\n";
+        let conf = effective_pacman_conf(
+            base,
+            RepoSelection {
+                multilib: true,
+                testing: true,
+            },
+            &[],
+        );
+        assert!(conf.contains("# [multilib]\nArchitecture = auto"), "{conf}");
+        assert_eq!(
+            section_names(&conf),
+            [
+                "options",
+                "core-testing",
+                "core",
+                "extra-testing",
+                "extra",
+                "multilib-testing",
+                "multilib"
+            ],
+            "the template after the last option is used, the prose is not: {conf}"
+        );
+    }
+
+    #[test]
+    fn unofficial_live_sections_are_disabled() {
+        let base = "[options]\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n\n\
+                    [endeavouros]\nSigLevel = PackageRequired\nInclude = /etc/pacman.d/endeavouros-mirrorlist\n\n\
+                    [extra]\nInclude = /etc/pacman.d/mirrorlist\n\n\
+                    [chaotic-aur]\nInclude = /etc/pacman.d/chaotic-mirrorlist\n";
+        assert_eq!(disabled_live_sections(base), ["endeavouros", "chaotic-aur"]);
+        let conf = effective_pacman_conf(base, RepoSelection::default(), &[]);
+        assert_eq!(repo_names(&conf), ["core", "extra"], "{conf}");
+        assert!(
+            conf.contains("#[endeavouros]\n#SigLevel = PackageRequired\n#Include = /etc/pacman.d/endeavouros-mirrorlist"),
+            "{conf}"
+        );
+        // Added back as a custom repository, it is active once, at the end.
+        let conf = effective_pacman_conf(
+            base,
+            RepoSelection::default(),
+            &[repo("endeavouros", RepoSignature::Never, None)],
+        );
+        assert_eq!(
+            repo_names(&conf),
+            ["core", "extra", "endeavouros"],
+            "{conf}"
+        );
+        assert!(disabled_live_sections(STOCK_LIKE).is_empty());
+    }
+
+    const STOCK_LIKE: &str = "[options]\n\n#[core-testing]\n#Include = /etc/pacman.d/mirrorlist\n\n\
+                              [core]\nInclude = /etc/pacman.d/mirrorlist\n\n[extra]\nInclude = /etc/pacman.d/mirrorlist\n";
+
+    #[test]
+    fn the_stock_file_is_unchanged_without_a_selection() {
+        assert_eq!(
+            effective_pacman_conf(STOCK_LIKE, RepoSelection::default(), &[]),
+            STOCK_LIKE
+        );
+        assert_eq!(
+            effective_pacman_conf(BUILTIN_STOCK_PACMAN_CONF, RepoSelection::default(), &[]),
+            BUILTIN_STOCK_PACMAN_CONF
         );
     }
 

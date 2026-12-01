@@ -32,6 +32,7 @@ const STATES: [SecureBootState; 4] = [
 /// An automatic-mode state that passes every install requirement.
 fn ready_state(uefi: bool, bootloader: usize, secure_boot: SecureBootState) -> AppState {
     let mut state = AppState::new(true);
+    state.pacman_host_override = Some(crate::app::repos::test_pacman_host());
     state.firmware_uefi_override = Some(uefi);
     state.secure_boot_override = Some(secure_boot);
     state.bootloader_index = bootloader;
