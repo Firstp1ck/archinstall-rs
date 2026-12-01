@@ -3,6 +3,8 @@
 Analysis of the EFISTUB implementation in `src/core/services/bootloader.rs` (match arm `2`, lines 316-371)
 and related files (`sysconfig.rs`, `system.rs`, `flow.rs`).
 
+The analysis below is kept as written; line numbers refer to the code at that time. Each issue has a **Status** line reconciled against the current code.
+
 ---
 
 ## Critical Issues
@@ -45,6 +47,8 @@ vmlinuz-linux $OPTS initrd=\intel-ucode.img initrd=\initramfs-linux.img
 at lines 281-286. UKI mode is unaffected because mkinitcpio embeds microcode
 into the unified image.
 
+**Status:** Resolved. `detect_microcode()` (`src/core/services/bootloader.rs:55-64`) feeds the microcode image into the `efibootmgr` entries (`bootloader.rs:724-725`), `startup.nsh` (`bootloader.rs:657-659`) and the ESP copy (`bootloader.rs:651-655`). systemd-boot entries get the same `initrd` line (`bootloader.rs:75-76`, `:492`), and Limine entries get `module_path` for it (`bootloader.rs:343-348`).
+
 ---
 
 ### 2. No UEFI fallback path (`EFI/BOOT/BOOTX64.EFI`) for non-UKI EFISTUB
@@ -71,6 +75,8 @@ and works at the fallback path). Consider showing a warning in the TUI info pane
 or validation step when EFISTUB is chosen without UKI.
 
 **Impact:** Critical on affected firmware — system will not boot if NVRAM is lost.
+
+**Status:** Partly resolved; the missing `BOOTX64.EFI` fallback for non-UKI is still open by design. The recommended fixes exist: the TUI notes that non-UKI Efistub has no `EFI/BOOT/BOOTX64.EFI` and recommends UKI (`src/render/sections/info/bootloader.rs:46-55`), and a non-UKI install fails when no firmware entry was created (`bootloader.rs:775`). UKI installs copy the UKI to `EFI/BOOT/BOOTX64.EFI` (`bootloader.rs:561-562`). Non-UKI installs still have no standard fallback path: if NVRAM is lost, they boot only through a UEFI shell running `startup.nsh`.
 
 ---
 
@@ -108,6 +114,8 @@ Exec = /bin/sh -c "... regenerate startup.nsh ..."
 **Impact:** Medium — only matters if root UUID changes after install or startup.nsh
 is the active boot method.
 
+**Status:** Resolved, with a different mechanism than proposed. A helper at `/usr/local/sbin/archinstall-efistub-refresh` (`bootloader.rs:14`, `:664-686`) copies the kernels to the ESP and rewrites `startup.nsh`. A mkinitcpio post hook (`archinstall-efistub`) reruns it after every initramfs rebuild (`bootloader.rs:689-700`), so kernel, microcode and firmware updates are covered. The root options are baked in at install time, so a later root UUID change still needs a manual rerun.
+
 ---
 
 ## Moderate Issues
@@ -132,6 +140,8 @@ done
 
 **Impact:** Medium — clutters firmware boot menu; can fill NVRAM on repeated installs.
 
+**Status:** Resolved. `efistub_nvram_cleanup_snippet` (`bootloader.rs:176-218`) deletes this installer's entries by exact label and, when known, ESP `PARTUUID` before `--create`; it is used for both UKI and non-UKI (`bootloader.rs:586`, `:703`). It does not touch other entries.
+
 ---
 
 ### 5. No boot order management after entry creation
@@ -153,6 +163,8 @@ Or use `efibootmgr --create` with `--active` (it's the default, but being explic
 doesn't hurt).
 
 **Impact:** Low-Medium — firmware-specific; most UEFI implementations handle this.
+
+**Status:** Resolved. After creating entries, the installer moves the primary entry to the front of `BootOrder` (`efibootmgr -o`) and sets `BootNext` (`-n`) (`bootloader.rs:615-624`, `:758-766`; `-n` at `:623`, `:765`).
 
 ---
 
@@ -191,6 +203,8 @@ Or use a simpler approach — prepend `FS0:` (the ESP is almost always FS0).
 **Impact:** Low-Medium — depends on firmware UEFI Shell behavior; many auto-set CWD
 to the ESP.
 
+**Status:** Resolved. `startup.nsh` loops over `FS0`-`FS9`, looks for the kernel under `\EFI\Linux\`, and uses `%d:` prefixes for the kernel and initrds (`bootloader.rs:673-680`; the loop is at `:675`).
+
 ---
 
 ### 7. Double `bash -lc` nesting in systemd-boot loader.conf
@@ -218,6 +232,8 @@ cmds.push(chroot_cmd(
     "cat > /boot/loader/loader.conf <<EOF\n...\nEOF",
 ));
 ```
+
+**Status:** Resolved. `loader.conf` is written through the single `chroot_cmd` wrapper with no inner `bash -lc`, at the resolved ESP path (`bootloader.rs:465-467`).
 
 ---
 
@@ -266,6 +282,8 @@ fallback is still reachable via the efibootmgr NVRAM entry.
 
 **Impact:** Low — edge case where default UKI is broken but fallback works.
 
+**Status:** Partly resolved. The mkinitcpio post hook copies the default UKI and uses the fallback UKI only when the default is absent (`bootloader.rs:566-582`, loop at `:573`). An existing but broken default UKI still wins, so `EFI/BOOT/BOOTX64.EFI` stays broken in that case. The fallback UKI remains reachable through its own firmware entry (`bootloader.rs:610`).
+
 ---
 
 ### 10. `efibootmgr` error handling uses `||` chaining that swallows the second entry's status
@@ -288,30 +306,34 @@ entire `if` block is skipped silently. Consider logging this case.
 
 **Impact:** Low — informational.
 
+**Status:** Resolved. The skipped case now prints `WARNING: efivarfs unavailable; skipping EFISTUB NVRAM entry creation` with diagnostics (`bootloader.rs:767-773`). Without UKI the install then fails because no entry was registered (`bootloader.rs:775`); with UKI the copy at `EFI/BOOT/BOOTX64.EFI` keeps the disk bootable.
+
 ---
 
 ## Summary Table
 
-| # | Issue | Severity | Effort |
+| # | Issue | Severity (original) | Status |
 |---|-------|----------|--------|
-| 1 | Missing microcode initrd | High | Low |
-| 2 | No UEFI fallback for non-UKI | Critical | Medium |
-| 3 | No pacman hook for non-UKI | Medium | Low |
-| 4 | Duplicate efibootmgr entries | Medium | Low |
-| 5 | No boot order management | Low-Med | Low |
-| 6 | startup.nsh missing FS prefix | Low-Med | Low |
-| 7 | Double bash -lc nesting (systemd-boot) | Low | Trivial |
-| 8 | Hardcoded kernel name | Medium | Medium |
-| 9 | UKI fallback hook copies only default | Low | Low |
-| 10 | Silent efivarfs failure | Low | Trivial |
+| 1 | Missing microcode initrd | High | Resolved |
+| 2 | No UEFI fallback for non-UKI | Critical | Partly resolved (warning and install failure added; no `BOOTX64.EFI` for non-UKI) |
+| 3 | No pacman hook for non-UKI | Medium | Resolved (mkinitcpio post hook) |
+| 4 | Duplicate efibootmgr entries | Medium | Resolved |
+| 5 | No boot order management | Low-Med | Resolved |
+| 6 | startup.nsh missing FS prefix | Low-Med | Resolved |
+| 7 | Double bash -lc nesting (systemd-boot) | Low | Resolved |
+| 8 | Hardcoded kernel name | Medium | Resolved |
+| 9 | UKI fallback hook copies only default | Low | Partly resolved (a broken default still wins) |
+| 10 | Silent efivarfs failure | Low | Resolved |
 
 ---
 
 ## Recommended Priority
 
-1. **Fix #1** (microcode) — straightforward, high impact
-2. **Fix #2** (non-UKI fallback) — either add a TUI warning or strongly recommend UKI
-3. **Fix #8** (multi-kernel) — common user scenario
-4. **Fix #3** (pacman hook) — parity with UKI and Limine paths
-5. **Fix #4** (duplicate entries) — quality of life
-6. Remaining items as time allows
+Original list, with current state. Only the items below still have open work.
+
+1. ~~Fix #1 (microcode)~~ Done.
+2. Fix #2 (non-UKI fallback): the TUI warning and install failure are done. No standard fallback path exists for non-UKI; the practical answer is to use UKI.
+3. ~~Fix #8 (multi-kernel)~~ Done.
+4. ~~Fix #3 (pacman hook)~~ Done.
+5. ~~Fix #4 (duplicate entries)~~ Done.
+6. Remaining: #9 (a broken default UKI still wins at `EFI/BOOT/BOOTX64.EFI`).
