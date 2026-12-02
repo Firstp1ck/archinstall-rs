@@ -75,7 +75,7 @@ pub fn redact_command_for_logging(command: &str) -> String {
 /// logs inside the effective-configuration step, and mirror credentials travel in userinfo.
 /// The authority ends at the first `/`, `?`, `#` or whitespace, as in a URL; its last `@`
 /// separates userinfo from the host, so an unencoded `@` in a password is masked as well.
-fn mask_url_userinfo(text: &str) -> String {
+pub(crate) fn mask_url_userinfo(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(idx) = rest.find("://") {

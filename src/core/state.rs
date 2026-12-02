@@ -937,6 +937,8 @@ impl AppState {
         }
         let now = chrono::Local::now();
         let ts = now.format("%Y-%m-%d %H:%M:%S");
+        // Load warnings and repository messages quote URLs, which may carry mirror credentials.
+        let msg = crate::common::utils::mask_url_userinfo(msg);
         let _ = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
