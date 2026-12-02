@@ -3,7 +3,7 @@
 The installer can save and load configuration as TOML for reproducible installs, sharing presets, and automation-oriented workflows.
 
 - **In-app**: Save and load from the TUI works today.
-- **CLI**: The `--config` flag is not implemented yet; loading from the command line is planned.
+- **CLI**: The `--config` flag is not implemented yet; loading from the command line and unattended installs are planned for v0.4.0 (see [ROADMAP.md](ROADMAP.md)).
 
 Repository examples:
 
@@ -30,6 +30,23 @@ regions = ["United States          US   189"]
 optional_repos = ["multilib"]
 custom_servers = []
 custom_repos = []
+# optional_repos: any of "multilib", "testing", "AUR". An aur_helper ("yay" or "paru") also
+# selects AUR.
+# Custom repositories end up last in the installed /etc/pacman.conf:
+# [[mirrors.custom_repos]]
+# name = "vendor"                                   # not options, local or an official repo
+# url = "https://vendor.example/$repo/os/$arch"     # http, https or ftp; not file://
+# signature = "Required"                            # "Never" | "Optional" | "Required"
+# sign_option = "TrustedOnly"                       # optional: "TrustedOnly" | "TrustAll"
+# key_fingerprint = "0123456789ABCDEF0123456789ABCDEF01234567"
+# signature is written as pacman's SigLevel keyword: "Optional" accepts unsigned packages and
+# databases and checks signatures that are present. Releases up to 0.2.3 wrote "Optional" as
+# "PackageRequired DatabaseOptional"; use "Required" if you relied on signed packages.
+# key_fingerprint is required unless signature = "Never" (spaces are allowed). Files from
+# earlier releases load: sign_option "TrustedAll" is read as pacman's "TrustAll" (an unknown
+# sign_option loads as "TrustedOnly" with a warning), and a signed
+# repository without key_fingerprint loads with a warning and blocks the install until you
+# remove it and add it again with its fingerprint, or add key_fingerprint here.
 
 [disks]
 mode = "Best-effort partition layout"
@@ -42,6 +59,9 @@ mode = "Best-effort partition layout"
 # wipe = true  # saved for older releases; always true (see the [disks].wipe note above)
 
 [disk_encryption]
+# "LUKS" encrypts the root of the Best-effort layout. Manual layouts mark partitions instead
+# (`encrypt = true` on a ROOT or OTHER entry of the saved partition list); pre-mounted mode
+# uses the LUKS volumes you opened. The passphrase is never saved.
 encryption_type = "None"
 
 [swap]

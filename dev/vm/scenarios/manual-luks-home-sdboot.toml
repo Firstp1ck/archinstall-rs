@@ -1,0 +1,117 @@
+# Manual layout with an unencrypted ext4 root and an encrypted /home (F09).
+#
+# Before F09 the editor never asked about encryption, so a manual layout could not encrypt
+# anything from the TUI; a config with `encrypt = true` on /home got the mapper "crypthome",
+# no /etc/crypttab entry (the installed system never opened it) and the root's encrypt hook
+# and options although the root was plain. Now /home is opened as crypt-home through
+# /etc/crypttab at boot, and the root boots with plain `root=UUID=`.
+#
+# Owner: fix/p1-storage (F09). Status: see the README table.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Manual Partitioning"
+label = "gpt"
+wipe = true
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "systemd-boot"
+
+[system]
+hostname = "vmhlukshome"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+description = "Manual ESP + plain ext4 root + LUKS2 /home (crypt-home via crypttab), systemd-boot"
+owner = "fix/p1-storage"
+status = "validated"
+firmware = "uefi"
+install_timeout = 2400
+boot_timeout = 420
+
+[credentials]
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+luks_passphrase = "lukspass42"
+
+[install]
+disk_mode = "manual"
+target_disk = "/dev/vda"
+partitions = [
+  { kind = "BOOT", fs = "fat32", mountpoint = "/boot", size_gib = 1 },
+  { kind = "ROOT", fs = "ext4", mountpoint = "/", size_gib = 12 },
+  { kind = "OTHER", fs = "ext4", mountpoint = "/home", encrypt = true },
+]
+
+[[assert]]
+name = "/home is on dm-crypt under the mapper crypt-home"
+cmd = "sh -c 'echo $(findmnt -no SOURCE /home) $(lsblk -nso TYPE \"$(findmnt -nvo SOURCE /home)\" | head -n1)'"
+equals = "/dev/mapper/crypt-home crypt"
+
+[[assert]]
+name = "the root is not encrypted"
+cmd = "sh -c 'lsblk -nso TYPE \"$(findmnt -nvo SOURCE /)\" | grep -c crypt'"
+equals = "0"
+
+[[assert]]
+name = "/etc/crypttab has exactly the /home line, mode 600"
+cmd = "sh -c 'echo $(grep -cv \"^[[:space:]]*\\(#\\|$\\)\" /etc/crypttab) $(awk \"!/^#/ && NF {print \\$1, \\$3, \\$4}\" /etc/crypttab) $(stat -c %a /etc/crypttab)'"
+equals = "1 crypt-home none luks 600"
+
+[[assert]]
+name = "the crypttab UUID is the LUKS UUID of partition 3"
+cmd = "sh -c 'test \"$(awk \"!/^#/ && NF {print \\$2}\" /etc/crypttab)\" = \"UUID=$(cryptsetup luksUUID /dev/vda3)\" && echo same'"
+equals = "same"
+
+[[assert]]
+name = "kernel options carry no LUKS unlock for the plain root"
+cmd = "sh -c 'grep -cE \"(rd.luks.name|cryptdevice)=\" /proc/cmdline'"
+equals = "0"
+
+[[assert]]
+name = "no failed units"
+cmd = "systemctl --failed --no-legend --plain | wc -l"
+equals = "0"

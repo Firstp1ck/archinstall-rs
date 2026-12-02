@@ -9,6 +9,7 @@ use crate::app::{AppState, Focus, Screen};
 pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
     // Reset click targets for this render
     app.install_click_targets.clear();
+    let uki_offered = app.uki_offered();
     // If installation is running (or has progress data), render a two-pane progress UI
     if app.install_running || !app.install_section_titles.is_empty() {
         // Make left pane wider (40 cols) and right pane narrower during installation
@@ -100,15 +101,12 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
             names.sort();
             items.push(format!("Regions: {}", names.join(", ")));
         }
-        if !app.optional_repos_selected.is_empty() {
-            let mut names: Vec<String> = app
-                .optional_repos_selected
-                .iter()
-                .filter_map(|&i| app.optional_repos_options.get(i).cloned())
-                .collect();
-            names.sort();
-            items.push(format!("Optional repos: {}", names.join(", ")));
-            if app.aur_selected {
+        if !app.optional_repos.is_empty() {
+            items.push(format!(
+                "Optional repos: {}",
+                app.optional_repo_names().join(", ")
+            ));
+            if app.aur_selected() {
                 let helper = match app.aur_helper_index {
                     Some(0) => "yay",
                     Some(1) => "paru",
@@ -124,7 +122,8 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
             ));
         }
         if !app.custom_repos.is_empty() {
-            items.push(format!("Custom repos: {}", app.custom_repos.len()));
+            let names: Vec<&str> = app.custom_repos.iter().map(|r| r.name.as_str()).collect();
+            items.push(format!("Custom repos: {}", names.join(", ")));
         }
         let mirrors_items = items;
         push_section_lines(&mut sections, "Mirrors & Repositories", &mirrors_items);
@@ -148,14 +147,16 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
 
     {
         let mut items: Vec<String> = Vec::new();
-        let enc = if app.disk_encryption_type_index == 1 {
-            "LUKS"
+        let encrypted = app.encrypted_partition_labels();
+        if app.disks_mode_index == 2 {
+            items.push("Pre-mounted: LUKS volumes opened by you".into());
+        } else if encrypted.is_empty() {
+            items.push("Type: None".into());
         } else {
-            "None"
-        };
-        items.push(format!("Type: {enc}"));
-        if let Some(p) = &app.disk_encryption_selected_partition {
-            items.push(format!("Partition: {p}"));
+            items.push("Type: LUKS2".into());
+            for label in encrypted {
+                items.push(format!("Partition: {label}"));
+            }
         }
         let diskenc_items = items;
         push_section_lines(&mut sections, "Disk Encryption", &diskenc_items);
@@ -182,16 +183,14 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
     ];
     push_section_lines(&mut sections, "Bootloader", &boot_items);
 
-    if app.bootloader_index != 1 {
-        let uki_items = vec![
-            (if app.uki_enabled {
-                "Enabled"
-            } else {
-                "Disabled"
-            })
-            .to_string(),
-        ];
-        push_section_lines(&mut sections, "Unified Kernel Images", &uki_items);
+    let mut secure_boot_items = vec![app.secure_boot_status_text().to_string()];
+    if let Some(note) = app.secure_boot_note() {
+        secure_boot_items.push(note.to_string());
+    }
+    push_section_lines(&mut sections, "Secure Boot", &secure_boot_items);
+
+    if let Some(uki) = app.uki_summary() {
+        push_section_lines(&mut sections, "Unified Kernel Images", &vec![uki]);
     }
 
     {
@@ -321,7 +320,14 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
         ])
         .split(inner);
 
-    let section_heights: Vec<usize> = sections.iter().map(|(_, s)| s.len()).collect();
+    // Columns are narrow (about 14 cells at 120x30), so most lines wrap. Heights are counted
+    // as rendered; counting source lines would place the click targets of every section below
+    // a wrapped line on the wrong row.
+    let narrowest = cols.iter().map(|c| c.width).min().unwrap_or(0);
+    let section_heights: Vec<usize> = sections
+        .iter()
+        .map(|(_, s)| rendered_height(s, narrowest) as usize)
+        .collect();
     let total_lines: usize = section_heights.iter().sum();
     let target1: usize = total_lines / 3;
     let target2: usize = (2 * total_lines) / 3;
@@ -372,13 +378,13 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
                 {
                     let header_rect =
                         Rect::new(inner_left.x, inner_left.y + cur_y_left, inner_left.width, 1);
-                    if let Some(target) = screen_for_section_name(&name) {
+                    if let Some(target) = screen_for_section_name(&name, uki_offered) {
                         let line_idx = left_lines.len();
                         let display = name.clone();
                         header_meta.push((header_rect, target, 0, line_idx, display));
                     }
                 }
-                cur_y_left += sec.len() as u16;
+                cur_y_left += rendered_height(&sec, inner_left.width);
                 left_lines.extend(sec);
             }
             1 => {
@@ -387,13 +393,13 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
                 {
                     let header_rect =
                         Rect::new(inner_mid.x, inner_mid.y + cur_y_mid, inner_mid.width, 1);
-                    if let Some(target) = screen_for_section_name(&name) {
+                    if let Some(target) = screen_for_section_name(&name, uki_offered) {
                         let line_idx = middle_lines.len();
                         let display = name.clone();
                         header_meta.push((header_rect, target, 1, line_idx, display));
                     }
                 }
-                cur_y_mid += sec.len() as u16;
+                cur_y_mid += rendered_height(&sec, inner_mid.width);
                 middle_lines.extend(sec);
             }
             _ => {
@@ -406,13 +412,13 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
                         inner_right.width,
                         1,
                     );
-                    if let Some(target) = screen_for_section_name(&name) {
+                    if let Some(target) = screen_for_section_name(&name, uki_offered) {
                         let line_idx = right_lines.len();
                         let display = name.clone();
                         header_meta.push((header_rect, target, 2, line_idx, display));
                     }
                 }
-                cur_y_right += sec.len() as u16;
+                cur_y_right += rendered_height(&sec, inner_right.width);
                 right_lines.extend(sec);
             }
         }
@@ -504,7 +510,12 @@ pub fn draw_install(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) 
     ));
 }
 
-fn screen_for_section_name(name: &str) -> Option<crate::core::types::InstallClickTarget> {
+/// `uki_offered` is false when the UKI screen is not in the menu (BIOS or GRUB); its summary
+/// line then explains why the flag is unused, and the Bootloader screen is where that changes.
+fn screen_for_section_name(
+    name: &str,
+    uki_offered: bool,
+) -> Option<crate::core::types::InstallClickTarget> {
     use crate::core::types::InstallClickTarget as ICT;
     let t = match name {
         "Locales" => ICT::Section(Screen::Locales),
@@ -513,7 +524,9 @@ fn screen_for_section_name(name: &str) -> Option<crate::core::types::InstallClic
         "Disk Encryption" => ICT::Section(Screen::DiskEncryption),
         "Swap" => ICT::Section(Screen::SwapPartition),
         "Bootloader" => ICT::Section(Screen::Bootloader),
-        "Unified Kernel Images" => ICT::Section(Screen::UnifiedKernelImages),
+        "Secure Boot" => ICT::Section(Screen::Bootloader),
+        "Unified Kernel Images" if uki_offered => ICT::Section(Screen::UnifiedKernelImages),
+        "Unified Kernel Images" => ICT::Section(Screen::Bootloader),
         "System" => ICT::Section(Screen::Hostname), // maps to first of system-related
         "User Accounts" => ICT::Section(Screen::UserAccount),
         "Experience" => ICT::Section(Screen::ExperienceMode),
@@ -527,6 +540,16 @@ fn screen_for_section_name(name: &str) -> Option<crate::core::types::InstallClic
         _ => return None,
     };
     Some(t)
+}
+
+/// Rows `lines` take when rendered with `Wrap { trim: false }` in a column `width` cells wide.
+fn rendered_height(lines: &[Line], width: u16) -> u16 {
+    if width == 0 {
+        return lines.len() as u16;
+    }
+    Paragraph::new(lines.to_vec())
+        .wrap(Wrap { trim: false })
+        .line_count(width) as u16
 }
 
 fn push_section_lines(sections: &mut Vec<(String, Vec<Line>)>, name: &str, items: &Vec<String>) {
@@ -564,4 +587,23 @@ fn push_type_package_lines(out: &mut Vec<Line>, active: &TypePackages) {
         )));
     }
     out.push(Line::from(""));
+}
+
+#[cfg(test)]
+mod section_target_tests {
+    use super::screen_for_section_name;
+    use crate::app::Screen;
+    use crate::core::types::InstallClickTarget as ICT;
+
+    #[test]
+    fn an_unused_uki_summary_leads_to_the_bootloader_screen() {
+        assert!(matches!(
+            screen_for_section_name("Unified Kernel Images", true),
+            Some(ICT::Section(Screen::UnifiedKernelImages))
+        ));
+        assert!(matches!(
+            screen_for_section_name("Unified Kernel Images", false),
+            Some(ICT::Section(Screen::Bootloader))
+        ));
+    }
 }

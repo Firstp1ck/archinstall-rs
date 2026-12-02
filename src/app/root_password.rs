@@ -4,13 +4,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
-impl AppState {
-    #[allow(dead_code)]
-    pub fn init_root_password(&mut self) {
-        // TODO: Implement validation and state handling for root password input.
-    }
-}
-
 pub fn draw_root_password(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
     let title = Span::styled(
         "Root Password",

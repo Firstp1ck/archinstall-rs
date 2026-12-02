@@ -12,6 +12,10 @@ use std::process::{Command, Stdio};
 pub enum InstallCmd {
     /// Shell fragment run by `script(1)`, which uses the live user's `$SHELL` (zsh on the ISO).
     Shell(String),
+    /// A shell fragment run like [`InstallCmd::Shell`] whose install log line is `label`, for
+    /// steps that carry a whole file (the effective pacman.conf) that would flood the log
+    /// pane. The debug log and the dry-run log file keep the full text.
+    Labeled { label: String, script: String },
     /// `cryptsetup luksFormat` with passphrase supplied via stdin (not in the shell string).
     CryptsetupLuksFormat { device: String, passphrase: String },
     /// `cryptsetup open` with passphrase supplied via stdin.
@@ -41,11 +45,30 @@ impl InstallCmd {
         Self::Shell(cmd.into())
     }
 
-    /// The shell text of a [`InstallCmd::Shell`] step; `None` for structured steps.
+    pub fn labeled(label: impl Into<String>, script: impl Into<String>) -> Self {
+        Self::Labeled {
+            label: label.into(),
+            script: script.into(),
+        }
+    }
+
+    /// The shell text of a [`InstallCmd::Shell`] or [`InstallCmd::Labeled`] step; `None` for
+    /// structured steps.
     pub fn as_shell(&self) -> Option<&str> {
         match self {
-            InstallCmd::Shell(s) => Some(s),
+            InstallCmd::Shell(s) | InstallCmd::Labeled { script: s, .. } => Some(s),
             _ => None,
+        }
+    }
+
+    /// Like [`Self::for_log`], but with the full (redacted) script of a labeled step, for the
+    /// debug log and the dry-run log file.
+    pub fn for_full_log(&self) -> String {
+        match self {
+            InstallCmd::Labeled { script, .. } => {
+                crate::common::utils::redact_command_for_logging(script)
+            }
+            other => other.for_log(),
         }
     }
 
@@ -53,6 +76,7 @@ impl InstallCmd {
     pub fn for_log(&self) -> String {
         match self {
             InstallCmd::Shell(s) => crate::common::utils::redact_command_for_logging(s),
+            InstallCmd::Labeled { label, .. } => label.clone(),
             InstallCmd::CryptsetupLuksFormat { device, .. } => format!(
                 "cryptsetup luksFormat --type luks2 -q --key-file=- {}",
                 shell_single_quote(device)
@@ -145,7 +169,7 @@ impl InstallCmd {
                     .stdin(Stdio::piped());
                 cmd
             }
-            InstallCmd::Shell(c) => {
+            InstallCmd::Shell(c) | InstallCmd::Labeled { script: c, .. } => {
                 // A stop kills the step's shell, which leads its session, so the kernel hangs
                 // up the rest of the step. Ignoring SIGHUP lets cleanup traps that run after
                 // their own SIGTERM finish (pacstrap unmounts /mnt/proc and friends in one);
@@ -179,7 +203,7 @@ impl InstallCmd {
     /// Writes the step's secret to the child's stdin and closes it (EOF). No-op for shell steps.
     pub fn write_secret_to_stdin(&self, child: &mut std::process::Child) -> io::Result<()> {
         let payload = match self {
-            InstallCmd::Shell(_) => return Ok(()),
+            InstallCmd::Shell(_) | InstallCmd::Labeled { .. } => return Ok(()),
             // `--key-file=-` reads to EOF, so a trailing newline would become key material.
             InstallCmd::CryptsetupLuksFormat { passphrase, .. }
             | InstallCmd::CryptsetupOpen { passphrase, .. } => passphrase.as_bytes().to_vec(),

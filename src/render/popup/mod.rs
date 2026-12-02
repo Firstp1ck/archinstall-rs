@@ -108,6 +108,7 @@ pub fn draw_popup(frame: &mut Frame, app: &mut AppState) {
         Some(PopupKind::MirrorsCustomRepoUrl) => " Custom repo: URL ",
         Some(PopupKind::MirrorsCustomRepoSig) => " Custom repo: signature (Enter) ",
         Some(PopupKind::MirrorsCustomRepoSignOpt) => " Custom repo: sign option (Enter) ",
+        Some(PopupKind::MirrorsCustomRepoKey) => " Custom repo: key fingerprint (40 hex digits) ",
         Some(PopupKind::OptionalRepos) => " Optional repositories (space to toggle) ",
         Some(PopupKind::HostnameInput) => " Enter Hostname ",
         Some(PopupKind::AdditionalPackageInput) => " Add package (Enter to add) ",
@@ -134,6 +135,7 @@ pub fn draw_popup(frame: &mut Frame, app: &mut AppState) {
         Some(PopupKind::ManualPartitionCreate) => " Create Partition ",
         Some(PopupKind::ManualPartitionKindSelect) => " Create Partition: Type ",
         Some(PopupKind::ManualPartitionFilesystem) => " Create Partition: Filesystem ",
+        Some(PopupKind::ManualPartitionEncrypt) => " Create Partition: Encrypt with LUKS2? ",
         Some(PopupKind::ManualPartitionMountpoint) => " Create Partition: Mountpoint ",
         Some(PopupKind::ManualPartitionEdit) => " Edit Partition ",
         Some(PopupKind::DiskEncryptionType) => " Encryption Type (not implemented yet) ",
@@ -182,6 +184,10 @@ pub fn draw_popup(frame: &mut Frame, app: &mut AppState) {
                 | PopupKind::NetworkIP
                 | PopupKind::NetworkGateway
                 | PopupKind::NetworkDNS
+                | PopupKind::MirrorsCustomRepoName
+                | PopupKind::MirrorsCustomRepoUrl
+                | PopupKind::MirrorsCustomRepoKey
+                | PopupKind::MirrorsCustomServerInput
         )
     ) {
         text_input::draw(frame, app, popup_rect, title_text);
@@ -225,6 +231,7 @@ pub fn draw_popup(frame: &mut Frame, app: &mut AppState) {
             | Some(PopupKind::ManualPartitionCreate)
             | Some(PopupKind::ManualPartitionKindSelect)
             | Some(PopupKind::ManualPartitionFilesystem)
+            | Some(PopupKind::ManualPartitionEncrypt)
             | Some(PopupKind::ManualPartitionMountpoint)
             | Some(PopupKind::ManualPartitionEdit)
             | Some(PopupKind::AurHelperSelect)

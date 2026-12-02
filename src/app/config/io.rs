@@ -50,9 +50,9 @@ impl AppState {
                 .map(|row| region_country(row).to_string())
                 .collect(),
             optional_repos: self
-                .optional_repos_selected
+                .optional_repos
                 .iter()
-                .filter_map(|&i| self.optional_repos_options.get(i).cloned())
+                .map(|r| r.name().to_string())
                 .collect(),
             aur_helper: self
                 .aur_helper_index
@@ -64,15 +64,11 @@ impl AppState {
                 .map(|r: &CustomRepo| CustomRepoConfig {
                     name: r.name.clone(),
                     url: r.url.clone(),
-                    signature: match r.signature {
-                        RepoSignature::Never => "Never".into(),
-                        RepoSignature::Optional => "Optional".into(),
-                        RepoSignature::Required => "Required".into(),
-                    },
-                    sign_option: r.sign_option.map(|s| match s {
-                        RepoSignOption::TrustedOnly => "TrustedOnly".into(),
-                        RepoSignOption::TrustedAll => "TrustedAll".into(),
-                    }),
+                    signature: crate::core::repos::signature_name(r.signature).into(),
+                    sign_option: r
+                        .sign_option
+                        .map(|s| crate::core::repos::sign_option_name(s).into()),
+                    key_fingerprint: r.key_fingerprint.clone(),
                 })
                 .collect(),
         };
@@ -343,7 +339,7 @@ impl AppState {
         let cfg = self.build_config();
         // Summary without secrets
         let regions_count = self.mirrors_regions_selected.len();
-        let repos_count = self.optional_repos_selected.len();
+        let repos_count = self.optional_repos.len();
         let custom_servers = self.mirrors_custom_servers.len();
         let custom_repos = self.custom_repos.len();
         let users_count = self.users.len();
@@ -532,32 +528,23 @@ impl AppState {
             self.last_load_missing_sections
                 .retain(|s| s != "Mirrors: regions");
         }
-        self.optional_repos_selected.clear();
+        self.optional_repos.clear();
         if cfg.mirrors.optional_repos.is_empty() {
             self.last_load_missing_sections
                 .push("Mirrors: optional_repos".into());
         }
         for name in cfg.mirrors.optional_repos {
-            match self.optional_repos_options.iter().position(|s| s == &name) {
-                Some(idx) => {
-                    self.optional_repos_selected.insert(idx);
+            match crate::core::repos::OptionalRepo::from_name(&name) {
+                Some(repo) => {
+                    self.optional_repos.insert(repo);
                 }
                 None => self.last_load_warnings.push(format!(
                     "Mirrors: optional repository '{name}' is not offered; skipped."
                 )),
             }
         }
-        if !self.optional_repos_selected.is_empty() {
-            self.last_load_missing_sections
-                .retain(|s| s != "Mirrors: optional_repos");
-        }
-        // AUR state comes only from this file: the AUR entry among the optional
-        // repositories and the helper.
-        let aur_listed = self.optional_repos_selected.iter().any(|&i| {
-            self.optional_repos_options
-                .get(i)
-                .is_some_and(|l| l == "AUR")
-        });
+        // AUR state comes only from this file. A helper without the AUR entry (files written
+        // by hand) still selects AUR, so the next save lists it.
         self.aur_helper_index = cfg.mirrors.aur_helper.as_deref().map(|helper| {
             match helper.to_ascii_lowercase().as_str() {
                 "yay" => 0,
@@ -570,7 +557,14 @@ impl AppState {
                 }
             }
         });
-        self.aur_selected = aur_listed || self.aur_helper_index.is_some();
+        if self.aur_helper_index.is_some() {
+            self.optional_repos
+                .insert(crate::core::repos::OptionalRepo::Aur);
+        }
+        if !self.optional_repos.is_empty() {
+            self.last_load_missing_sections
+                .retain(|s| s != "Mirrors: optional_repos");
+        }
         if cfg.mirrors.custom_servers.is_empty() {
             self.last_load_missing_sections
                 .push("Mirrors: custom_servers".into());
@@ -596,20 +590,31 @@ impl AppState {
                 },
                 sign_option: r.sign_option.as_deref().map(|s| match s {
                     "TrustedOnly" => RepoSignOption::TrustedOnly,
-                    "TrustedAll" => RepoSignOption::TrustedAll,
+                    // "TrustedAll" is what earlier releases saved for pacman's TrustAll.
+                    "TrustAll" | "TrustedAll" => RepoSignOption::TrustAll,
+                    // The strictest option: an unreadable value must not widen trust.
                     other => {
                         self.last_load_warnings.push(format!(
                             "Mirrors: custom repository '{}' sign option '{other}' is not \
-                             known; using 'TrustedAll'.",
+                             known; using 'TrustedOnly'.",
                             r.name
                         ));
-                        RepoSignOption::TrustedAll
+                        RepoSignOption::TrustedOnly
                     }
                 }),
+                // Kept as written when it is malformed, so the install gate names the problem.
+                key_fingerprint: r
+                    .key_fingerprint
+                    .map(|k| crate::core::repos::normalize_fingerprint(&k).unwrap_or(k)),
                 name: r.name,
                 url: r.url,
             })
             .collect();
+        // A shorter list must not leave the highlight past its end, or Delete does nothing.
+        self.mirrors_custom_repo_index = 0;
+        for problem in crate::core::repos::custom_repos_errors(&self.custom_repos) {
+            self.last_load_warnings.push(format!("Mirrors: {problem}"));
+        }
         if self.custom_repos.is_empty() {
             self.last_load_missing_sections
                 .push("Mirrors: custom_repos".into());
@@ -771,7 +776,13 @@ impl AppState {
         // Unified Kernel Images
         self.uki_enabled = cfg.unified_kernel_images.enabled;
         self.update_unified_kernel_images_visibility();
-        self.apply_secure_boot_uki_policy();
+        if self.uki_enabled && !self.is_uefi() {
+            self.last_load_warnings.push(
+                "Unified Kernel Images: enabled = true has no effect. UKI applies to UEFI \
+                 firmware only, and this machine boots in BIOS mode."
+                    .into(),
+            );
+        }
 
         // Kernels
         self.selected_kernels = cfg.kernels.selected.into_iter().collect();
@@ -904,7 +915,7 @@ impl AppState {
         self.debug_log(&format!(
             "load_config: summary regions={} repos={} custom_servers={} custom_repos={} users={} addpkgs={} missing_sections={}",
             self.mirrors_regions_selected.len(),
-            self.optional_repos_selected.len(),
+            self.optional_repos.len(),
             self.mirrors_custom_servers.len(),
             self.custom_repos.len(),
             self.users.len(),
@@ -945,6 +956,7 @@ mod tests {
     /// keymaps, locale.gen or reflector.
     fn state_with_fixed_options() -> AppState {
         let mut app = AppState::new(true);
+        app.pacman_host_override = Some(crate::app::repos::test_pacman_host());
         app.keyboard_layout_options = vec!["de".into(), "us".into()];
         app.locale_language_options = vec!["de_DE.UTF-8".into(), "en_US.UTF-8".into()];
         app.locale_encoding_options = vec!["ISO-8859-1".into(), "UTF-8".into()];
@@ -1047,7 +1059,7 @@ mode = "iwd"
                 .collect::<Vec<_>>(),
             [0]
         );
-        assert!(app.aur_selected);
+        assert!(app.aur_selected());
         assert_eq!(app.aur_helper_index, Some(1));
         assert_eq!(app.disks_mode_index, 1);
         assert_eq!(app.auto_root_filesystem, AutoRootFilesystem::Xfs);
@@ -1066,8 +1078,8 @@ mode = "iwd"
         );
         assert_eq!(app.locale_encoding_index, 1);
         assert!(app.mirrors_regions_selected.is_empty());
-        assert!(app.optional_repos_selected.is_empty());
-        assert!(!app.aur_selected, "AUR came only from the first file");
+        assert!(app.optional_repos.is_empty());
+        assert!(!app.aur_selected(), "AUR came only from the first file");
         assert_eq!(app.aur_helper_index, None);
         assert_eq!(app.disks_mode_index, fresh.disks_mode_index);
         assert_eq!(app.auto_root_filesystem, fresh.auto_root_filesystem);
@@ -1381,6 +1393,155 @@ mode = "iwd"
                 .any(|s| s.contains("root_filesystem")),
             "{:?}",
             app.last_load_missing_sections
+        );
+    }
+
+    const SIGNED_REPO_WITHOUT_KEY: &str = r#"
+[mirrors]
+optional_repos = ["multilib"]
+
+[[mirrors.custom_repos]]
+name = "vendor"
+url = "https://vendor.example/$repo/$arch"
+signature = "Required"
+sign_option = "TrustedAll"
+"#;
+
+    #[test]
+    fn a_config_from_an_earlier_release_loads_and_the_missing_key_is_reported() {
+        let mut app = state_with_fixed_options();
+        app.pacman_host_override = Some(crate::app::repos::test_pacman_host());
+        load(&mut app, SIGNED_REPO_WITHOUT_KEY);
+        let repo = &app.custom_repos[0];
+        assert_eq!(
+            repo.sign_option,
+            Some(crate::core::types::RepoSignOption::TrustAll)
+        );
+        assert_eq!(repo.key_fingerprint, None);
+        assert!(
+            !app.last_load_warnings
+                .iter()
+                .any(|w| w.contains("sign option")),
+            "TrustedAll is an accepted alias: {:?}",
+            app.last_load_warnings
+        );
+        assert!(
+            app.last_load_warnings
+                .iter()
+                .any(|w| w.starts_with("Mirrors: ") && w.contains("vendor")),
+            "{:?}",
+            app.last_load_warnings
+        );
+        let gate = app.repository_errors();
+        assert_eq!(gate.len(), 1, "{gate:?}");
+        assert!(
+            gate[0].contains("add it again with its key fingerprint")
+                && gate[0].contains("key_fingerprint"),
+            "the error names both fixes: {}",
+            gate[0]
+        );
+    }
+
+    #[test]
+    fn custom_repositories_save_pacman_keywords_and_the_fingerprint() {
+        let mut app = state_with_fixed_options();
+        app.pacman_host_override = Some(crate::app::repos::test_pacman_host());
+        load(&mut app, SIGNED_REPO_WITHOUT_KEY);
+        app.custom_repos[0].key_fingerprint =
+            Some("0123456789ABCDEF0123456789ABCDEF01234567".into());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("archinstall-rs.config.toml");
+        app.save_config_to(&path).expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.contains("sign_option = \"TrustAll\""), "{text}");
+        assert!(!text.contains("TrustedAll"), "{text}");
+        assert!(
+            text.contains("key_fingerprint = \"0123456789ABCDEF0123456789ABCDEF01234567\""),
+            "{text}"
+        );
+
+        let mut again = state_with_fixed_options();
+        again.pacman_host_override = Some(crate::app::repos::test_pacman_host());
+        load(&mut again, &text);
+        assert!(
+            again.last_load_warnings.is_empty(),
+            "{:?}",
+            again.last_load_warnings
+        );
+        assert!(again.repository_errors().is_empty());
+    }
+
+    #[test]
+    fn a_fingerprint_with_spaces_is_normalised_on_load() {
+        let mut app = state_with_fixed_options();
+        app.pacman_host_override = Some(crate::app::repos::test_pacman_host());
+        let text = SIGNED_REPO_WITHOUT_KEY.replace(
+            "sign_option = \"TrustedAll\"",
+            "key_fingerprint = \"0123 4567 89ab cdef 0123 4567 89ab cdef 0123 4567\"",
+        );
+        load(&mut app, &text);
+        assert_eq!(
+            app.custom_repos[0].key_fingerprint.as_deref(),
+            Some("0123456789ABCDEF0123456789ABCDEF01234567")
+        );
+        assert!(app.repository_errors().is_empty());
+    }
+
+    #[test]
+    fn an_unknown_sign_option_loads_as_the_strictest_one() {
+        let mut app = state_with_fixed_options();
+        let text = SIGNED_REPO_WITHOUT_KEY.replace("\"TrustedAll\"", "\"TrustEverything\"");
+        load(&mut app, &text);
+        assert_eq!(
+            app.custom_repos[0].sign_option,
+            Some(crate::core::types::RepoSignOption::TrustedOnly)
+        );
+        assert!(
+            app.last_load_warnings
+                .iter()
+                .any(|w| w.contains("TrustEverything") && w.contains("using 'TrustedOnly'")),
+            "{:?}",
+            app.last_load_warnings
+        );
+    }
+
+    #[test]
+    fn loading_fewer_custom_repositories_resets_the_highlight() {
+        let mut app = state_with_fixed_options();
+        for name in ["a", "b", "c"] {
+            app.custom_repos.push(crate::core::types::CustomRepo {
+                name: name.into(),
+                url: "https://repo.example.org/x".into(),
+                signature: crate::core::types::RepoSignature::Never,
+                sign_option: None,
+                key_fingerprint: None,
+            });
+        }
+        app.mirrors_custom_repo_index = 2;
+        load(&mut app, SIGNED_REPO_WITHOUT_KEY);
+        assert_eq!(app.custom_repos.len(), 1);
+        assert_eq!(app.mirrors_custom_repo_index, 0);
+        app.remove_selected_custom_repo();
+        assert!(app.custom_repos.is_empty(), "the first Delete removes it");
+    }
+
+    #[test]
+    fn an_aur_helper_selects_aur_and_the_next_save_lists_it() {
+        let mut app = state_with_fixed_options();
+        load(
+            &mut app,
+            "[mirrors]\noptional_repos = [\"multilib\"]\naur_helper = \"yay\"\n",
+        );
+        assert!(app.aur_selected());
+        assert_eq!(app.optional_repo_names(), ["multilib", "AUR"]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("archinstall-rs.config.toml");
+        app.save_config_to(&path).expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(
+            text.contains("optional_repos = [\n    \"multilib\",\n    \"AUR\",\n]")
+                || text.contains("optional_repos = [\"multilib\", \"AUR\"]"),
+            "{text}"
         );
     }
 }

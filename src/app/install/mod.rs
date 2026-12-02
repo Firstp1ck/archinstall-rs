@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod boot_rules_tests;
 mod flow;
 mod ui;
 

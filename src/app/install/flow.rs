@@ -54,24 +54,44 @@ fn wipe_confirm_message(dev: &str, existing: usize) -> String {
     )
 }
 
-/// The target disk's block tree from `lsblk -J -o NAME,PATH,MOUNTPOINTS <disk>`.
+/// A device-mapper, RAID or other layer open on top of the target disk or its partitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenHolder {
+    name: String,
+    path: String,
+    /// lsblk `TYPE`: `crypt`, `lvm`, `raid1`, `dm`, ...
+    kind: String,
+}
+
+/// The target disk's block tree from `lsblk -J -o NAME,PATH,TYPE,MOUNTPOINTS <disk>`.
 struct TargetTree {
     /// Mounts that the Pre-cleanup section does not remove, as `"<path> at <mountpoint>"`.
     /// Swap and mounts at or below `/mnt` are excluded.
     foreign: Vec<String>,
     /// Every device path in the tree (disk, partitions, LUKS/LVM/RAID layers).
     paths: Vec<String>,
+    /// Every layer below the disk that is not a partition. Each keeps the disk busy, so
+    /// wiping and repartitioning fail unless Pre-cleanup closes it.
+    holders: Vec<OpenHolder>,
 }
 
 fn target_tree(lsblk_json: &[u8]) -> Result<TargetTree, String> {
-    fn walk(node: &serde_json::Value, out: &mut Vec<String>, paths: &mut Vec<String>) {
+    fn walk(node: &serde_json::Value, depth: usize, tree: &mut TargetTree) {
+        let text = |key: &str| node.get(key).and_then(|v| v.as_str()).unwrap_or("");
         let path = node.get("path").and_then(|v| v.as_str()).unwrap_or("?");
-        paths.push(path.to_string());
+        tree.paths.push(path.to_string());
+        if depth > 0 && text("type") != "part" {
+            tree.holders.push(OpenHolder {
+                name: text("name").to_string(),
+                path: path.to_string(),
+                kind: text("type").to_string(),
+            });
+        }
         let mountpoints = node.get("mountpoints").and_then(|v| v.as_array());
         for mp in mountpoints.into_iter().flatten().filter_map(|v| v.as_str()) {
             let cleaned_up = mp == "[SWAP]" || mp == "/mnt" || mp.starts_with("/mnt/");
             if !cleaned_up {
-                out.push(format!("{path} at {mp}"));
+                tree.foreign.push(format!("{path} at {mp}"));
             }
         }
         for child in node
@@ -80,7 +100,7 @@ fn target_tree(lsblk_json: &[u8]) -> Result<TargetTree, String> {
             .into_iter()
             .flatten()
         {
-            walk(child, out, paths);
+            walk(child, depth + 1, tree);
         }
     }
     let json: serde_json::Value =
@@ -95,14 +115,66 @@ fn target_tree(lsblk_json: &[u8]) -> Result<TargetTree, String> {
     if devices.iter().any(|d| d.get("mountpoints").is_none()) {
         return Err("no MOUNTPOINTS column (util-linux too old?)".into());
     }
+    if devices.iter().any(|d| d.get("type").is_none()) {
+        return Err("no TYPE column".into());
+    }
     let mut tree = TargetTree {
         foreign: Vec::new(),
         paths: Vec::new(),
+        holders: Vec::new(),
     };
     for d in devices {
-        walk(d, &mut tree.foreign, &mut tree.paths);
+        walk(d, 0, &mut tree);
     }
     Ok(tree)
+}
+
+/// Layers open on the target that Pre-cleanup does not close: it closes only the planned
+/// LUKS mapper names (`/dev/mapper/<name>`), so a leftover of an earlier attempt under
+/// another name, or anyone else's mapping, would keep the disk busy after it was wiped.
+fn unplanned_holders<'a>(holders: &'a [OpenHolder], planned: &[String]) -> Vec<&'a OpenHolder> {
+    holders
+        .iter()
+        .filter(|h| {
+            !(h.kind == "crypt"
+                && planned
+                    .iter()
+                    .any(|name| h.path == format!("/dev/mapper/{name}")))
+        })
+        .collect()
+}
+
+/// The refusal for [`unplanned_holders`], naming each layer and how to close it.
+fn unplanned_holders_message(dev: &str, holders: &[&OpenHolder]) -> String {
+    let each: Vec<String> = holders
+        .iter()
+        .map(|h| match h.kind.as_str() {
+            "crypt" => format!(
+                "the encrypted volume {} ({}; close it with: cryptsetup close {})",
+                h.name, h.path, h.name
+            ),
+            "lvm" => format!(
+                "the LVM volume {} ({}; deactivate its volume group with vgchange -an)",
+                h.name, h.path
+            ),
+            kind if kind.starts_with("raid") || kind == "linear" => format!(
+                "the RAID array {} ({}; stop it with: mdadm --stop {})",
+                h.name, h.path, h.path
+            ),
+            kind => format!(
+                "the {} device {} ({}; remove it with: dmsetup remove {})",
+                if kind.is_empty() { "unknown" } else { kind },
+                h.name,
+                h.path,
+                h.name
+            ),
+        })
+        .collect();
+    format!(
+        "{dev} is in use by {}. The install would erase the disk under it and then fail \
+         because the disk is busy; close it first.",
+        each.join(", ")
+    )
 }
 
 /// Mounts at or below `/mnt` whose source is not in `target_paths`, from
@@ -129,6 +201,61 @@ fn target_swapoff_cmd(target: &str) -> String {
          | while read -r dev; do swapoff \"$dev\"; done",
         target.replace('\'', "'\\''")
     )
+}
+
+/// Close a LUKS mapping left over from an earlier run, but only when the target disk backs
+/// it: a mapping of the same name on another disk belongs to the user (the precheck refuses
+/// that case, and this guard keeps a later change in the open state from closing it).
+fn stale_mapper_close_cmd(target: &str, mapper: &str) -> String {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    format!(
+        "if lsblk -nrpo PATH -- {target} | grep -qxF {path}; then \
+         cryptsetup close {mapper} 2>/dev/null || true; fi",
+        target = quote(target),
+        path = quote(&format!("/dev/mapper/{mapper}")),
+        mapper = quote(mapper),
+    )
+}
+
+/// Why the BIOS boot loader must not be installed to `disk` in pre-mounted mode: the disk
+/// itself (no partition table) backs a LUKS volume or holds a mounted filesystem. grub-install
+/// and `limine bios-install` write the first sectors of the disk, which would destroy the LUKS
+/// header or the filesystem after the install had already written the new system.
+fn bios_disk_in_use_whole(disk: &str, plan: &crate::core::storage::StoragePlan) -> Option<String> {
+    if let Some(vol) = plan.existing_luks.iter().find(|v| v.backing_device == disk) {
+        return Some(format!(
+            "Bootloader: {disk} is used whole by the LUKS volume {} (no partition table), so \
+             the BIOS boot loader cannot be installed to it without destroying the LUKS \
+             header. Pick another disk on the Disks screen, or put the volume on a partition.",
+            vol.mapper_name
+        ));
+    }
+    plan.mounts
+        .iter()
+        .find(|m| crate::core::storage::source_device(&m.source) == disk)
+        .map(|m| {
+            format!(
+                "Bootloader: {disk} holds the filesystem mounted at {} directly (no partition \
+                 table), so the BIOS boot loader cannot be installed to it without damaging \
+                 that filesystem. Pick another disk on the Disks screen.",
+                if m.is_swap { "swap" } else { m.target.as_str() }
+            )
+        })
+}
+
+/// Planned mapper names that already exist in `/dev/mapper` without being part of the
+/// target's block tree, as `"/dev/mapper/<name>"`.
+fn foreign_planned_mappers(
+    planned: &[String],
+    existing: &[String],
+    tree: &[String],
+) -> Vec<String> {
+    planned
+        .iter()
+        .filter(|name| existing.iter().any(|e| e == *name))
+        .map(|name| format!("/dev/mapper/{name}"))
+        .filter(|path| !tree.iter().any(|p| p == path))
+        .collect()
 }
 
 impl AppState {
@@ -187,8 +314,9 @@ impl AppState {
     /// skipped when `erase_confirmed`).
     ///
     /// On legacy BIOS an invalid bootloader (systemd-boot, EFISTUB) is switched to GRUB for
-    /// the checks; the switch is kept only on `Proceed` and reverted otherwise. No popup is
-    /// opened and nothing is started.
+    /// the checks; the switch is kept only on `Proceed` and reverted otherwise. Secure Boot is
+    /// detected again (`secure_boot_override` still wins). No popup is opened and nothing is
+    /// started.
     pub(crate) fn install_gate(&mut self, erase_confirmed: bool) -> InstallGate {
         let original_bootloader_index = self.bootloader_index;
         if !self.is_uefi() && matches!(self.bootloader_index, 0 | 2) {
@@ -200,8 +328,15 @@ impl AppState {
             self.bootloader_index = 1;
         }
 
-        let needs_nm_switch =
-            self.active_profile().requires_network_manager() && self.network_mode_index != 2;
+        // Keys can be enrolled from the live system after startup (leaving Setup Mode), so
+        // the Secure Boot refusal uses a fresh reading rather than the startup one.
+        self.detect_secure_boot_state();
+
+        // Enforced Secure Boot refuses the install whatever the network, so the NetworkManager
+        // switch (which changes the network mode) is not offered first.
+        let needs_nm_switch = self.secure_boot_issue().is_none()
+            && self.active_profile().requires_network_manager()
+            && self.network_mode_index != 2;
         // Validation probes the host (findmnt, lsblk), so it only runs when NetworkManager
         // does not stop the install first, as before.
         let validation = if needs_nm_switch {
@@ -353,6 +488,10 @@ impl AppState {
                         let line = format!("[Dry-Run] $ {}", cmd.for_log());
                         write_log(&mut log_file, &line);
                         send_line(&tx, line);
+                        let full = cmd.for_full_log();
+                        if full != cmd.for_log() {
+                            write_log(&mut log_file, &format!("[Dry-Run]   full step: {full}"));
+                        }
                         std::thread::sleep(std::time::Duration::from_millis(8));
                     }
                     let done = format!("::section_done::{title}");
@@ -474,6 +613,9 @@ impl AppState {
         if self.mirrors_regions_selected.is_empty() && self.mirrors_custom_servers.is_empty() {
             issues.push("Mirrors & Repositories: select a region or add a custom server.".into());
         }
+        // Custom repositories end up in the effective pacman.conf; packages are not looked up
+        // here (no database refresh before the user confirms the install).
+        issues.extend(self.repository_errors());
 
         // Disk partitioning target device must be selected (pre-mounted mode skips partitioning
         // but BIOS GRUB still needs a whole-disk target for grub-install --target=i386-pc).
@@ -489,6 +631,12 @@ impl AppState {
                 .disks_selected_device
                 .as_deref()
                 .filter(|s| !s.is_empty());
+            if let Some(disk) = from_mount.as_deref().or(from_ui)
+                && let Ok(plan) = StoragePlanner::compile(self)
+                && let Some(issue) = bios_disk_in_use_whole(disk, &plan)
+            {
+                issues.push(issue);
+            }
             if from_mount.is_none() && from_ui.is_none() {
                 issues.push(
                     "Pre-mounted mode with BIOS GRUB or Limine needs a whole-disk device for the \
@@ -510,21 +658,8 @@ impl AppState {
                     .into(),
             );
         }
-        // Limine's UKI entries use `protocol: efi`, which Limine cannot chainload from BIOS,
-        // and the UKI presets build no separate initramfs for a `protocol: linux` entry.
-        if self.bootloader_index == 3 && !self.is_uefi() && self.uki_enabled {
-            issues.push(
-                "Limine on BIOS/legacy cannot boot Unified Kernel Images (they are EFI \
-                 executables). Disable Unified Kernel Images, or choose GRUB."
-                    .into(),
-            );
-        }
-        if self.bootloader_index == 2 && self.is_secure_boot_enabled() && !self.uki_enabled {
-            issues.push(
-                "Secure Boot with Efistub (experimental) requires Unified Kernel Images (UKI). \
-                 Enable UKI or disable Secure Boot."
-                    .into(),
-            );
+        if let Some(issue) = self.secure_boot_issue() {
+            issues.push(issue.into());
         }
 
         // The hostname, timezone and package names are written into target files and
@@ -653,14 +788,6 @@ impl AppState {
             }
         };
 
-        let locales = self
-            .build_locales_plan()
-            .into_iter()
-            .map(InstallCmd::shell)
-            .collect::<Vec<_>>();
-        if !locales.is_empty() {
-            sections.push(("Locales".into(), locales));
-        }
         // Pre-cleanup to avoid device busy if re-running installer or previous mounts exist.
         // Skip for pre-mounted mode — the user's mounts must stay intact.
         if storage_plan.mode != crate::core::storage::StorageMode::PreMounted {
@@ -671,11 +798,8 @@ impl AppState {
                 InstallCmd::shell(target_swapoff_cmd(target)),
                 InstallCmd::shell("umount -R /mnt 2>/dev/null || true"),
             ];
-            // Close any stale LUKS mappings from a previous installer run
             for mapper in storage_plan.luks_mapper_names() {
-                cleanup_cmds.push(InstallCmd::shell(format!(
-                    "cryptsetup close {mapper} 2>/dev/null || true"
-                )));
+                cleanup_cmds.push(InstallCmd::shell(stale_mapper_close_cmd(target, &mapper)));
             }
             cleanup_cmds.push(InstallCmd::shell("udevadm settle || true"));
             sections.push(("Pre-cleanup".into(), cleanup_cmds));
@@ -711,11 +835,7 @@ impl AppState {
         ));
         sections.push((
             "System pre-install".into(),
-            SystemService::build_pre_install_plan(self)
-                .commands
-                .into_iter()
-                .map(InstallCmd::shell)
-                .collect(),
+            SystemService::build_pre_install_plan(self),
         ));
         sections.push((
             "System package installations".into(),
@@ -793,7 +913,7 @@ impl AppState {
         let json = match &self.target_lsblk_override {
             Some(json) => Ok(json.clone().into_bytes()),
             None => std::process::Command::new("lsblk")
-                .args(["-J", "-o", "NAME,PATH,MOUNTPOINTS", "--", dev])
+                .args(["-J", "-o", "NAME,PATH,TYPE,MOUNTPOINTS", "--", dev])
                 .output()
                 .map_err(|e| e.to_string())
                 .and_then(|out| {
@@ -822,18 +942,42 @@ impl AppState {
             };
             Ok(other_mounts_under_mnt(&listing, &tree.paths))
         });
-        match (tree, under_mnt) {
+        let planned = self.planned_mapper_names();
+        let taken_mappers = tree
+            .as_ref()
+            .map(|tree| self.foreign_planned_mappers(&planned, &tree.paths))
+            .unwrap_or_default();
+        let unplanned = tree
+            .as_ref()
+            .map(|tree| unplanned_holders(&tree.holders, &planned))
+            .unwrap_or_default();
+        match (&tree, under_mnt) {
+            (Ok(_), Ok(_)) if !taken_mappers.is_empty() => Some(format!(
+                "{} already exists and is not on {dev}. The install would open its LUKS \
+                 volume under that name; close it first (cryptsetup close).",
+                taken_mappers.join(", ")
+            )),
             (Ok(tree), Ok(_)) if !tree.foreign.is_empty() => Some(format!(
                 "Device {dev} is in use: {}. Unmount it before installing.",
                 tree.foreign.join(", ")
             )),
+            (Ok(_), Ok(_)) if !unplanned.is_empty() => {
+                Some(unplanned_holders_message(dev, &unplanned))
+            }
             (Ok(_), Ok(other)) if !other.is_empty() => Some(format!(
                 "Something that is not on {dev} is mounted under /mnt: {}. The install \
                  unmounts /mnt before partitioning; unmount it yourself first.",
                 other.join(", ")
             )),
             (Ok(_), Ok(_)) => None,
-            (Err(e), _) | (_, Err(e)) => {
+            (Err(e), _) => {
+                self.debug_log(&format!("target_in_use: probe failed for {dev}: {e}"));
+                Some(format!(
+                    "Could not check whether {dev} is in use ({e}). Installing would erase \
+                     it, so the install is stopped."
+                ))
+            }
+            (_, Err(e)) => {
                 self.debug_log(&format!("target_in_use: probe failed for {dev}: {e}"));
                 Some(format!(
                     "Could not check whether {dev} is in use ({e}). Installing would erase \
@@ -843,6 +987,27 @@ impl AppState {
         }
     }
 
+    /// The LUKS mapper names the plan opens (and Pre-cleanup closes). A plan that does not
+    /// compile has none; the install gate reports its errors.
+    fn planned_mapper_names(&self) -> Vec<String> {
+        StoragePlanner::compile(self)
+            .map(|plan| plan.luks_mapper_names())
+            .unwrap_or_default()
+    }
+
+    /// See [`foreign_planned_mappers`].
+    fn foreign_planned_mappers(&self, planned: &[String], tree_paths: &[String]) -> Vec<String> {
+        let existing = match &self.existing_mappers_override {
+            Some(names) => names.clone(),
+            None => planned
+                .iter()
+                .filter(|name| std::fs::symlink_metadata(format!("/dev/mapper/{name}")).is_ok())
+                .cloned()
+                .collect(),
+        };
+        foreign_planned_mappers(planned, &existing, tree_paths)
+    }
+
     pub(crate) fn is_uefi(&self) -> bool {
         if let Some(v) = self.firmware_uefi_override {
             return v;
@@ -850,10 +1015,6 @@ impl AppState {
         std::path::Path::new("/sys/firmware/efi").exists()
     }
 
-    fn build_locales_plan(&self) -> Vec<String> {
-        // TODO(v0.3.0): Implement locales pre-install steps as needed.
-        Vec::new()
-    }
     fn build_mirrors_plan(&self) -> Vec<String> {
         let mut cmds: Vec<String> = Vec::new();
 
@@ -886,8 +1047,8 @@ impl AppState {
         let has_regions = !country_args.is_empty();
         let has_custom_servers = !self.mirrors_custom_servers.is_empty();
 
-        // The live system's mirrorlist is built first, because pacstrap downloads with it;
-        // the target gets a copy. Custom servers come first, then the region mirrors.
+        // The live system's mirrorlist is built first, because pacstrap downloads with it.
+        // Custom servers come first, then the region mirrors.
         if has_custom_servers {
             let lines = self
                 .mirrors_custom_servers
@@ -913,8 +1074,9 @@ impl AppState {
                 cmds.push(format!("{reflector_cmd} --save /etc/pacman.d/mirrorlist"));
             }
         }
-        // With neither, the ISO's own mirrorlist is used as it is.
-        cmds.push("install -Dm644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist".into());
+        // With neither, the ISO's own mirrorlist is used as it is. The target gets its copy
+        // after pacstrap (see build_pacstrap_plan); writing it here, before pacman-mirrorlist
+        // is installed, left pacman's version as mirrorlist.pacnew.
 
         cmds
     }
@@ -1063,7 +1225,7 @@ pub(crate) fn run_install_thread(
                 }
                 let red = cmd.for_log();
                 send(&tx, format!("$ {red}"));
-                dbg(&format!("spawn: '{red}'"));
+                dbg(&format!("spawn: '{}'", cmd.for_full_log()));
                 // Force all output through our pipe using `script` to avoid /dev/tty writes.
                 // -q: quiet (no start/stop banner), -f: flush, -e: return child status, -c: command
                 let (mut child, output) = match cmd.spawn_logged() {
@@ -1171,6 +1333,7 @@ mod tests {
     fn no_install_section_puts_a_secret_in_a_shell_step() {
         for dry_run in [false, true] {
             let mut state = AppState::new(dry_run);
+            state.pacman_host_override = Some(crate::app::repos::test_pacman_host());
             state.disks_selected_device = Some("/dev/sda".into());
             state.firmware_uefi_override = Some(true);
             state.root_password = HOSTILE_PW.into();
@@ -1210,6 +1373,9 @@ mod tests {
 
     fn luks_state() -> AppState {
         let mut state = AppState::new(true);
+        state.pacman_host_override = Some(crate::app::repos::test_pacman_host());
+        state.firmware_uefi_override = Some(true);
+        state.secure_boot_override = Some(crate::core::types::SecureBootState::Disabled);
         state.disks_selected_device = Some("/dev/sda".into());
         state.disk_encryption_type_index = 1;
         state
@@ -1246,6 +1412,7 @@ mod tests {
     #[test]
     fn validation_rejects_manual_encrypt_without_passphrase() {
         let mut state = AppState::new(true);
+        state.pacman_host_override = Some(crate::app::repos::test_pacman_host());
         state.disks_mode_index = 1;
         state.disks_selected_device = Some("/dev/sda".into());
         state
@@ -1266,6 +1433,7 @@ mod tests {
     #[test]
     fn validation_reports_efistub_layout_error_alongside_missing_passphrase() {
         let mut state = AppState::new(true);
+        state.pacman_host_override = Some(crate::app::repos::test_pacman_host());
         state.disks_mode_index = 1;
         state.disks_selected_device = Some("/dev/sda".into());
         state.firmware_uefi_override = Some(true);
@@ -1306,11 +1474,13 @@ mod tests {
 
     fn manual_state_with_esp_at(esp: &str, bootloader: usize, uki: bool, uefi: bool) -> AppState {
         let mut state = AppState::new(true);
+        state.pacman_host_override = Some(crate::app::repos::test_pacman_host());
         state.disks_mode_index = 1;
         state.disks_selected_device = Some("/dev/sda".into());
         state.firmware_uefi_override = Some(uefi);
         state.bootloader_index = bootloader;
         state.uki_enabled = uki;
+        state.secure_boot_override = Some(crate::core::types::SecureBootState::Disabled);
         let part = |role: &str, fs: &str, start: &str, size: &str, mp: &str| {
             crate::core::types::DiskPartitionSpec {
                 name: Some("/dev/sda".into()),
@@ -1481,25 +1651,16 @@ mod tests {
     }
 
     #[test]
-    fn limine_on_bios_refuses_uki_and_accepts_plain_kernels() {
-        let bios_uki_issue = |uki: bool| {
-            manual_state_with_esp_at("/boot", 3, uki, false)
+    fn limine_on_bios_accepts_the_uki_flag_because_it_has_no_effect() {
+        // The flag does not apply on BIOS (plain `protocol: linux` entries are installed),
+        // so the former "Limine on BIOS cannot boot UKIs" refusal is gone.
+        for uki in [false, true] {
+            let msg = manual_state_with_esp_at("/boot", 3, uki, false)
                 .validate_install_requirements()
-                .unwrap_or_default()
-                .lines()
-                .find(|l| l.contains("cannot boot Unified Kernel Images"))
-                .map(str::to_string)
-        };
-        let issue = bios_uki_issue(true).expect("Limine BIOS with UKI must be refused");
-        assert!(issue.contains("Disable Unified Kernel Images"), "{issue}");
-        assert_eq!(bios_uki_issue(false), None);
-        let uefi = manual_uefi_state_with_esp_at("/boot", 3, true)
-            .validate_install_requirements()
-            .unwrap_or_default();
-        assert!(
-            !uefi.contains("cannot boot Unified Kernel Images"),
-            "{uefi}"
-        );
+                .unwrap_or_default();
+            assert!(!msg.contains("Unified Kernel Images"), "uki={uki}: {msg}");
+            assert!(!msg.contains("Limine"), "uki={uki}: {msg}");
+        }
     }
 
     #[test]
@@ -1587,11 +1748,11 @@ mod tests {
         ));
     }
 
-    /// `lsblk -J -o NAME,PATH,MOUNTPOINTS` output for the test disk with `children`.
+    /// `lsblk -J -o NAME,PATH,TYPE,MOUNTPOINTS` output for the test disk with `children`.
     fn lsblk_tree(children: &str) -> String {
         format!(
             r#"{{"blockdevices": [{{"name": "archinstall-rs-test-disk",
-                "path": "/dev/archinstall-rs-test-disk", "mountpoints": [null],
+                "path": "/dev/archinstall-rs-test-disk", "type": "disk", "mountpoints": [null],
                 "children": {children}}}]}}"#
         )
     }
@@ -1600,13 +1761,13 @@ mod tests {
     fn foreign_mounts_finds_partitions_and_nested_layers_but_not_cleanup_targets() {
         let tree = lsblk_tree(
             r#"[
-              {"name": "vda1", "path": "/dev/vda1", "mountpoints": ["/media/data"]},
-              {"name": "vda2", "path": "/dev/vda2", "mountpoints": [null],
-               "children": [{"name": "secret", "path": "/dev/mapper/secret",
+              {"name": "vda1", "path": "/dev/vda1", "type": "part", "mountpoints": ["/media/data"]},
+              {"name": "vda2", "path": "/dev/vda2", "type": "part", "mountpoints": [null],
+               "children": [{"name": "secret", "path": "/dev/mapper/secret", "type": "crypt",
                              "mountpoints": ["/srv/a", "/srv/b"]}]},
-              {"name": "vda3", "path": "/dev/vda3", "mountpoints": ["/mnt", "/mnt/boot"]},
-              {"name": "vda4", "path": "/dev/vda4", "mountpoints": ["[SWAP]"]},
-              {"name": "vda5", "path": "/dev/vda5", "mountpoints": ["/mntx"]}
+              {"name": "vda3", "path": "/dev/vda3", "type": "part", "mountpoints": ["/mnt", "/mnt/boot"]},
+              {"name": "vda4", "path": "/dev/vda4", "type": "part", "mountpoints": ["[SWAP]"]},
+              {"name": "vda5", "path": "/dev/vda5", "type": "part", "mountpoints": ["/mntx"]}
             ]"#,
         );
         assert_eq!(
@@ -1635,13 +1796,20 @@ mod tests {
             super::target_tree(br#"{"blockdevices": [{"path": "/dev/vda", "mountpoint": null}]}"#)
                 .is_err()
         );
+        // Without TYPE, layers that keep the disk busy cannot be told from partitions.
+        assert!(
+            super::target_tree(
+                br#"{"blockdevices": [{"path": "/dev/vda", "mountpoints": [null]}]}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn start_install_refuses_a_target_with_a_mounted_partition() {
         let mut state = ready_auto_state();
         state.target_lsblk_override = Some(lsblk_tree(
-            r#"[{"name": "x1", "path": "/dev/archinstall-rs-test-disk1",
+            r#"[{"name": "x1", "path": "/dev/archinstall-rs-test-disk1", "type": "part",
                  "mountpoints": ["/media/data"]}]"#,
         ));
         state.start_install();
@@ -1709,11 +1877,200 @@ mod tests {
         assert!(!cmd.contains("swapoff -a"), "{cmd}");
     }
 
+    #[test]
+    fn start_install_refuses_a_planned_mapper_name_taken_by_another_disk() {
+        let mut state = ready_auto_state();
+        state.disk_encryption_type_index = 1;
+        state.disk_encryption_password = "pw".into();
+        state.disk_encryption_password_confirm = "pw".into();
+        state.existing_mappers_override = Some(vec!["cryptroot".into()]);
+        state.start_install();
+        assert_eq!(state.popup_kind, Some(crate::core::types::PopupKind::Info));
+        let popup = state.popup_items.join("\n");
+        assert!(
+            popup.contains("/dev/mapper/cryptroot already exists and is not on"),
+            "{popup}"
+        );
+        assert!(!state.install_running);
+    }
+
+    #[test]
+    fn start_install_accepts_a_planned_mapper_left_on_the_target() {
+        let mut state = ready_auto_state();
+        state.disk_encryption_type_index = 1;
+        state.disk_encryption_password = "pw".into();
+        state.disk_encryption_password_confirm = "pw".into();
+        state.existing_mappers_override = Some(vec!["cryptroot".into()]);
+        state.target_lsblk_override = Some(lsblk_tree(
+            r#"[{"name": "x2", "path": "/dev/archinstall-rs-test-disk2", "type": "part",
+                 "mountpoints": [null],
+                 "children": [{"name": "cryptroot", "path": "/dev/mapper/cryptroot",
+                               "type": "crypt", "mountpoints": ["/mnt"]}]}]"#,
+        ));
+        state.start_install();
+        // No refusal: the erase confirmation is next.
+        assert_ne!(state.popup_kind, Some(crate::core::types::PopupKind::Info));
+    }
+
+    /// A LUKS mapping `name` open (not mounted) on the second partition of the test disk.
+    fn target_with_open_mapper(name: &str, kind: &str) -> String {
+        lsblk_tree(&format!(
+            r#"[{{"name": "x2", "path": "/dev/archinstall-rs-test-disk2", "type": "part",
+                 "mountpoints": [null],
+                 "children": [{{"name": "{name}", "path": "/dev/mapper/{name}",
+                               "type": "{kind}", "mountpoints": [null]}}]}}]"#
+        ))
+    }
+
+    #[test]
+    fn start_install_refuses_an_unplanned_mapper_open_on_the_target() {
+        // A leftover of an attempt that still had /home, and a stranger's volume: Pre-cleanup
+        // closes neither, so wipefs and parted would find the disk busy after the wipe.
+        for name in ["crypt-home", "oldluks"] {
+            let mut state = ready_auto_state();
+            state.disk_encryption_type_index = 1;
+            state.disk_encryption_password = "pw".into();
+            state.disk_encryption_password_confirm = "pw".into();
+            state.target_lsblk_override = Some(target_with_open_mapper(name, "crypt"));
+            state.start_install();
+            assert_eq!(state.popup_kind, Some(crate::core::types::PopupKind::Info));
+            let popup = state.popup_items.join("\n");
+            assert!(
+                popup.contains(&format!("cryptsetup close {name}")),
+                "{name}: {popup}"
+            );
+            assert!(!state.install_running);
+        }
+        // An unencrypted plan closes nothing, so even a mapper named like a planned one is
+        // in the way.
+        let mut state = ready_auto_state();
+        state.target_lsblk_override = Some(target_with_open_mapper("cryptroot", "crypt"));
+        state.start_install();
+        let popup = state.popup_items.join("\n");
+        assert!(popup.contains("cryptsetup close cryptroot"), "{popup}");
+    }
+
+    #[test]
+    fn unplanned_holders_names_every_layer_pre_cleanup_leaves_open() {
+        let tree = super::target_tree(
+            lsblk_tree(
+                r#"[{"name": "x1", "path": "/dev/archinstall-rs-test-disk1", "type": "part",
+                     "mountpoints": [null],
+                     "children": [{"name": "cryptroot", "path": "/dev/mapper/cryptroot",
+                                   "type": "crypt", "mountpoints": [null],
+                                   "children": [{"name": "vg-root", "path": "/dev/mapper/vg-root",
+                                                 "type": "lvm", "mountpoints": [null]}]}]},
+                    {"name": "md0", "path": "/dev/md0", "type": "raid1", "mountpoints": [null]}]"#,
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let planned = ["cryptroot".to_string()];
+        let names: Vec<_> = super::unplanned_holders(&tree.holders, &planned)
+            .iter()
+            .map(|h| h.name.clone())
+            .collect();
+        assert_eq!(names, ["vg-root", "md0"]);
+        let msg = super::unplanned_holders_message(
+            "/dev/x",
+            &super::unplanned_holders(&tree.holders, &planned),
+        );
+        assert!(msg.contains("vgchange -an"), "{msg}");
+        assert!(msg.contains("mdadm --stop /dev/md0"), "{msg}");
+    }
+
+    #[test]
+    fn the_bios_loader_is_never_installed_over_a_whole_disk_luks_header() {
+        use crate::core::storage::{ExistingLuksVolume, PlannedMount, StorageMode, StoragePlan};
+        let plan = StoragePlan {
+            devices: vec![],
+            mounts: vec![PlannedMount {
+                source: "/dev/mapper/cryptroot".into(),
+                target: "/mnt".into(),
+                fstype: "ext4".into(),
+                options: vec![],
+                is_swap: false,
+                subvolume: None,
+            }],
+            mode: StorageMode::PreMounted,
+            existing_luks: vec![ExistingLuksVolume {
+                mapper_name: "cryptroot".into(),
+                backing_device: "/dev/vdb".into(),
+                mount_source: "/dev/mapper/cryptroot".into(),
+            }],
+            stacks: vec![],
+        };
+        let msg = super::bios_disk_in_use_whole("/dev/vdb", &plan).expect("refused");
+        assert!(msg.contains("LUKS volume cryptroot"), "{msg}");
+        assert_eq!(super::bios_disk_in_use_whole("/dev/vda", &plan), None);
+
+        let mut plain = plan.clone();
+        plain.existing_luks.clear();
+        plain.mounts[0].source = "/dev/vdc".into();
+        let msg = super::bios_disk_in_use_whole("/dev/vdc", &plain).expect("refused");
+        assert!(msg.contains("mounted at /mnt directly"), "{msg}");
+    }
+
+    #[test]
+    fn foreign_planned_mappers_ignores_absent_and_target_backed_names() {
+        let planned = [
+            "cryptroot".to_string(),
+            "crypt-home".into(),
+            "crypt-srv".into(),
+        ];
+        let existing = ["cryptroot".to_string(), "crypt-home".into(), "other".into()];
+        let tree = [
+            "/dev/vda".to_string(),
+            "/dev/vda2".into(),
+            "/dev/mapper/cryptroot".into(),
+        ];
+        assert_eq!(
+            super::foreign_planned_mappers(&planned, &existing, &tree),
+            ["/dev/mapper/crypt-home"]
+        );
+    }
+
+    #[test]
+    fn stale_mapper_close_runs_only_for_mappers_on_the_target() {
+        let dir = std::env::temp_dir().join(format!("archinstall-rs-e4-{}", std::process::id()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = dir.join("closed");
+        let write = |name: &str, body: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write(
+            "lsblk",
+            "printf '/dev/vda\\n/dev/vda2\\n/dev/mapper/cryptroot\\n'",
+        );
+        write("cryptsetup", &format!("echo \"$*\" >> '{}'", log.display()));
+        for mapper in ["cryptroot", "crypt-home"] {
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(super::stale_mapper_close_cmd("/dev/vda", mapper))
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let closed = std::fs::read_to_string(&log).unwrap_or_default();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(closed, "close cryptroot\n");
+    }
+
     fn ready_auto_state() -> AppState {
         let mut state = AppState::new(true);
+        state.firmware_uefi_override = Some(true);
+        state.pacman_host_override = Some(crate::app::repos::test_pacman_host());
         state.disks_selected_device = Some("/dev/archinstall-rs-test-disk".into());
         state.target_lsblk_override = Some(lsblk_tree(r#"[]"#));
         state.mnt_findmnt_override = Some(String::new());
+        // The gate detects Secure Boot again; the override keeps it off the host firmware.
+        state.secure_boot_override = Some(crate::core::types::SecureBootState::Disabled);
+        state.existing_mappers_override = Some(Vec::new());
         state.experience_mode_index = 1;
         state.hostname_value = "host".into();
         state.root_password = "pw".into();
@@ -1771,7 +2128,7 @@ mod tests {
     }
 
     #[test]
-    fn the_target_mirrorlist_is_written_after_mounting() {
+    fn the_target_mirrorlist_is_written_after_pacstrap() {
         let mut state = ready_auto_state();
         state
             .mirrors_custom_servers
@@ -1794,12 +2151,26 @@ mod tests {
                     .to_string()
             })
             .collect();
-        let target_writes: Vec<&String> = mirrors.iter().filter(|c| c.contains("/mnt/")).collect();
-        assert_eq!(
-            target_writes,
-            ["install -Dm644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist"],
-            "{mirrors:#?}"
+        assert!(
+            !mirrors.iter().any(|c| c.contains("/mnt/")),
+            "the target is written after pacstrap, or pacman leaves a .pacnew: {mirrors:#?}"
         );
+        let packages: Vec<String> = sections[position("System package installations")]
+            .1
+            .iter()
+            .filter_map(|c| c.as_shell().map(str::to_string))
+            .collect();
+        let pacstrap = packages
+            .iter()
+            .position(|c| c.contains("pacstrap "))
+            .expect("pacstrap step");
+        let copy = packages
+            .iter()
+            .position(|c| {
+                c == "install -m 0644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist"
+            })
+            .unwrap_or_else(|| panic!("no mirrorlist copy: {packages:#?}"));
+        assert!(pacstrap < copy, "{packages:#?}");
         assert!(
             mirrors[1].starts_with(
                 "printf '%s\\n' 'Server = https://mirror.example/it'\\''s/$repo/os/$arch' > "
@@ -1961,6 +2332,26 @@ mod tests {
     }
 
     #[test]
+    fn install_gate_blocks_custom_repositories_that_break_the_rules() {
+        let mut state = ready_auto_state();
+        state.custom_repos.push(crate::core::types::CustomRepo {
+            name: "vendor".into(),
+            url: "file:///srv/repo".into(),
+            signature: crate::core::types::RepoSignature::Required,
+            sign_option: None,
+            key_fingerprint: None,
+        });
+        let msg = state.validate_install_requirements().expect("blocked");
+        assert!(msg.contains("file://"), "{msg}");
+        assert!(msg.contains("key fingerprint"), "{msg}");
+
+        state.custom_repos[0].url = "https://vendor.example/$repo/$arch".into();
+        state.custom_repos[0].key_fingerprint =
+            Some("0123456789ABCDEF0123456789ABCDEF01234567".into());
+        assert!(state.validate_install_requirements().is_none());
+    }
+
+    #[test]
     fn install_gate_proceeds_when_erase_is_confirmed() {
         let mut state = ready_auto_state();
         assert_eq!(state.install_gate(true), super::InstallGate::Proceed);
@@ -2102,6 +2493,7 @@ mod tests {
     #[test]
     fn validation_accepts_shell_metacharacters_and_colons_in_passwords() {
         let mut state = AppState::new(true);
+        state.pacman_host_override = Some(crate::app::repos::test_pacman_host());
         let pw = "a$ `id` $(x) \\ \" ' :b";
         state.root_password = pw.into();
         state.root_password_confirm = pw.into();
@@ -2113,6 +2505,7 @@ mod tests {
     #[test]
     fn validation_requires_a_usable_account_for_every_listed_user() {
         let mut state = AppState::new(true);
+        state.pacman_host_override = Some(crate::app::repos::test_pacman_host());
         state.root_password = "r".into();
         state.root_password_confirm = "r".into();
         // A loaded configuration restores names but never passwords.
@@ -2139,6 +2532,7 @@ mod tests {
     #[test]
     fn validation_rejects_chpasswd_line_breaks_and_invalid_usernames() {
         let mut state = AppState::new(true);
+        state.pacman_host_override = Some(crate::app::repos::test_pacman_host());
         state.root_password = "x\nroot:y".into();
         state.root_password_confirm = "x\nroot:y".into();
         state.users.push(user("Eve:x", "ok"));

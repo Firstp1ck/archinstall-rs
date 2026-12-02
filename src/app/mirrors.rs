@@ -94,7 +94,10 @@ impl AppState {
             return;
         }
         self.popup_kind = Some(PopupKind::OptionalRepos);
-        self.popup_items = self.optional_repos_options.clone();
+        self.popup_items = crate::core::repos::OptionalRepo::ALL
+            .iter()
+            .map(|r| r.name().to_string())
+            .collect();
         self.popup_search_query.clear();
         self.popup_in_search = false;
         self.popup_visible_indices = (0..self.popup_items.len()).collect();
@@ -106,9 +109,8 @@ impl AppState {
         if self.current_screen() != Screen::MirrorsRepos || self.focus != super::Focus::Content {
             return;
         }
-        self.popup_kind = Some(PopupKind::MirrorsCustomServerInput);
         self.custom_input_buffer.clear();
-        self.popup_open = true;
+        self.show_custom_repo_text(PopupKind::MirrorsCustomServerInput);
     }
 
     pub fn open_mirrors_custom_repo_flow(&mut self) {
@@ -119,13 +121,28 @@ impl AppState {
         self.draft_repo_url.clear();
         self.draft_repo_sig_index = 2;
         self.custom_input_buffer.clear();
-        self.popup_kind = Some(PopupKind::MirrorsCustomRepoName);
+        self.show_custom_repo_text(PopupKind::MirrorsCustomRepoName);
+    }
+
+    /// Shows one of the custom repository text fields, keeping what the field holds.
+    pub fn show_custom_repo_text(&mut self, kind: PopupKind) {
+        self.popup_kind = Some(kind);
+        self.popup_items.clear();
+        self.popup_visible_indices.clear();
+        self.popup_selected_visible = 0;
+        self.popup_in_search = false;
+        self.popup_search_query.clear();
         self.popup_open = true;
     }
 
     pub fn open_mirrors_custom_repo_url(&mut self) {
         self.custom_input_buffer.clear();
-        self.popup_kind = Some(PopupKind::MirrorsCustomRepoUrl);
+        self.show_custom_repo_text(PopupKind::MirrorsCustomRepoUrl);
+    }
+
+    pub fn open_mirrors_custom_repo_key(&mut self) {
+        self.custom_input_buffer.clear();
+        self.show_custom_repo_text(PopupKind::MirrorsCustomRepoKey);
     }
 
     pub fn open_mirrors_custom_repo_sig(&mut self) {
@@ -137,20 +154,24 @@ impl AppState {
             .min(self.popup_items.len().saturating_sub(1));
         self.popup_in_search = false;
         self.popup_search_query.clear();
+        self.popup_open = true;
     }
 
     pub fn open_mirrors_custom_repo_signopt(&mut self) {
         self.popup_kind = Some(PopupKind::MirrorsCustomRepoSignOpt);
-        self.popup_items = vec!["TrustedOnly".into(), "TrustedAll".into()];
+        self.popup_items = vec!["TrustedOnly".into(), "TrustAll".into()];
         self.popup_visible_indices = (0..self.popup_items.len()).collect();
         self.popup_selected_visible = self
             .draft_repo_signopt_index
             .min(self.popup_items.len().saturating_sub(1));
         self.popup_in_search = false;
         self.popup_search_query.clear();
+        self.popup_open = true;
     }
 
-    pub fn finalize_custom_repo(&mut self) {
+    /// Adds the drafted repository. `key_fingerprint` is the normalised fingerprint, required
+    /// unless the signature level is Never (the popups only finish there with one).
+    pub fn finalize_custom_repo(&mut self, key_fingerprint: Option<String>) {
         let sig = match self.draft_repo_sig_index {
             0 => RepoSignature::Never,
             1 => RepoSignature::Optional,
@@ -161,7 +182,7 @@ impl AppState {
         } else {
             Some(match self.draft_repo_signopt_index {
                 0 => RepoSignOption::TrustedOnly,
-                _ => RepoSignOption::TrustedAll,
+                _ => RepoSignOption::TrustAll,
             })
         };
         self.custom_repos.push(CustomRepo {
@@ -169,8 +190,44 @@ impl AppState {
             url: self.draft_repo_url.clone(),
             signature: sig,
             sign_option,
+            key_fingerprint: if sig == RepoSignature::Never {
+                None
+            } else {
+                key_fingerprint
+            },
         });
+        self.mirrors_custom_repo_index = self.custom_repos.len() - 1;
+        self.custom_input_buffer.clear();
         self.close_popup();
+    }
+
+    /// Removes the highlighted custom repository (Del/Backspace on "Add custom repository"),
+    /// so one that fails the install gate can be removed and added again correctly.
+    pub fn remove_selected_custom_repo(&mut self) {
+        // The highlight can be stale (state built elsewhere); the drawn row is the clamped one.
+        self.mirrors_custom_repo_index = self
+            .mirrors_custom_repo_index
+            .min(self.custom_repos.len().saturating_sub(1));
+        if self.mirrors_custom_repo_index < self.custom_repos.len() {
+            self.custom_repos.remove(self.mirrors_custom_repo_index);
+        }
+        self.mirrors_custom_repo_index = self
+            .mirrors_custom_repo_index
+            .min(self.custom_repos.len().saturating_sub(1));
+    }
+
+    /// Moves the custom repository highlight (Left/Right on "Add custom repository").
+    pub fn cycle_custom_repo_selection(&mut self, next: bool) {
+        let n = self.custom_repos.len();
+        if n == 0 {
+            return;
+        }
+        self.mirrors_custom_repo_index = self.mirrors_custom_repo_index.min(n - 1);
+        self.mirrors_custom_repo_index = if next {
+            (self.mirrors_custom_repo_index + 1) % n
+        } else {
+            (self.mirrors_custom_repo_index + n - 1) % n
+        };
     }
 }
 
@@ -209,16 +266,11 @@ pub fn draw_mirrors_repos(frame: &mut ratatui::Frame, app: &mut AppState, area: 
         };
         let mut text = label.to_string();
         if label == "Optional repositories" {
-            let mut selected: Vec<String> = app
-                .optional_repos_selected
-                .iter()
-                .filter_map(|&i| app.optional_repos_options.get(i).cloned())
-                .collect();
-            selected.sort();
+            let selected = app.optional_repo_names();
             if !selected.is_empty() {
                 text.push_str(&format!("  ({})", selected.join(", ")));
             }
-            if app.aur_selected {
+            if app.aur_selected() {
                 let helper = match app.aur_helper_index {
                     Some(0) => "yay",
                     Some(1) => "paru",
@@ -232,6 +284,47 @@ pub fn draw_mirrors_repos(frame: &mut ratatui::Frame, app: &mut AppState, area: 
             Span::styled(text, label_style),
         ]);
         lines.push(line);
+    }
+
+    let disabled = app.disabled_live_sections();
+    if !disabled.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  Disabled live repositories (the installed system would lack their mirrorlist and keys): {} — add one back as a custom repository",
+                disabled.join(", ")
+            ),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+
+    if !app.custom_repos.is_empty() {
+        lines.push(Line::from(
+            "  Custom repositories: ←/→ — highlight   Del/Backspace — remove (on \"Add custom repository\")",
+        ));
+        let index = app
+            .mirrors_custom_repo_index
+            .min(app.custom_repos.len() - 1);
+        for (i, repo) in app.custom_repos.iter().enumerate() {
+            let selected = i == index && app.mirrors_focus_index == 3;
+            let style = if selected {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  {} [{}] {} — SigLevel {}",
+                    // Not the ▶ focus marker: that one belongs to the menu rows above.
+                    if selected { ">" } else { " " },
+                    repo.name,
+                    repo.url,
+                    crate::core::repos::sig_level(repo.signature, repo.sign_option)
+                ),
+                style,
+            )));
+        }
     }
 
     let continue_style =
@@ -260,6 +353,36 @@ pub fn draw_mirrors_repos(frame: &mut ratatui::Frame, app: &mut AppState, area: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stale_highlight_still_removes_and_moves() {
+        let mut app = crate::app::AppState::new(true);
+        for name in ["a", "b"] {
+            app.custom_repos.push(crate::core::types::CustomRepo {
+                name: name.into(),
+                url: "https://repo.example.org/x".into(),
+                signature: crate::core::types::RepoSignature::Never,
+                sign_option: None,
+                key_fingerprint: None,
+            });
+        }
+        app.mirrors_custom_repo_index = 7;
+        app.cycle_custom_repo_selection(false);
+        assert_eq!(
+            app.mirrors_custom_repo_index, 0,
+            "from the clamped last row"
+        );
+        app.mirrors_custom_repo_index = 7;
+        app.cycle_custom_repo_selection(true);
+        assert_eq!(
+            app.mirrors_custom_repo_index, 0,
+            "wraps from the clamped last row"
+        );
+        app.mirrors_custom_repo_index = 7;
+        app.remove_selected_custom_repo();
+        assert_eq!(app.custom_repos.len(), 1);
+        assert_eq!(app.custom_repos[0].name, "a", "the drawn (last) row goes");
+    }
+
     #[test]
     fn country_rows_leave_out_the_header_and_rule() {
         let text = "Country              Code Count\n\

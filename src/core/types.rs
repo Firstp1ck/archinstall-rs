@@ -31,7 +31,23 @@ pub enum Screen {
     Abort,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Firmware Secure Boot state as the installer sees it.
+///
+/// archinstall-rs signs nothing, so only `Enforced` stops an install; BIOS firmware has no
+/// Secure Boot and is always `Disabled`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SecureBootState {
+    /// Secure Boot is on and keys are enrolled: unsigned loaders and kernels are refused.
+    Enforced,
+    /// Secure Boot is off (or the firmware has none).
+    Disabled,
+    /// No keys are enrolled; the firmware boots unsigned images.
+    SetupMode,
+    /// No probe gave an answer.
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InstallClickTarget {
     Section(Screen),
     InstallButton,
@@ -42,6 +58,8 @@ pub enum InstallClickTarget {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InfoReopen {
     ManualPartitionTable,
+    /// The mountpoint step of the manual partition editor, with the rejected text.
+    ManualPartitionMountpoint,
     AdditionalPackage,
     Hostname,
     Username,
@@ -53,6 +71,9 @@ pub enum InfoReopen {
     UserPasswordConfirm,
     RootPasswordConfirm,
     DiskEncryptionPassword,
+    CustomRepoName,
+    CustomRepoUrl,
+    CustomRepoKey,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -67,6 +88,7 @@ pub enum PopupKind {
     MirrorsCustomRepoUrl,
     MirrorsCustomRepoSig,
     MirrorsCustomRepoSignOpt,
+    MirrorsCustomRepoKey,
     DisksDeviceList,
     DiskEncryptionType,
     DiskEncryptionPassword,
@@ -105,6 +127,8 @@ pub enum PopupKind {
     ManualPartitionCreate,
     ManualPartitionKindSelect,
     ManualPartitionFilesystem,
+    /// "Encrypt with LUKS2?" for ROOT and OTHER partitions (No / Yes).
+    ManualPartitionEncrypt,
     ManualPartitionMountpoint,
     ManualPartitionEdit,
     // Additional Packages: groups
@@ -124,17 +148,19 @@ pub struct MenuEntry {
     pub screen: Screen,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RepoSignature {
     Never,
     Optional,
     Required,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RepoSignOption {
     TrustedOnly,
-    TrustedAll,
+    /// pacman's `TrustAll`. Configurations from earlier releases saved it as `TrustedAll`,
+    /// which pacman rejects; loading still accepts that spelling.
+    TrustAll,
 }
 
 #[derive(Clone)]
@@ -160,12 +186,15 @@ pub struct NetworkInterfaceConfig {
     pub dns: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct CustomRepo {
     pub name: String,
     pub url: String,
     pub signature: RepoSignature,
     pub sign_option: Option<RepoSignOption>,
+    /// Full fingerprint of the key that signs the repository, normalised by
+    /// [`crate::core::repos::normalize_fingerprint`]. Needed unless `signature` is `Never`.
+    pub key_fingerprint: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

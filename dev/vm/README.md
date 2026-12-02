@@ -168,11 +168,19 @@ task owns it and whether it has been validated.
 | `locale-encoding-mismatch-refused` | F27: de_DE.UTF-8 with ISO-8859-1 is refused before the disk is touched | fix/misc | validated; pre-fix binaries ask to erase the disk |
 | `mirrors-regions-by-name` | F25: regions saved as a country name or as an old row with a stale count both reach reflector; an unknown audio kind uses the session default (pipewire) | fix/misc | validated; pre-fix binaries ignore both regions |
 | `mirrors-custom-server-only` | F33: a custom server without a region installs, and the target's mirrorlist is that server | fix/misc | validated; pre-fix binaries refuse without a region |
+| `custom-repo-unsigned` | F32: an unsigned custom repository built and served on 127.0.0.1 in `pre_install`, with one of its packages in `additional_packages`; the package is installed, the target's pacman.conf lists core, extra and the custom repository (SigLevel Never) and no `.pacnew` is left | fix/p1-repos | validated (`30a5158`); `6f9d5dd` leaves `mirrorlist.pacnew` |
+| `custom-repo-signed` | F32: a custom repository signed with a test-only key (fetched from a local HKP stub), SigLevel Required/TrustedOnly; the package is installed, the key is locally signed in the target keyring, archlinux-keyring is populated there, no gpg daemon of the target keyring survives and no `.pacnew` is left | fix/p1-repos-r1 | validated (`e9b30f6` and `4a10156`); the older binary imports the key with `arch-chroot … pacman-key` and also passes, so no agent collision was reproduced |
 | `network-manual-static` | F34, F36: a saved Manual interface (10.0.2.15/24 via 10.0.2.2, DNS 10.0.2.3 and 1.0.0.1) is loaded and the installed system comes up with exactly that address, route and DNS | fix/misc | validated; pre-fix binaries install no network configuration |
 | `network-copyiso-dhcp` | F35: Copy ISO network on the DHCP link; the target gets the ISO's `20-ethernet.network`, no address file and no iwd, and comes up with its own lease | fix/misc | validated; pre-fix binaries write the lease as a static address |
 | `aur-build-failure-cleanup` | F37: the AUR host is blocked so the yay build fails (`expect_install_failure`); the build user, its home and its sudo rule are gone afterwards (`failure_check`) | fix/misc | validated; pre-fix binaries leave the user and the sudo rule |
 | `install-stop-during-pacstrap` | F38: Ctrl+C while pacstrap installs, then Stop (`stop_on`); the run reports `Installation cancelled` and no pacman, pacstrap, pacman lock or `/mnt/proc` mount remains | fix/misc | validated; pre-fix binaries quit the TUI on Ctrl+C, and binaries before `62c4a15` sometimes leave `/mnt/proc` mounted (SIGHUP cut pacstrap's EXIT trap short) |
 | `sdboot-data-at-efi-premounted` | Follow-up: pre-mounted, FAT ESP at /boot and an ext4 data partition at /efi, systemd-boot without UKI; installs and boots with systemd-boot on /boot | fix/misc | validated; pre-fix binaries took /efi as the ESP and refused the layout |
+| `manual-luks-home-sdboot` | F09: manual ESP + plain ext4 root + LUKS2 `/home` marked in the editor; `/home` is `/dev/mapper/crypt-home`, `/etc/crypttab` has exactly that line (mode 600, the LUKS UUID of partition 3), the kernel options carry no unlock, no failed units | fix/p1-storage | validated; pre-fix binaries have no per-partition encryption in the editor |
+| `manual-luks-root-data-sdboot` | F09: manual ESP + LUKS2 root + LUKS2 `/srv/data`, one passphrase; the root is `cryptroot` (rd.luks.name), `/srv/data` is `crypt-srv-data` from `/etc/crypttab` | fix/p1-storage | validated; pre-fix binaries have no per-partition encryption in the editor |
+| `premounted-btrfs-luks-sdboot` | F10: pre-mounted btrfs `@` on a LUKS2 root opened in `pre_install`, ESP at /boot, systemd-boot; sd-encrypt, `rd.luks.name=…=cryptroot` and `rootflags=subvol=@`, no crypttab line, the volume stays open after the install | fix/p1-storage | validated; pre-fix binaries treat the root as plain and add no unlock |
+| `premounted-btrfs-luks-grub-bios` | F10/E10: BIOS, pre-mounted btrfs `@` on LUKS2 holding `/boot`; GRUB gets cryptodisk and loads `/@/boot/vmlinuz-linux` from the container | fix/p1-storage | validated; pre-fix binaries refuse at Install (no whole disk found behind dm-crypt) |
+| `premounted-lvm-root-refused` | F10: a pre-mounted root on LVM is refused in the pre-mounted probe (`expect_refusal`, nothing installed) | fix/p1-storage | validated; pre-fix binaries install onto LVM as if it were plain |
+| `premounted-luks-root-sdboot-uki-at-efi` | S round 1, fix 1: pre-mounted ext4 root on LUKS2 with `/boot` inside it, ESP at /efi, systemd-boot + UKI; boots through systemd-stub with `rd.luks.name=…=cryptroot` | fix/p1-storage | validated (`3f688bd`); `e7284ff` refuses at Install ("only GRUB can unlock it") |
 | `credentials-special-chars` | F05, F22: `$(…)`, `` ` ``, `\`, `"`, `'`, `:`, `q`, `/` and spaces in passwords, execution canary | F05, F22 | validated |
 
 ### Writing a scenario
@@ -211,13 +219,15 @@ target_disk = "/dev/vda"
 partitions = [
   { kind = "BOOT", fs = "fat32", mountpoint = "/boot", size_gib = 1 },
   { kind = "ROOT", fs = "ext4", mountpoint = "/", size_gib = 18 },
+  # ROOT and OTHER take encrypt = true|false (default false): the editor's "Encrypt with
+  # LUKS2?" answer; credentials.luks_passphrase is then the one passphrase
 ]
 # optional: fail the install if a file named <canary>* exists on the ISO or the target
 # (pair with $(touch${IFS}<canary>-x) inside passwords to detect shell execution)
 canary = "vmh-pwned"
 # optional: the install must be refused with a message containing this text (whitespace
 # collapsed); the run fails if the installer asks to erase the disk or starts, and no boot
-# phase runs
+# phase runs; in pre-mounted mode the text may also appear in the pre-mounted probe result
 expect_refusal = "is in use"
 # optional: the install must start and then fail with this text in run.log; no boot phase
 # runs. failure_check then runs on the ISO with the failed target still mounted at /mnt
@@ -247,9 +257,11 @@ equals = "ext4"           # or contains = "...", expect_rc = 0 (default when not
 
 - **Pre-mounted layouts** (for example the ESP at `/efi`): partition, format and mount under
   `/mnt` in `pre_install`, and set `disk_mode = "premounted"`.
-- **LUKS**: set `encryption_type = "LUKS"` in the config and `credentials.luks_passphrase`.
-  The driver enters and confirms it in the Disk Encryption screen (validated by
-  `btrfs-std-luks-uki --install-only`). At boot the passphrase prompt is only on the VGA
+- **LUKS**: set `encryption_type = "LUKS"` in the config (Best-effort), `encrypt = true` on
+  manual partitions, or open the volumes in `pre_install` (pre-mounted), and set
+  `credentials.luks_passphrase`. In Best-effort and manual mode the driver enters and confirms
+  it in the Disk Encryption screen (validated by `btrfs-std-luks-uki --install-only`; manual
+  mode has no type row); in pre-mounted mode it is only typed at boot. At boot the passphrase prompt is only on the VGA
   console, so the harness types it through the QEMU monitor (`sendkey`) every 20 s until a
   serial login prompt appears. `bios-grub-luks-encrypted-boot` validates this path through
   two prompts (GRUB's, then the initramfs').

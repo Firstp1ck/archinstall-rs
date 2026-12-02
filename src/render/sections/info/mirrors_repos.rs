@@ -4,7 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
-use crate::app::{AppState, RepoSignOption, RepoSignature};
+use crate::app::AppState;
 
 pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
     let mut info_lines = vec![Line::from(Span::styled(
@@ -15,11 +15,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
     ))];
 
     let regions_count = app.mirrors_regions_selected.len();
-    let opt_selected: Vec<&str> = app
-        .optional_repos_selected
-        .iter()
-        .filter_map(|&i| app.optional_repos_options.get(i).map(|s| s.as_str()))
-        .collect();
+    let opt_selected = app.optional_repo_names();
     let servers_count = app.mirrors_custom_servers.len();
     let repos_count = app.custom_repos.len();
     info_lines.push(Line::from(format!("Regions selected: {regions_count}")));
@@ -55,19 +51,17 @@ pub(super) fn render(frame: &mut Frame, app: &mut AppState, area: Rect) {
     if repos_count > 0 {
         info_lines.push(Line::from("Custom repos:"));
         for repo in app.custom_repos.iter().take(3) {
-            let sig = match repo.signature {
-                RepoSignature::Never => "Never",
-                RepoSignature::Optional => "Optional",
-                RepoSignature::Required => "Required",
-            };
-            let signopt = match repo.sign_option {
-                Some(RepoSignOption::TrustedOnly) => "TrustedOnly",
-                Some(RepoSignOption::TrustedAll) => "TrustedAll",
-                None => "-",
+            let key = match &repo.key_fingerprint {
+                Some(k) => format!("key {k}"),
+                None if crate::core::repos::needs_key(repo.signature) => "no key".into(),
+                None => "-".into(),
             };
             info_lines.push(Line::from(format!(
-                "{} | {} | {} | {}",
-                repo.name, repo.url, sig, signopt
+                "{} | {} | SigLevel {} | {}",
+                repo.name,
+                repo.url,
+                crate::core::repos::sig_level(repo.signature, repo.sign_option),
+                key
             )));
         }
         if repos_count > 3 {

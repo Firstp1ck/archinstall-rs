@@ -1,0 +1,117 @@
+# BIOS, pre-mounted btrfs subvolume @ on a LUKS2 root with /boot inside it (F10, E10).
+#
+# GRUB unlocks the container itself (cryptodisk) to read /@/boot, then the initramfs unlocks
+# it again for the root. The passphrase is typed twice by the boot phase. Before F10 the
+# pre-mounted root was treated as plain: no cryptodisk, no unlock hook, and grub-install
+# stopped at "attempt to install to encrypted disk without cryptodisk enabled".
+#
+# Owner: fix/p1-storage (F10). Status: see the README table.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Pre-mounted configuration"
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "grub"
+
+[system]
+hostname = "vmhpmgrub"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+description = "BIOS, pre-mounted btrfs @ on LUKS2 holding /boot, BIOS boot partition, GRUB cryptodisk"
+owner = "fix/p1-storage"
+status = "validated"
+firmware = "bios"
+install_timeout = 2700
+boot_timeout = 420
+
+[credentials]
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+luks_passphrase = "lukspass42"
+
+[install]
+disk_mode = "premounted"
+target_disk = "/dev/vda"
+pre_install = '''
+parted -s /dev/vda mklabel gpt \
+  mkpart biosboot 1MiB 2MiB set 1 bios_grub on \
+  mkpart root 2MiB 100%
+udevadm settle
+printf '%s' lukspass42 | cryptsetup luksFormat --type luks2 --batch-mode --key-file=- /dev/vda2
+printf '%s' lukspass42 | cryptsetup open --key-file=- /dev/vda2 cryptroot
+mkfs.btrfs -f -q /dev/mapper/cryptroot
+mount /dev/mapper/cryptroot /mnt
+btrfs subvolume create /mnt/@
+umount /mnt
+mount -o subvol=@ /dev/mapper/cryptroot /mnt
+'''
+
+[[assert]]
+name = "/boot lies in the encrypted btrfs root"
+cmd = "sh -c 'test \"$(findmnt -nvo SOURCE -T /boot)\" = \"$(findmnt -nvo SOURCE /)\" && lsblk -nso TYPE \"$(findmnt -nvo SOURCE /)\" | head -n1'"
+equals = "crypt"
+
+[[assert]]
+name = "GRUB loaded the kernel from the encrypted subvolume"
+cmd = "cat /proc/cmdline"
+contains = "BOOT_IMAGE=/@/boot/vmlinuz-linux"
+
+[[assert]]
+name = "kernel options unlock cryptroot"
+cmd = "grep -oE '(cryptdevice|rd.luks.name)=[^ ]+' /proc/cmdline"
+contains = "cryptroot"
+
+[[assert]]
+name = "GRUB is told to unlock encrypted disks"
+cmd = "grep -x 'GRUB_ENABLE_CRYPTODISK=y' /etc/default/grub"
+expect_rc = 0
+
+[[assert]]
+name = "no failed units"
+cmd = "systemctl --failed --no-legend --plain | wc -l"
+equals = "0"

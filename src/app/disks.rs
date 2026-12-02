@@ -652,10 +652,45 @@ impl AppState {
             _ => vec!["ext4"],
         };
         self.manual_create_fs_options = fs.iter().map(|s| s.to_string()).collect();
-        self.manual_create_fs_index = 0;
+        // An edit starts at the partition's current filesystem, so Enter keeps it.
+        self.manual_create_fs_index = self
+            .edited_partition()
+            .and_then(|spec| spec.fs.as_deref())
+            .and_then(|cur| self.manual_create_fs_options.iter().position(|f| f == cur))
+            .unwrap_or(0);
         self.popup_items = self.manual_create_fs_options.clone();
         self.popup_visible_indices = (0..self.popup_items.len()).collect();
-        self.popup_selected_visible = 0;
+        self.popup_selected_visible = self.manual_create_fs_index;
+        self.popup_in_search = false;
+        self.popup_search_query.clear();
+        self.popup_open = true;
+    }
+
+    /// The created partition being modified, if this create flow is an edit.
+    pub(crate) fn edited_partition(&self) -> Option<&crate::core::types::DiskPartitionSpec> {
+        self.manual_edit_index
+            .and_then(|idx| self.disks_partitions.get(idx))
+    }
+
+    /// Kinds that offer the "Encrypt with LUKS2?" step: ROOT and OTHER. The ESP, BIOS boot
+    /// and swap partitions are never encrypted (see `manual_luks_mapper` in the planner).
+    pub(crate) fn manual_kind_offers_encryption(kind_index: usize) -> bool {
+        matches!(kind_index, 2 | 3)
+    }
+
+    pub fn open_manual_partition_encrypt(&mut self) {
+        self.popup_kind = Some(super::PopupKind::ManualPartitionEncrypt);
+        self.popup_items = vec![
+            "No".into(),
+            "Yes (one passphrase for all, set on the Disk Encryption screen)".into(),
+        ];
+        self.popup_visible_indices = vec![0, 1];
+        let current = self
+            .edited_partition()
+            .and_then(|spec| spec.encrypt)
+            .unwrap_or(false);
+        self.manual_create_encrypt = current;
+        self.popup_selected_visible = usize::from(current);
         self.popup_in_search = false;
         self.popup_search_query.clear();
         self.popup_open = true;
@@ -664,11 +699,16 @@ impl AppState {
     pub fn open_manual_partition_mountpoint(&mut self) {
         self.popup_kind = Some(super::PopupKind::ManualPartitionMountpoint);
         self.custom_input_buffer.clear();
-        // Defaults based on kind
-        self.manual_create_mountpoint = match self.manual_create_kind_index {
-            0 => "/boot".into(),
-            2 => "/".into(),
-            3 => "/mnt".into(),
+        // Defaults based on kind; an edited OTHER partition keeps its mountpoint.
+        let edited_mountpoint = self
+            .edited_partition()
+            .and_then(|spec| spec.mountpoint.clone())
+            .filter(|mp| !mp.is_empty());
+        self.manual_create_mountpoint = match (self.manual_create_kind_index, edited_mountpoint) {
+            (0, _) => "/boot".into(),
+            (2, _) => "/".into(),
+            (3, Some(mp)) => mp,
+            (3, None) => "/mnt".into(),
             _ => String::new(),
         };
         self.custom_input_buffer = self.manual_create_mountpoint.clone();

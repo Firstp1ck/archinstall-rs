@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use crate::common::{InstallLogMsg, InstallOutcome};
 use crate::core::types::{
     AdditionalPackage, CustomRepo, DiskPartitionSpec, Focus, InfoReopen, InstallClickTarget,
-    MenuEntry, NetworkInterfaceConfig, PopupKind, Screen, UserAccount,
+    MenuEntry, NetworkInterfaceConfig, PopupKind, Screen, SecureBootState, UserAccount,
 };
 
 pub struct AppState {
@@ -102,6 +102,8 @@ pub struct AppState {
     pub manual_create_fs_index: usize,
     pub manual_create_mountpoint: String,
     pub manual_edit_index: Option<usize>,
+    /// Answer of the "Encrypt with LUKS2?" step for the ROOT/OTHER partition being created.
+    pub manual_create_encrypt: bool,
 
     // Manual Partitioning: per-row metadata for the table (selection handling)
     pub manual_partition_row_meta: Vec<crate::core::types::ManualPartitionRowMeta>,
@@ -111,8 +113,8 @@ pub struct AppState {
     pub mirrors_regions_options: Vec<String>,
     pub mirrors_regions_selected: BTreeSet<usize>,
     pub mirrors_loaded: bool,
-    pub optional_repos_options: Vec<String>,
-    pub optional_repos_selected: BTreeSet<usize>,
+    /// The selected optional repositories; AUR is selected here and nowhere else.
+    pub optional_repos: BTreeSet<crate::core::repos::OptionalRepo>,
     pub mirrors_custom_servers: Vec<String>,
     pub custom_input_buffer: String,
     pub custom_repos: Vec<CustomRepo>,
@@ -120,9 +122,12 @@ pub struct AppState {
     pub draft_repo_url: String,
     pub draft_repo_sig_index: usize,
     pub draft_repo_signopt_index: usize,
-    // AUR settings
-    pub aur_selected: bool,              // true if AUR repo option was chosen
+    /// Highlighted custom repository in the Mirrors screen (Del/Backspace removes it).
+    pub mirrors_custom_repo_index: usize,
     pub aur_helper_index: Option<usize>, // 0: yay, 1: paru
+    /// Replaces the live system's pacman (its `/etc/pacman.conf`, its sync databases and
+    /// `pacman -Si/-Sg` queries) in tests; `None` uses the host.
+    pub pacman_host_override: Option<crate::app::repos::PacmanHostOverride>,
 
     // Disk Encryption screen state
     pub diskenc_focus_index: usize,        // fields + Continue
@@ -154,14 +159,13 @@ pub struct AppState {
     /// `findmnt -rn -o SOURCE,TARGET` output used instead of running findmnt in the same check
     /// (tests only; `None` runs findmnt).
     pub mnt_findmnt_override: Option<String>,
-    /// Secure Boot status detected at startup (or forced in tests via override).
-    pub secure_boot_enabled: bool,
-    /// True when Secure Boot status was detected confidently.
-    pub secure_boot_known: bool,
-    /// True when the firmware is in UEFI Setup Mode (no keys enrolled).
-    pub secure_boot_setup_mode: bool,
-    /// Optional test override for Secure Boot state.
-    pub secure_boot_override: Option<bool>,
+    /// Names present in `/dev/mapper` used instead of looking there when checking whether a
+    /// planned LUKS mapper name is already taken (tests only; `None` looks in `/dev/mapper`).
+    pub existing_mappers_override: Option<Vec<String>>,
+    /// Secure Boot state from the last detection (startup and again at the install gate).
+    pub secure_boot_detected: SecureBootState,
+    /// When `Some`, detection uses this state instead of probing the firmware (tests).
+    pub secure_boot_override: Option<SecureBootState>,
 
     // Kernels state
     pub kernels_focus_index: usize, // 0: select, 1: Continue
@@ -488,6 +492,7 @@ impl AppState {
             manual_create_fs_index: 0,
             manual_create_mountpoint: String::new(),
             manual_edit_index: None,
+            manual_create_encrypt: false,
 
             manual_partition_row_meta: Vec::new(),
 
@@ -495,12 +500,7 @@ impl AppState {
             mirrors_regions_options: Vec::new(),
             mirrors_regions_selected: BTreeSet::new(),
             mirrors_loaded: false,
-            optional_repos_options: vec!["multilib".into(), "testing".into(), "AUR".into()],
-            optional_repos_selected: {
-                let mut s = BTreeSet::new();
-                s.insert(0);
-                s
-            },
+            optional_repos: BTreeSet::from([crate::core::repos::OptionalRepo::Multilib]),
             mirrors_custom_servers: Vec::new(),
             custom_input_buffer: String::new(),
             custom_repos: Vec::new(),
@@ -508,8 +508,9 @@ impl AppState {
             draft_repo_url: String::new(),
             draft_repo_sig_index: 2,
             draft_repo_signopt_index: 0,
-            aur_selected: false,
+            mirrors_custom_repo_index: 0,
             aur_helper_index: None,
+            pacman_host_override: None,
 
             diskenc_focus_index: 0,
             disk_encryption_type_index: 0,
@@ -531,9 +532,8 @@ impl AppState {
             firmware_uefi_override: None,
             target_lsblk_override: None,
             mnt_findmnt_override: None,
-            secure_boot_enabled: false,
-            secure_boot_known: false,
-            secure_boot_setup_mode: false,
+            existing_mappers_override: None,
+            secure_boot_detected: SecureBootState::Unknown,
             secure_boot_override: None,
 
             kernels_focus_index: 0,
@@ -937,6 +937,8 @@ impl AppState {
         }
         let now = chrono::Local::now();
         let ts = now.format("%Y-%m-%d %H:%M:%S");
+        // Load warnings and repository messages quote URLs, which may carry mirror credentials.
+        let msg = crate::common::utils::mask_url_userinfo(msg);
         let _ = std::fs::OpenOptions::new()
             .create(true)
             .append(true)

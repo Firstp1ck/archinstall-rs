@@ -348,6 +348,7 @@ pub fn draw(frame: &mut Frame, app: &mut AppState, area: Rect) {
     let list_title = match app.popup_kind {
         Some(PopupKind::AbortConfirm) => " Save choices before exit? ",
         Some(PopupKind::AurHelperSelect) => " Choose AUR helper ",
+        Some(PopupKind::ManualPartitionEncrypt) => " Encrypt with LUKS2? ",
         _ => " Options ",
     };
     let list = List::new(build_items(app))
@@ -378,7 +379,10 @@ fn build_items(app: &mut AppState) -> Vec<ListItem<'static>> {
             if is_multi {
                 let checked = match app.popup_kind {
                     Some(PopupKind::MirrorsRegions) => app.mirrors_regions_selected.contains(&i),
-                    Some(PopupKind::OptionalRepos) => app.optional_repos_selected.contains(&i),
+                    Some(PopupKind::OptionalRepos) => {
+                        crate::core::repos::OptionalRepo::from_index(i)
+                            .is_some_and(|r| app.optional_repos.contains(&r))
+                    }
                     Some(PopupKind::KernelSelect) => {
                         if let Some(name) = app.popup_items.get(i) {
                             app.selected_kernels.contains(name)

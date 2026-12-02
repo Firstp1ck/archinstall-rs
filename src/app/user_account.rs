@@ -4,11 +4,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
-impl AppState {
-    #[allow(dead_code)]
-    pub fn init_user_account(&mut self) {}
-}
-
 pub fn draw_user_account(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
     let title = Span::styled(
         "User Account",

@@ -1,9 +1,13 @@
 use archinstall_rs as ai;
 
+#[path = "support/pacman.rs"]
+mod pacman_support;
 mod support;
 
 fn make_state() -> ai::app::AppState {
-    ai::app::AppState::new(true)
+    let mut state = ai::app::AppState::new(true);
+    state.pacman_host_override = Some(pacman_support::fake_pacman_host());
+    state
 }
 
 /// A storage plan without filesystems, for pacstrap tests that are not about storage.
@@ -12,6 +16,7 @@ fn no_storage() -> ai::core::storage::StoragePlan {
         devices: vec![],
         mounts: vec![],
         mode: ai::core::storage::StorageMode::Automatic,
+        existing_luks: Vec::new(),
         stacks: vec![],
     }
 }
@@ -55,6 +60,29 @@ fn utils_redact_chpasswd_and_cryptsetup() {
     let red4 = ai::common::utils::redact_command_for_logging(cmd4);
     assert!(red4.contains("printf '%s' '<REDACTED>'"), "{red4}");
     assert!(!red4.contains("hunter2"), "{red4}");
+}
+
+#[test]
+fn utils_redact_masks_url_credentials() {
+    let red = |s: &str| ai::common::utils::redact_command_for_logging(s);
+    assert_eq!(
+        red("Server = https://alice:s3cret@mirror.example.org/$repo/os/$arch"),
+        "Server = https://***@mirror.example.org/$repo/os/$arch"
+    );
+    assert_eq!(
+        red("curl ftp://token@files.example.org:21?x=1 http://a:b@c"),
+        "curl ftp://***@files.example.org:21?x=1 http://***@c"
+    );
+    // An unencoded '@' in the password is masked with the rest of the userinfo.
+    assert_eq!(red("https://u:p@ss@host/x"), "https://***@host/x");
+    // '@' after the authority is not userinfo.
+    for plain in [
+        "Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch",
+        "https://host/~user@example/path",
+        "git clone https://example.org/a.git && echo done",
+    ] {
+        assert_eq!(red(plain), plain);
+    }
 }
 
 #[test]
@@ -272,7 +300,9 @@ fn sysconfig_enables_networkmanager_when_selected() {
 fn aur_script(helper_index: Option<usize>) -> String {
     let mut state = make_state();
     state.disks_selected_device = Some("/dev/sda".into());
-    state.aur_selected = true;
+    state
+        .optional_repos
+        .insert(ai::core::repos::OptionalRepo::Aur);
     state.aur_helper_index = helper_index;
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
         .expect("auto plan should compile");
@@ -356,6 +386,9 @@ fn the_aur_step_builds_the_selected_helper() {
 #[test]
 fn dry_run_previews_the_same_pacstrap_command_as_a_live_install() {
     let mut state = make_state();
+    // With multilib selected the stock live system has no database for it, and unknown
+    // names are only "not verifiable" (tests/repos.rs covers that note).
+    state.optional_repos.clear();
     state.additional_packages.push(ai::app::AdditionalPackage {
         name: "archinstall-rs-no-such-package".into(),
         repo: String::new(),
@@ -370,7 +403,7 @@ fn dry_run_previews_the_same_pacstrap_command_as_a_live_install() {
             .commands;
     let pacstrap = |cmds: &[String]| {
         cmds.iter()
-            .find(|c| c.contains("pacstrap -K /mnt"))
+            .find(|c| c.contains(" pacstrap -C /run/archinstall-rs/pacman.conf -K /mnt "))
             .cloned()
             .expect("a pacstrap step")
     };
@@ -380,9 +413,9 @@ fn dry_run_previews_the_same_pacstrap_command_as_a_live_install() {
         "{dry:#?}"
     );
     assert!(
-        dry.iter()
-            .any(|c| c.starts_with("echo 'Not found in this host")
-                && c.contains("archinstall-rs-no-such-package")),
+        dry.iter().any(|c| c
+            .starts_with("echo 'Not found in the repositories of the effective pacman.conf")
+            && c.contains("archinstall-rs-no-such-package")),
         "{dry:#?}"
     );
 }
@@ -587,8 +620,14 @@ fn system_pacstrap_plan_includes_pacstrap_when_not_dry_run() {
     let plan =
         ai::core::services::system::SystemService::build_pacstrap_plan(&state, &no_storage());
     let joined = plan.commands.join("\n");
-    assert!(joined.contains("pacman -Syy"), "{joined}");
-    assert!(joined.contains(" pacstrap -K /mnt "), "{joined}");
+    assert!(
+        joined.contains("pacman --config /run/archinstall-rs/pacman.conf -Syy"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains(" pacstrap -C /run/archinstall-rs/pacman.conf -K /mnt "),
+        "{joined}"
+    );
 }
 
 #[test]
@@ -601,7 +640,10 @@ fn system_pacstrap_plan_skips_desktop_packages_when_mode_is_server() {
     let joined = plan.commands.join("\n");
 
     // Sanity: we still build a pacstrap command.
-    assert!(joined.contains(" pacstrap -K /mnt "), "{joined}");
+    assert!(
+        joined.contains(" pacstrap -C /run/archinstall-rs/pacman.conf -K /mnt "),
+        "{joined}"
+    );
 
     // Desktop-only packages should not be pulled in just because they're selected.
     assert!(!joined.contains("sddm"), "{joined}");
@@ -623,7 +665,10 @@ fn system_pacstrap_plan_skips_login_manager_and_polkit_outside_desktop_mode() {
         ai::core::services::system::SystemService::build_pacstrap_plan(&state, &no_storage());
     let joined = plan.commands.join("\n");
 
-    assert!(joined.contains(" pacstrap -K /mnt "), "{joined}");
+    assert!(
+        joined.contains(" pacstrap -C /run/archinstall-rs/pacman.conf -K /mnt "),
+        "{joined}"
+    );
     assert!(!joined.contains("sddm"), "{joined}");
     assert!(!joined.contains("polkit"), "{joined}");
 }
@@ -633,6 +678,7 @@ fn start_install_does_not_persist_legacy_bootloader_autocorrect_on_early_return(
     // Ensure we don't rely on host firmware (tests run on whatever CI/host).
     // Use the explicit override instead.
     let mut state = ai::app::AppState::new(true);
+    state.pacman_host_override = Some(pacman_support::fake_pacman_host());
     state.firmware_uefi_override = Some(false);
 
     state.bootloader_index = 0; // systemd-boot (invalid on legacy)
@@ -653,6 +699,7 @@ fn start_install_does_not_persist_legacy_bootloader_autocorrect_on_early_return(
 #[test]
 fn start_install_does_not_persist_legacy_bootloader_autocorrect_when_nm_confirm_popup_opens() {
     let mut state = ai::app::AppState::new(true);
+    state.pacman_host_override = Some(pacman_support::fake_pacman_host());
     state.firmware_uefi_override = Some(false);
     state.bootloader_index = 0; // systemd-boot (invalid on legacy)
 
@@ -802,6 +849,7 @@ fn bootloader_efistub_creates_efibootmgr_entry() {
 #[test]
 fn bootloader_efistub_luks_uses_shared_cmdline() {
     let mut state = make_state();
+    state.firmware_uefi_override = Some(true);
     state.disks_selected_device = Some("/dev/sda".into());
     state.disk_encryption_type_index = 1; // LUKS
     set_luks_passphrase(&mut state);
@@ -827,28 +875,14 @@ fn bootloader_efistub_luks_uses_shared_cmdline() {
 }
 
 #[test]
-fn secure_boot_efistub_auto_enables_uki_policy() {
+fn secure_boot_override_wins_over_an_earlier_detection() {
+    use ai::core::types::SecureBootState;
     let mut state = make_state();
-    state.bootloader_index = 2; // EFISTUB
-    state.uki_enabled = false;
-    state.secure_boot_override = Some(true);
-    state.apply_secure_boot_uki_policy();
-    assert!(
-        state.uki_enabled,
-        "Secure Boot policy should force UKI for EFISTUB"
-    );
-}
-
-#[test]
-fn secure_boot_override_clears_stale_setup_mode_for_status_text() {
-    let mut state = make_state();
-    state.secure_boot_setup_mode = true;
-    state.secure_boot_override = Some(false);
+    state.firmware_uefi_override = Some(true);
+    state.secure_boot_detected = SecureBootState::SetupMode;
+    state.secure_boot_override = Some(SecureBootState::Disabled);
     state.detect_secure_boot_state();
-    assert!(
-        !state.secure_boot_setup_mode,
-        "override should not leave setup_mode from an earlier detection"
-    );
+    assert_eq!(state.secure_boot_detected, SecureBootState::Disabled);
     assert_eq!(
         state.secure_boot_status_text(),
         "Disabled",
@@ -857,30 +891,38 @@ fn secure_boot_override_clears_stale_setup_mode_for_status_text() {
 }
 
 #[test]
-fn secure_boot_efistub_build_plan_uses_uki_even_if_toggle_was_off() {
-    let mut state = make_state();
-    state.firmware_uefi_override = Some(true);
-    state.disks_selected_device = Some("/dev/sda".into());
-    state.bootloader_index = 2; // EFISTUB
-    state.uki_enabled = false; // simulate stale config before policy
-    state.secure_boot_override = Some(true);
-    let device = "/dev/sda";
-    let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
-        .expect("auto plan should compile");
-    let plan = ai::core::services::bootloader::BootloaderService::build_plan(
-        &state,
-        device,
-        &storage_plan,
-    );
-    let joined = plan.commands.join("\n");
-    assert!(
-        joined.contains("EFI/Linux/arch-linux.efi"),
-        "Secure Boot EFISTUB should use UKI EFI loader path: {joined}"
-    );
-    assert!(
-        !joined.contains("startup.nsh"),
-        "Secure Boot EFISTUB should avoid non-UKI startup.nsh path: {joined}"
-    );
+fn efistub_without_the_uki_flag_is_not_forced_to_uki_by_secure_boot() {
+    // The removed policy turned UKI on for EFISTUB under Secure Boot; enforced Secure Boot is
+    // now refused at the install gate instead, so the plan follows the flag alone.
+    use ai::core::types::SecureBootState;
+    for sb in [
+        SecureBootState::Enforced,
+        SecureBootState::SetupMode,
+        SecureBootState::Unknown,
+    ] {
+        let mut state = make_state();
+        state.firmware_uefi_override = Some(true);
+        state.disks_selected_device = Some("/dev/sda".into());
+        state.bootloader_index = 2; // EFISTUB
+        state.uki_enabled = false;
+        state.secure_boot_override = Some(sb);
+        let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
+            .expect("auto plan should compile");
+        let plan = ai::core::services::bootloader::BootloaderService::build_plan(
+            &state,
+            "/dev/sda",
+            &storage_plan,
+        );
+        let joined = plan.commands.join("\n");
+        assert!(
+            !joined.contains("EFI/Linux/arch-linux.efi"),
+            "{sb:?}: EFISTUB without the flag must not register a UKI: {joined}"
+        );
+        assert!(
+            joined.contains("startup.nsh"),
+            "{sb:?}: EFISTUB without the flag uses the plain kernel path: {joined}"
+        );
+    }
 }
 
 #[test]
@@ -999,6 +1041,7 @@ fn bootloader_limine_luks_cmdline() {
 fn uki_pacstrap_includes_systemd_ukify_when_enabled() {
     let mut state = make_state();
     state.disks_selected_device = Some("/dev/sda".into());
+    state.firmware_uefi_override = Some(true); // UKI applies to UEFI only
     state.uki_enabled = true;
     state.bootloader_index = 0; // systemd-boot
     let plan =
@@ -1014,6 +1057,7 @@ fn uki_pacstrap_includes_systemd_ukify_when_enabled() {
 fn uki_pacstrap_omits_systemd_ukify_for_grub() {
     let mut state = make_state();
     state.disks_selected_device = Some("/dev/sda".into());
+    state.firmware_uefi_override = Some(true); // UKI applies to UEFI only
     state.uki_enabled = true;
     state.bootloader_index = 1; // GRUB — UKI not integrated
     let plan =
@@ -1029,6 +1073,7 @@ fn uki_pacstrap_omits_systemd_ukify_for_grub() {
 fn uki_sysconfig_writes_cmdline_and_preset() {
     let mut state = make_state();
     state.disks_selected_device = Some("/dev/sda".into());
+    state.firmware_uefi_override = Some(true); // UKI applies to UEFI only
     state.uki_enabled = true;
     state.bootloader_index = 0;
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state)
@@ -1057,6 +1102,7 @@ fn uki_sysconfig_writes_cmdline_and_preset() {
 fn uki_sysconfig_runs_mkinitcpio_without_encryption() {
     let mut state = make_state();
     state.disks_selected_device = Some("/dev/sda".into());
+    state.firmware_uefi_override = Some(true); // UKI applies to UEFI only
     state.uki_enabled = true;
     state.bootloader_index = 2; // EFISTUB
     state.disk_encryption_type_index = 0; // none
@@ -1202,6 +1248,7 @@ fn pre_mounted_limine_uefi_empty_target_still_installs() {
 #[test]
 fn multi_kernel_efistub_creates_entries_for_each_kernel() {
     let mut state = make_state();
+    state.firmware_uefi_override = Some(true);
     state.disks_selected_device = Some("/dev/sda".into());
     state.bootloader_index = 2; // EFISTUB
     state.selected_kernels.insert("linux-lts".into());
@@ -1287,6 +1334,7 @@ fn multi_kernel_limine_creates_entries_for_each_kernel() {
 fn multi_kernel_sysconfig_uki_patches_all_presets() {
     let mut state = make_state();
     state.disks_selected_device = Some("/dev/sda".into());
+    state.firmware_uefi_override = Some(true); // UKI applies to UEFI only
     state.uki_enabled = true;
     state.bootloader_index = 0;
     state.selected_kernels.insert("linux-lts".into());
@@ -1374,9 +1422,9 @@ fn pacstrap_packages(state: &ai::app::AppState) -> std::collections::BTreeSet<St
     let line = plan
         .commands
         .iter()
-        .find(|c| c.contains(" pacstrap -K /mnt "))
+        .find(|c| c.contains(" -K /mnt "))
         .expect("pacstrap command present");
-    let after = line.split(" pacstrap -K /mnt ").nth(1).unwrap();
+    let after = line.split(" -K /mnt ").nth(1).unwrap();
     let list = after.split(" ||").next().unwrap();
     list.split_whitespace().map(str::to_string).collect()
 }
@@ -1899,6 +1947,17 @@ impl BootSandbox {
             "cryptsetup",
             "[ \"$ENC\" = 1 ] || exit 1; echo '  device:  /dev/sda2'",
         );
+        // The encrypted options script resolves the root to its dm node and reads the mapper
+        // name from sysfs.
+        stub(
+            "realpath",
+            "if [ \"${!#}\" = /dev/mapper/cryptroot ]; then echo /dev/dm-0; else echo \"${!#}\"; fi",
+        );
+        stub(
+            "cat",
+            "if [ \"$1\" = /sys/class/block/dm-0/dm/name ]; then echo cryptroot; \
+             else exec /usr/bin/cat \"$@\"; fi",
+        );
         stub(
             "lsblk",
             "case \"$2\" in pkname) echo sda;; PARTN) echo 1;; PARTUUID) echo part-uuid;; esac",
@@ -2146,6 +2205,17 @@ fn run_efistub_writers(preset: usize, luks: bool) -> (String, String, String, te
         "cryptsetup",
         "[ \"$ENC\" = 1 ] || exit 1; echo '  device:  /dev/sda2'",
     );
+    // The encrypted options script resolves the root to its dm node and reads the mapper
+    // name from sysfs.
+    stub(
+        "realpath",
+        "if [ \"${!#}\" = /dev/mapper/cryptroot ]; then echo /dev/dm-0; else echo \"${!#}\"; fi",
+    );
+    stub(
+        "cat",
+        "if [ \"$1\" = /sys/class/block/dm-0/dm/name ]; then echo cryptroot; \
+         else exec /usr/bin/cat \"$@\"; fi",
+    );
     std::fs::write(
         tmp.path().join("etc/mkinitcpio.conf"),
         "HOOKS=(base systemd autodetect modconf block sd-encrypt filesystems fsck)\n",
@@ -2355,6 +2425,7 @@ fn pre_mounted_plan(root_subvol: Option<&str>) -> ai::core::storage::StoragePlan
             },
         ],
         mode: StorageMode::PreMounted,
+        existing_luks: Vec::new(),
         stacks: vec![],
     }
 }
@@ -2463,6 +2534,7 @@ fn efistub_uki_post_hook_copies_the_rebuilt_uki_to_the_removable_media_path() {
     let mut state = make_state(); // UEFI
     state.disks_selected_device = Some("/dev/sda".into());
     state.bootloader_index = 2;
+    state.firmware_uefi_override = Some(true); // UKI applies to UEFI only
     state.uki_enabled = true;
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state).unwrap();
     let esp = storage_plan.esp_chroot_mountpoint().to_string();
@@ -2553,6 +2625,7 @@ fn efistub_without_uki_fails_when_no_firmware_entry_is_created() {
     // Earlier releases warned and completed; the only remaining path, startup.nsh, needs a
     // UEFI shell, so the installed system did not boot.
     let mut state = make_state(); // UEFI
+    state.firmware_uefi_override = Some(true);
     state.disks_selected_device = Some("/dev/sda".into());
     state.bootloader_index = 2;
     let storage_plan = ai::core::storage::planner::StoragePlanner::compile(&state).unwrap();

@@ -1,0 +1,111 @@
+# Manual layout with an encrypted root and an encrypted data partition (F09).
+#
+# The root is unlocked in the initramfs (rd.luks.name with sd-encrypt), /srv/data through
+# /etc/crypttab, both with the one passphrase from the Disk Encryption screen. Before F09 a
+# manual layout could not mark partitions for encryption in the TUI, and two encrypted
+# partitions would have had no crypttab entry for the second one.
+#
+# Owner: fix/p1-storage (F09). Status: see the README table.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Manual Partitioning"
+label = "gpt"
+wipe = true
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "systemd-boot"
+
+[system]
+hostname = "vmhluksdata"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = false
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+description = "Manual ESP + LUKS2 ext4 root (cryptroot) + LUKS2 /srv/data (crypt-srv-data), systemd-boot"
+owner = "fix/p1-storage"
+status = "validated"
+firmware = "uefi"
+install_timeout = 2400
+boot_timeout = 420
+
+[credentials]
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+luks_passphrase = "lukspass42"
+
+[install]
+disk_mode = "manual"
+target_disk = "/dev/vda"
+partitions = [
+  { kind = "BOOT", fs = "fat32", mountpoint = "/boot", size_gib = 1 },
+  { kind = "ROOT", fs = "ext4", mountpoint = "/", size_gib = 12, encrypt = true },
+  { kind = "OTHER", fs = "ext4", mountpoint = "/srv/data", encrypt = true },
+]
+
+[[assert]]
+name = "the root is /dev/mapper/cryptroot on dm-crypt"
+cmd = "sh -c 'echo $(findmnt -no SOURCE /) $(lsblk -nso TYPE \"$(findmnt -nvo SOURCE /)\" | head -n1)'"
+equals = "/dev/mapper/cryptroot crypt"
+
+[[assert]]
+name = "/srv/data is /dev/mapper/crypt-srv-data on dm-crypt"
+cmd = "sh -c 'echo $(findmnt -no SOURCE /srv/data) $(lsblk -nso TYPE \"$(findmnt -nvo SOURCE /srv/data)\" | head -n1)'"
+equals = "/dev/mapper/crypt-srv-data crypt"
+
+[[assert]]
+name = "kernel options unlock the root"
+cmd = "grep -oE 'rd.luks.name=[^ ]+' /proc/cmdline"
+contains = "=cryptroot"
+
+[[assert]]
+name = "/etc/crypttab lists only crypt-srv-data"
+cmd = "sh -c 'awk \"!/^#/ && NF {print \\$1}\" /etc/crypttab | tr \"\\n\" \" \"'"
+equals = "crypt-srv-data"
+
+[[assert]]
+name = "no failed units"
+cmd = "systemctl --failed --no-legend --plain | wc -l"
+equals = "0"

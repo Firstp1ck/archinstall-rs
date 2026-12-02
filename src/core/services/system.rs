@@ -1,5 +1,27 @@
+use crate::common::install_cmd::InstallCmd;
+use crate::core::repos::{self, PackageLookup};
 use crate::core::state::AppState;
 use std::collections::BTreeSet;
+
+/// `s` as one single-quoted shell word.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Normalised fingerprints of the custom repositories whose signatures pacman checks. The
+/// install gate refuses a signed repository without a valid fingerprint, so none is skipped
+/// on a gated install.
+fn signed_repo_keys(state: &AppState) -> Vec<String> {
+    let mut keys: Vec<String> = state
+        .custom_repos
+        .iter()
+        .filter(|r| repos::needs_key(r.signature))
+        .filter_map(|r| repos::normalize_fingerprint(r.key_fingerprint.as_deref()?).ok())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
 
 #[derive(Clone, Debug)]
 pub struct SystemPlan {
@@ -14,97 +36,82 @@ impl SystemPlan {
 
 pub struct SystemService;
 
+/// The live keyring's directory, and the target's as the live system sees it.
+const LIVE_GNUPG: &str = "/etc/pacman.d/gnupg";
+const TARGET_GNUPG: &str = "/mnt/etc/pacman.d/gnupg";
+
 impl SystemService {
-    pub fn build_pre_install_plan(state: &AppState) -> SystemPlan {
-        let mut cmds: Vec<String> = Vec::new();
-        // Ensure pacman.conf exists in target
-        cmds.push(
-            "test -f /mnt/etc/pacman.conf || install -Dm644 /etc/pacman.conf /mnt/etc/pacman.conf"
-                .into(),
-        );
-
-        // Optional repos from UI state
-        let enable_multilib = state.optional_repos_selected.contains(&0); // index 0 used earlier
-        let enable_testing = state.optional_repos_selected.contains(&1); // index 1 used earlier
-        let _enable_aur = state
-            .optional_repos_options
-            .iter()
-            .position(|s| s == "AUR")
-            .map(|idx| state.optional_repos_selected.contains(&idx))
-            .unwrap_or(false);
-
-        if enable_multilib {
-            // Uncomment [multilib] block
-            cmds.push(
-                r"sed -i '/^#\s*\[multilib\]/,/^#\s*Include/s/^#\s*//' /mnt/etc/pacman.conf".into(),
-            );
+    /// Writes the effective pacman.conf (see [`crate::core::repos`]) to its private live path
+    /// and imports the keys of signed custom repositories into the live keyring, so the
+    /// database refresh and pacstrap that follow can verify them.
+    ///
+    /// The target's `/etc/pacman.conf` is not touched here: pacstrap installs pacman's own
+    /// copy, and [`Self::build_pacstrap_plan`] replaces it afterwards. Creating it earlier
+    /// would make pacman leave its version as `pacman.conf.pacnew`.
+    ///
+    /// The file is written by one shell step whose install-log line is only a short label:
+    /// the whole configuration would fill the log pane (the debug log keeps the full step).
+    pub fn build_pre_install_plan(state: &AppState) -> Vec<InstallCmd> {
+        let mut cmds: Vec<InstallCmd> = Vec::new();
+        if state.host_pacman_conf_is_builtin() {
+            cmds.push(InstallCmd::shell(format!(
+                "echo {}",
+                sh_quote(
+                    "Dry run: this host has no /etc/pacman.conf, so the preview uses a built-in \
+                     stock configuration (core, extra, multilib commented out). A live install \
+                     refuses to start without the live system's file."
+                )
+            )));
         }
-        if enable_testing {
-            // Uncomment [testing] and [community-testing] if present
-            cmds.push(
-                r"sed -i '/^#\s*\[testing\]/,/^#\s*Include/s/^#\s*//' /mnt/etc/pacman.conf".into(),
-            );
-            cmds.push(r"sed -i '/^#\s*\[community-testing\]/,/^#\s*Include/s/^#\s*//' /mnt/etc/pacman.conf".into());
-        }
-
-        // Append any custom repositories specified by the user
-        if !state.custom_repos.is_empty() {
-            // Ensure final newline
-            cmds.push("printf '\n' >> /mnt/etc/pacman.conf".into());
-            for repo in state.custom_repos.iter() {
-                let name_safe = repo.name.replace('\n', " ").replace('\'', "'\\''");
-                let url_safe = repo.url.replace('\n', " ").replace('\'', "'\\''");
-                cmds.push(format!(
-                    "printf '%s\\n' '[{name_safe}]' >> /mnt/etc/pacman.conf"
+        match state.effective_pacman_conf() {
+            Ok(conf) => {
+                cmds.push(InstallCmd::labeled(
+                    format!(
+                        "write {} ({} lines)",
+                        repos::EFFECTIVE_PACMAN_CONF,
+                        conf.lines().count()
+                    ),
+                    format!(
+                        "install -d -m 0700 {dir} && printf '%s' {body} > {path}.tmp && chmod 0600 {path}.tmp && mv -f {path}.tmp {path}",
+                        dir = repos::EFFECTIVE_PACMAN_CONF_DIR,
+                        body = sh_quote(&conf),
+                        path = repos::EFFECTIVE_PACMAN_CONF,
+                    ),
                 ));
-                cmds.push(format!(
-                    "printf '%s\\n' 'Server = {url_safe}' >> /mnt/etc/pacman.conf"
-                ));
-                match repo.signature {
-                    crate::app::RepoSignature::Never => {
-                        cmds.push(
-                            "printf '%s\\n' 'SigLevel = Never' >> /mnt/etc/pacman.conf".into(),
-                        );
-                    }
-                    crate::app::RepoSignature::Optional => {
-                        // Default optional; include sign option if provided
-                        if let Some(opt) = repo.sign_option {
-                            match opt {
-                                crate::app::RepoSignOption::TrustedOnly => cmds.push("printf '%s\\n' 'SigLevel = PackageRequired DatabaseOptional TrustedOnly' >> /mnt/etc/pacman.conf".into()),
-                                crate::app::RepoSignOption::TrustedAll => cmds.push("printf '%s\\n' 'SigLevel = PackageRequired DatabaseOptional TrustedAll' >> /mnt/etc/pacman.conf".into()),
-                            }
-                        } else {
-                            cmds.push("printf '%s\\n' 'SigLevel = PackageRequired DatabaseOptional' >> /mnt/etc/pacman.conf".into());
-                        }
-                    }
-                    crate::app::RepoSignature::Required => {
-                        if let Some(opt) = repo.sign_option {
-                            match opt {
-                                crate::app::RepoSignOption::TrustedOnly => cmds.push("printf '%s\\n' 'SigLevel = Required TrustedOnly' >> /mnt/etc/pacman.conf".into()),
-                                crate::app::RepoSignOption::TrustedAll => cmds.push("printf '%s\\n' 'SigLevel = Required TrustedAll' >> /mnt/etc/pacman.conf".into()),
-                            }
-                        } else {
-                            cmds.push(
-                                "printf '%s\\n' 'SigLevel = Required' >> /mnt/etc/pacman.conf"
-                                    .into(),
-                            );
-                        }
-                    }
-                }
-                // Add a blank line after each repo block
-                cmds.push("printf '\n' >> /mnt/etc/pacman.conf".into());
             }
+            // The install gate refuses this case; the step fails instead of using another file.
+            Err(e) => cmds.push(InstallCmd::shell(format!(
+                "echo {} >&2; exit 1",
+                sh_quote(&e)
+            ))),
+        }
+        let keys = signed_repo_keys(state);
+        for fpr in &keys {
+            cmds.push(InstallCmd::shell(format!(
+                "pacman-key --recv-keys {fpr} && pacman-key --lsign-key {fpr}"
+            )));
+        }
+        if !keys.is_empty() {
+            // gpg keys an agent socket by the hash of its homedir path, under /run/user/0 in
+            // the live root's login session. A chroot that saw that directory would hash its
+            // own /etc/pacman.d/gnupg to the same socket and talk to this agent, which holds
+            // the live keyring's secret key. pacstrap and arch-chroot bind /run without its
+            // submounts today, and the target's keys are imported from the live side with
+            // --gpgdir, so this is not known to happen; nothing on the live side needs the
+            // agent again, so stopping it removes the case outright.
+            cmds.push(InstallCmd::shell(format!(
+                "gpgconf --homedir {LIVE_GNUPG} --kill all"
+            )));
         }
 
-        // Debug summary
         state.debug_log(&format!(
-            "system: pre-install multilib={} testing={} custom_repos={}",
-            enable_multilib,
-            enable_testing,
-            state.custom_repos.len()
+            "system: pre-install optional_repos=[{}] custom_repos={} keys={}",
+            state.optional_repo_names().join(","),
+            state.custom_repos.len(),
+            signed_repo_keys(state).len()
         ));
 
-        SystemPlan::new(cmds)
+        cmds
     }
 
     /// Every package pacstrap installs from the selections in `state`. `build_pacstrap_plan`
@@ -149,7 +156,7 @@ impl SystemService {
             }
             _ => {}
         }
-        if state.uki_enabled && state.bootloader_index != 1 {
+        if state.uki_applies() {
             package_set.insert("systemd-ukify".into());
         }
 
@@ -204,8 +211,10 @@ impl SystemService {
         storage_plan: &crate::core::storage::StoragePlan,
     ) -> SystemPlan {
         let mut cmds: Vec<String> = Vec::new();
-        // Update DB to use new mirrors (force refresh)
-        cmds.push("pacman -Syy --noconfirm --noprogressbar --color never".into());
+        let conf = repos::EFFECTIVE_PACMAN_CONF;
+        let refresh =
+            format!("pacman --config {conf} -Syy --noconfirm --noprogressbar --color never");
+        cmds.push(refresh.clone());
 
         let mut package_set = Self::pacstrap_packages(state);
         package_set.extend(
@@ -217,40 +226,87 @@ impl SystemService {
         let profile = state.active_profile();
         let packages: Vec<String> = package_set.into_iter().collect();
         let packages_len = packages.len();
-        // A dry run previews exactly what a live install runs. Packages this host's
-        // repositories lack are reported, not dropped: the target's repositories may differ.
-        let missing: Vec<String> = if state.dry_run {
-            packages
-                .iter()
-                .filter(|p| state.validate_package(p).is_none())
-                .cloned()
-                .collect()
+        // A dry run previews exactly what a live install runs. Names the effective
+        // configuration cannot resolve on this live system are reported, not dropped.
+        let (missing, unverified): (Vec<String>, Vec<String>) = if state.dry_run {
+            let names: Vec<&str> = packages.iter().map(String::as_str).collect();
+            let found = state.lookup_packages(&names);
+            let pick = |want: fn(&PackageLookup) -> bool| {
+                packages
+                    .iter()
+                    .zip(&found)
+                    .filter(|(_, r)| want(r))
+                    .map(|(p, _)| p.clone())
+                    .collect::<Vec<_>>()
+            };
+            (
+                pick(|r| matches!(r, PackageLookup::NotFound)),
+                pick(|r| matches!(r, PackageLookup::Unverified { .. })),
+            )
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         if !missing.is_empty() {
             cmds.push(format!(
-                "echo 'Not found in this host'\\''s repositories (pacstrap may fail): {}'",
-                missing.join(" ")
+                "echo {}",
+                sh_quote(&format!(
+                    "Not found in the repositories of the effective pacman.conf (pacstrap will fail): {}",
+                    missing.join(" ")
+                ))
+            ));
+        }
+        if !unverified.is_empty() {
+            cmds.push(format!(
+                "echo {}",
+                sh_quote(&format!(
+                    "Not verifiable before the refresh (repositories without a database on this live system): {}",
+                    unverified.join(" ")
+                ))
             ));
         }
         if !packages.is_empty() {
             let joined = packages.join(" ");
             // One retry after a forced database refresh, for transient mirror errors. The
             // PACMAN flags suppress progress bars, which `script` would otherwise record.
+            let pacstrap = format!(
+                "PACMAN=\"pacman --noconfirm --noprogressbar --color never\" pacstrap -C {conf} -K /mnt {joined}"
+            );
+            cmds.push(format!("{pacstrap} || ({refresh} && {pacstrap} )"));
+        }
+
+        // The target gets the same repositories and mirrors the install used. Replacing
+        // pacman's own copies after pacstrap leaves no .pacnew behind; on a retried install
+        // pacstrap may reinstall pacman over an earlier run's files and leave one, so any
+        // left is removed.
+        cmds.push(format!("install -m 0644 {conf} /mnt/etc/pacman.conf"));
+        cmds.push("install -m 0644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist".into());
+        cmds.push("rm -f /mnt/etc/pacman.conf.pacnew /mnt/etc/pacman.d/mirrorlist.pacnew".into());
+        // pacstrap -K gave the target a fresh keyring; it gets the keys from the live keyring,
+        // which the pre-install step already fetched, instead of a second keyserver fetch.
+        // pacman-key runs on the live side with --gpgdir, as pacstrap's own --init does, so no
+        // chroot gpg can meet another keyring's agent. The export goes through a file so an
+        // empty or failed export stops the step.
+        let keys = signed_repo_keys(state);
+        for fpr in &keys {
+            let file = format!("{}/key-{fpr}.asc", repos::EFFECTIVE_PACMAN_CONF_DIR);
             cmds.push(format!(
-                "PACMAN=\"pacman --noconfirm --noprogressbar --color never\" pacstrap -K /mnt {joined} || (pacman -Syy --noconfirm --noprogressbar --color never && PACMAN=\"pacman --noconfirm --noprogressbar --color never\" pacstrap -K /mnt {joined} )"
+                "(umask 077 && pacman-key --export {fpr} > {file}) && test -s {file} && pacman-key --gpgdir {TARGET_GNUPG} --add {file} && pacman-key --gpgdir {TARGET_GNUPG} --lsign-key {fpr}; rc=$?; rm -f {file}; exit $rc"
             ));
+        }
+        if !keys.is_empty() {
+            // The agent the target keyring started would otherwise outlive the install.
+            cmds.push(format!("gpgconf --homedir {TARGET_GNUPG} --kill all"));
         }
 
         // Debug summary
         state.debug_log(&format!(
-            "system: pacstrap packages={} missing={} uefi={} bootloader_index={} uki={} nm={} audio={} desktops={} servers={} xorg={} drivers={} addpkgs={}",
+            "system: pacstrap packages={} missing={} unverified={} uefi={} bootloader_index={} uki={} nm={} audio={} desktops={} servers={} xorg={} drivers={} addpkgs={}",
             packages_len,
             missing.len(),
+            unverified.len(),
             state.is_uefi(),
             state.bootloader_index,
-            state.uki_enabled && state.bootloader_index != 1,
+            state.uki_applies(),
             state.network_mode_index == 2,
             state.audio_index,
             profile.desktop_envs.len(),

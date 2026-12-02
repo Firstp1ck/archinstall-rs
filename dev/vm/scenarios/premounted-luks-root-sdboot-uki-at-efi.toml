@@ -1,0 +1,141 @@
+# Pre-mounted ext4 root on a LUKS2 volume opened by the user, so /boot lies inside the
+# encrypted root; FAT ESP at /efi; systemd-boot with unified kernel images.
+#
+# systemd-boot cannot read an encrypted /boot, but with UKIs it does not have to: the kernel,
+# initramfs and command line are one image on the ESP, which stays unencrypted. Binaries
+# before the S round-1 fixes refused this layout at Install ("/boot lies inside the LUKS
+# root ... needs GRUB"), although it boots.
+#
+# Owner: fix/p1-storage (S round 1, fix 1). Status: see the README table.
+
+config = '''
+additional_packages = []
+
+[locales]
+keyboard_layout = "us"
+locale_language = "en_US.UTF-8"
+locale_encoding = "UTF-8"
+
+[mirrors]
+regions = ["@REGION:Germany@"]
+optional_repos = []
+custom_servers = []
+custom_repos = []
+
+[disks]
+mode = "Pre-mounted configuration"
+
+[disk_encryption]
+encryption_type = "None"
+
+[swap]
+enabled = false
+
+[bootloader]
+kind = "systemd-boot"
+
+[system]
+hostname = "vmhlukiuki"
+automatic_time_sync = true
+timezone = "UTC"
+
+[unified_kernel_images]
+enabled = true
+
+[kernels]
+selected = ["linux"]
+
+[audio]
+kind = "None"
+
+[experience]
+mode = "Minimal"
+desktop_envs = []
+server_types = []
+xorg_types = []
+login_manager_user_set = false
+graphic_drivers = []
+
+[network]
+mode = "NetworkManager"
+'''
+
+[scenario]
+description = "Pre-mounted ext4 root on LUKS2 (/boot inside it), ESP at /efi, systemd-boot + UKI (UEFI)"
+owner = "fix/p1-storage"
+status = "validated"
+firmware = "uefi"
+install_timeout = 2400
+boot_timeout = 420
+
+[credentials]
+root_password = "rootpw123"
+user = "tester"
+user_password = "testpw123"
+user_sudo = true
+luks_passphrase = "lukspass42"
+
+[install]
+disk_mode = "premounted"
+target_disk = "/dev/vda"
+pre_install = '''
+parted -s /dev/vda mklabel gpt \
+  mkpart ESP fat32 1MiB 1025MiB set 1 esp on \
+  mkpart root 1025MiB 100%
+udevadm settle
+mkfs.fat -F 32 /dev/vda1
+printf '%s' lukspass42 | cryptsetup luksFormat --type luks2 --batch-mode --key-file=- /dev/vda2
+printf '%s' lukspass42 | cryptsetup open --key-file=- /dev/vda2 cryptroot
+mkfs.ext4 -F -q /dev/mapper/cryptroot
+mount /dev/mapper/cryptroot /mnt
+mount --mkdir /dev/vda1 /mnt/efi
+'''
+post_install_check = '''
+cryptsetup status cryptroot | grep -q 'is active'
+'''
+
+[[assert]]
+name = "the root is ext4 on dm-crypt"
+cmd = "sh -c 'echo $(findmnt -no FSTYPE /) $(lsblk -nso TYPE \"$(findmnt -nvo SOURCE /)\" | head -n1)'"
+equals = "ext4 crypt"
+
+[[assert]]
+name = "/boot is a directory of the encrypted root, not a mount"
+cmd = "findmnt -n /boot"
+expect_rc = 1
+
+[[assert]]
+name = "the vfat ESP is mounted at /efi"
+cmd = "findmnt -no TARGET -t vfat"
+equals = "/efi"
+
+[[assert]]
+# systemd-stub sets StubInfo only when it started this boot.
+name = "this boot went through systemd-stub (a UKI)"
+cmd = "test -e /sys/firmware/efi/efivars/StubInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+expect_rc = 0
+
+[[assert]]
+name = "the UKI is on the ESP at /efi"
+cmd = "test -s /efi/EFI/Linux/arch-linux.efi"
+expect_rc = 0
+
+[[assert]]
+name = "kernel options unlock cryptroot"
+cmd = "grep -oE 'rd.luks.name=[^ ]+' /proc/cmdline"
+contains = "=cryptroot"
+
+[[assert]]
+name = "the initramfs has the sd-encrypt hook"
+cmd = "grep -E '^HOOKS=' /etc/mkinitcpio.conf"
+contains = "sd-encrypt"
+
+[[assert]]
+name = "systemd-boot is installed"
+cmd = "bootctl is-installed"
+expect_rc = 0
+
+[[assert]]
+name = "no failed units"
+cmd = "systemctl --failed --no-legend --plain | wc -l"
+equals = "0"

@@ -116,6 +116,7 @@ pub(crate) fn change_value(app: &mut AppState, next: bool) {
         Screen::SaveConfiguration => save_config::change_config_value(app, next),
         Screen::AdditionalPackages => addpkgs::change_addpkgs_value(app, next),
         Screen::Timezone => timezone::change_timezone_value(app, next),
+        Screen::MirrorsRepos => mirrors::change_mirrors_value(app, next),
         _ => {}
     }
 }
@@ -317,30 +318,6 @@ pub(crate) fn change_swap_value(app: &mut AppState, _next: bool) {
         app.swap_enabled = !app.swap_enabled;
     }
 }
-pub(crate) fn move_uki_up(app: &mut AppState) {
-    if app.current_screen() != Screen::UnifiedKernelImages || app.focus != Focus::Content {
-        return;
-    }
-    if app.uki_focus_index == 0 {
-        app.uki_focus_index = 1;
-    } else {
-        app.uki_focus_index -= 1;
-    }
-}
-pub(crate) fn move_uki_down(app: &mut AppState) {
-    if app.current_screen() != Screen::UnifiedKernelImages || app.focus != Focus::Content {
-        return;
-    }
-    app.uki_focus_index = (app.uki_focus_index + 1) % 2;
-}
-pub(crate) fn change_uki_value(app: &mut AppState, _next: bool) {
-    if app.current_screen() != Screen::UnifiedKernelImages || app.focus != Focus::Content {
-        return;
-    }
-    if app.uki_focus_index == 0 {
-        app.uki_enabled = !app.uki_enabled;
-    }
-}
 pub(crate) fn move_ats_up(app: &mut AppState) {
     if app.current_screen() != Screen::AutomaticTimeSync || app.focus != Focus::Content {
         return;
@@ -394,31 +371,6 @@ pub(crate) fn change_experience_value(app: &mut AppState, _next: bool) {
         app.experience_mode_index = app.experience_focus_index;
     }
 }
-pub(crate) fn move_bootloader_up(app: &mut AppState) {
-    if app.current_screen() != Screen::Bootloader || app.focus != Focus::Content {
-        return;
-    }
-    if app.bootloader_focus_index == 0 {
-        app.bootloader_focus_index = 4;
-    } else {
-        app.bootloader_focus_index -= 1;
-    }
-}
-pub(crate) fn move_bootloader_down(app: &mut AppState) {
-    if app.current_screen() != Screen::Bootloader || app.focus != Focus::Content {
-        return;
-    }
-    app.bootloader_focus_index = (app.bootloader_focus_index + 1) % 5;
-}
-pub(crate) fn change_bootloader_value(app: &mut AppState, _next: bool) {
-    if app.current_screen() != Screen::Bootloader || app.focus != Focus::Content {
-        return;
-    }
-    if app.bootloader_focus_index < 4 {
-        app.bootloader_index = app.bootloader_focus_index;
-    }
-}
-
 pub(crate) fn move_kernels_up(app: &mut AppState) {
     if app.current_screen() != Screen::Kernels || app.focus != Focus::Content {
         return;

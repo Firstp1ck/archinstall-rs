@@ -4,12 +4,8 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
-use std::process::Command;
 
 impl AppState {
-    #[allow(dead_code)]
-    pub fn init_additional_packages(&mut self) {}
-
     pub fn open_additional_package_input(&mut self) {
         self.popup_kind = Some(super::PopupKind::AdditionalPackageInput);
         self.custom_input_buffer.clear();
@@ -97,28 +93,14 @@ impl AppState {
                 skipped += 1;
                 continue;
             }
-            if let Some((repo, pkg_name, version, description)) = self.validate_package(&name) {
-                self.additional_packages
-                    .push(crate::app::AdditionalPackage {
-                        name: pkg_name,
-                        repo,
-                        version,
-                        description,
-                    });
-                added += 1;
-                added_names.push(name);
-            } else {
-                // Fallback: add with minimal metadata so it appears in Info box
-                self.additional_packages
-                    .push(crate::app::AdditionalPackage {
-                        name: name.clone(),
-                        repo: String::new(),
-                        version: String::new(),
-                        description: String::from("Selected from package groups"),
-                    });
-                added += 1;
-                added_names.push(name);
-            }
+            let lookup = self.lookup_package(&name);
+            self.additional_packages.push(additional_package_from(
+                &name,
+                &lookup,
+                "Selected from package groups",
+            ));
+            added += 1;
+            added_names.push(name);
         }
         // persist selection for this group name
         if let Some(name) = self
@@ -155,68 +137,6 @@ impl AppState {
             self.addpkgs_selected_index = self.additional_packages.len().saturating_sub(1);
         }
     }
-    /// Validate a package by querying pacman. On success, returns parsed (repo, name, version, description)
-    pub fn validate_package(&self, name: &str) -> Option<(String, String, String, String)> {
-        if name.trim().is_empty() {
-            return None;
-        }
-        let pattern = format!("^{}$", name.trim());
-        let output = Command::new("pacman")
-            .args(["-Ss", &pattern])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        // Find the exact package match, not just the first result
-        let mut lines = stdout.lines().filter(|l| !l.trim().is_empty());
-        let mut header = None;
-        let mut desc_line = String::new();
-
-        // Look for the exact package name match
-        while let Some(line) = lines.next() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 {
-                let repo_and_name = parts[0];
-                if let Some(pkg_name) = repo_and_name.split('/').nth(1)
-                    && pkg_name == name.trim()
-                {
-                    header = Some(line);
-                    // Get the description from the next line
-                    if let Some(desc) = lines.next() {
-                        desc_line = desc.trim().to_string();
-                    }
-                    break;
-                }
-            }
-        }
-
-        let header = header?;
-        // Parse header
-        // Split to repo/name and version
-        let mut parts = header.split_whitespace();
-        let repo_and_name = parts.next()?; // e.g., extra/stow
-        let version = parts.next().unwrap_or("").to_string();
-
-        // Remove installation status markers like [Installiert] or [Installed]
-        let version = version
-            .split('[')
-            .next()
-            .unwrap_or(&version)
-            .trim()
-            .to_string();
-        let mut rn_iter = repo_and_name.splitn(2, '/');
-        let repo = rn_iter.next()?.to_string();
-        let pkg_name = rn_iter.next()?.to_string();
-        let description = desc_line.trim().to_string();
-        if pkg_name != name.trim() {
-            // Ensure exact name match after ^...$
-            return None;
-        }
-        Some((repo, pkg_name, version, description))
-    }
-
     /// Returns Some(reason) if the package is already covered by other selections
     pub fn check_additional_pkg_conflicts(&self, name: &str) -> Option<String> {
         let n = name.trim();
@@ -271,6 +191,46 @@ impl AppState {
             return Some("already covered by Network configuration".into());
         }
         None
+    }
+}
+
+/// The list entry for `name` after a lookup; `fallback` is the caller's description of a name
+/// the lookup could not resolve, kept (with a note) when the name is only unverifiable.
+/// Callers decide whether such a name may be added at all.
+pub(crate) fn additional_package_from(
+    name: &str,
+    lookup: &crate::core::repos::PackageLookup,
+    fallback: &str,
+) -> crate::app::AdditionalPackage {
+    use crate::core::repos::PackageLookup;
+    let (repo, version, description) = match lookup {
+        PackageLookup::Package {
+            repo,
+            version,
+            description,
+            ..
+        } => (repo.clone(), version.clone(), description.clone()),
+        PackageLookup::Group { members, .. } => (
+            "group".into(),
+            String::new(),
+            format!("package group ({members} packages)"),
+        ),
+        PackageLookup::Unverified { .. } => {
+            let note = "not verified: its repository has no database on the live system yet";
+            let description = if fallback.is_empty() {
+                note.to_string()
+            } else {
+                format!("{fallback} ({note})")
+            };
+            (String::new(), String::new(), description)
+        }
+        PackageLookup::NotFound => (String::new(), String::new(), fallback.into()),
+    };
+    crate::app::AdditionalPackage {
+        name: name.trim().to_string(),
+        repo,
+        version,
+        description,
     }
 }
 
@@ -404,4 +364,29 @@ pub fn draw_additional_packages(frame: &mut ratatui::Frame, app: &mut AppState, 
         )
         .wrap(Wrap { trim: false });
     frame.render_widget(content, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::core::repos::PackageLookup;
+
+    #[test]
+    fn an_unverified_name_keeps_the_callers_description() {
+        let unverified = PackageLookup::Unverified {
+            note: "no database".into(),
+        };
+        let p = super::additional_package_from("dhcp", &unverified, "DHCP client");
+        assert!(
+            p.description.starts_with("DHCP client ("),
+            "{}",
+            p.description
+        );
+        assert!(p.description.contains("not verified"), "{}", p.description);
+        let p = super::additional_package_from("x", &unverified, "");
+        assert!(
+            p.description.starts_with("not verified"),
+            "{}",
+            p.description
+        );
+    }
 }

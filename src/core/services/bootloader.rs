@@ -120,22 +120,29 @@ impl BootloaderService {
         let need_root_uuid = need_uuid("rootuuid", "$rootdev");
         let need_luks_uuid = need_uuid("luksuuid", "$underlying");
         if encrypted {
+            // The plan says `/` is on LUKS, so a failed lookup must fail the install: the
+            // old fallback to `root=UUID=` wrote options without the unlock, and the system
+            // could not find its root at boot. The root may be reported as /dev/mapper/<name>,
+            // /dev/dm-<n> or a /dev/disk/by-* link; all resolve to the dm-<n> node, whose
+            // sysfs entry has the mapper name the unlock options need. `cryptsetup status` is
+            // read in the C locale because its field names are parsed.
             format!(
                 "{strip_subvol}; \
-                 mapper=$(basename \"$rootdev\"); \
-                 if cryptsetup status \"$mapper\" >/dev/null 2>&1; then \
-                   underlying=$(cryptsetup status \"$mapper\" | awk '/device:/{{print $2}}'); \
-                   luksuuid=$(blkid -s UUID -o value \"$underlying\" || true); \
-                   {need_luks_uuid}; \
-                   if grep -qP '^HOOKS=.*\\bsystemd\\b' /etc/mkinitcpio.conf; then \
-                     echo \"rd.luks.name=$luksuuid=$mapper root=$rootdev rw{rootflags}\"; \
-                   else \
-                     echo \"cryptdevice=UUID=$luksuuid:$mapper root=$rootdev rw{rootflags}\"; \
-                   fi; \
+                 node=$(realpath -- \"$rootdev\") || {{ echo \"archinstall-rs: cannot resolve $rootdev\" >&2; exit 1; }}; \
+                 case \"$node\" in (/dev/dm-*) ;; \
+                   (*) echo \"archinstall-rs: $rootdev is not an open LUKS volume, but the root was planned on one\" >&2; exit 1;; \
+                 esac; \
+                 mapper=$(cat \"/sys/class/block/${{node#/dev/}}/dm/name\" 2>/dev/null || true); \
+                 [ -n \"$mapper\" ] || {{ echo \"archinstall-rs: no device-mapper name for $rootdev\" >&2; exit 1; }}; \
+                 rootdev=\"/dev/mapper/$mapper\"; \
+                 status=$(LC_ALL=C cryptsetup status \"$mapper\") || {{ echo \"archinstall-rs: $rootdev is not an open LUKS volume, but the root was planned on one\" >&2; exit 1; }}; \
+                 underlying=$(printf '%s\\n' \"$status\" | awk '/device:/{{print $2}}'); \
+                 luksuuid=$(blkid -s UUID -o value \"$underlying\" || true); \
+                 {need_luks_uuid}; \
+                 if grep -qP '^HOOKS=.*\\bsystemd\\b' /etc/mkinitcpio.conf; then \
+                   echo \"rd.luks.name=$luksuuid=$mapper root=$rootdev rw{rootflags}\"; \
                  else \
-                   rootuuid=$(blkid -s UUID -o value \"$rootdev\" || true); \
-                   {need_root_uuid}; \
-                   echo \"root=UUID=$rootuuid rw{rootflags}\"; \
+                   echo \"cryptdevice=UUID=$luksuuid:$mapper root=$rootdev rw{rootflags}\"; \
                  fi"
             )
         } else {
@@ -146,13 +153,6 @@ impl BootloaderService {
                  echo \"root=UUID=$rootuuid rw{rootflags}\""
             )
         }
-    }
-
-    /// Returns true when UKI install integration should run (`uki_enabled` and bootloader is not GRUB).
-    ///
-    /// Same rule as UKI TUI visibility (hidden for GRUB).
-    pub(crate) fn uki_requested(state: &AppState) -> bool {
-        state.uki_enabled && state.bootloader_index != 1
     }
 
     /// `efibootmgr --label` for the first selected kernel (primary entry, not fallback).
@@ -261,7 +261,8 @@ done"
             .unwrap_or_default()
     }
 
-    /// Walks from the `/mnt` root block source up to a `TYPE=disk` node (handles partitions, LUKS, LVM).
+    /// Walks from the `/mnt` root block source down to its one `TYPE=disk` node (handles
+    /// partitions, LUKS, LVM); `None` when it cannot be resolved or spans several disks.
     pub fn disk_for_block_device_behind_mnt_root() -> Option<String> {
         let out = Command::new("findmnt")
             .args(["-n", "-o", "SOURCE", "--target", "/mnt"])
@@ -271,9 +272,6 @@ done"
             return None;
         }
         let mut src = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if src.is_empty() {
-            return None;
-        }
         if let Some(idx) = src.find('[') {
             src.truncate(idx);
             src = src.trim().to_string();
@@ -281,31 +279,10 @@ done"
         if !src.starts_with("/dev/") {
             return None;
         }
-
-        let mut dev = src;
-        for _ in 0..32 {
-            let out = Command::new("lsblk")
-                .args(["-ndo", "TYPE,PKNAME", &dev])
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let line = String::from_utf8_lossy(&out.stdout);
-            let mut parts = line.split_whitespace();
-            let typ = parts.next()?;
-            let pkname = parts.next().filter(|s| !s.is_empty());
-            if typ == "disk" {
-                return Some(dev);
-            }
-            let parent = pkname?;
-            dev = if parent.starts_with("/dev/") {
-                parent.to_string()
-            } else {
-                format!("/dev/{parent}")
-            };
-        }
-        None
+        crate::core::storage::planner::whole_disk_behind(
+            &src,
+            &crate::core::storage::planner::HostBlockProbe,
+        )
     }
 
     /// What: Builds `arch-chroot` shell commands for Limine on UEFI and/or BIOS.
@@ -332,8 +309,7 @@ done"
             format!("arch-chroot /mnt bash -lc '{escaped}'")
         }
         let mut out: Vec<String> = Vec::new();
-        let uki = Self::uki_requested(state)
-            || (state.bootloader_index == 2 && state.is_secure_boot_enabled());
+        let uki = state.uki_applies();
         let ucode = detect_microcode();
 
         if uki {
@@ -439,7 +415,8 @@ HOOK_EOF"
         storage_plan: &StoragePlan,
     ) -> BootloaderPlan {
         let mut cmds: Vec<String> = Vec::new();
-        let encrypted = storage_plan.has_encryption();
+        // The root's unlock options; GRUB's cryptodisk follows `boot_dir_encrypted` instead.
+        let encrypted = storage_plan.root_encrypted();
 
         fn chroot_cmd(inner: &str) -> String {
             let escaped = inner.replace("'", "'\\''");
@@ -461,8 +438,7 @@ HOOK_EOF"
             Self::boot_options_script(encrypted, &storage_plan.root_subvolume());
         // grub-mkconfig's 10_linux adds rootflags=subvol= itself; passing it here would duplicate it.
         let grub_boot_options_script = Self::boot_options_script(encrypted, &Ok(None));
-        let uki = Self::uki_requested(state)
-            || (state.bootloader_index == 2 && state.is_secure_boot_enabled());
+        let uki = state.uki_applies();
         let ucode = detect_microcode();
 
         match state.bootloader_index {
@@ -853,10 +829,10 @@ mod tests {
         );
 
         let luks = BootloaderService::boot_options_script(true, &Ok(Some("@".into())));
-        // rd.luks.name, cryptdevice and the not-actually-encrypted fallback branch.
+        // rd.luks.name and cryptdevice; an encrypted root has no unencrypted fallback (E6).
         assert_eq!(
             luks.matches(" rw rootflags=subvol=@\"").count(),
-            3,
+            2,
             "{luks}"
         );
         assert!(!luks.contains(" rw\""), "{luks}");
@@ -904,6 +880,120 @@ mod tests {
         let (ok, out) = run("ok", "echo '/dev/vda2[/@]'", "echo 1234");
         assert!(ok && out.trim() == "root=UUID=1234 rw", "{out}");
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Runs the encrypted-root options script with stubbed tools and a sandboxed
+    /// `/etc/mkinitcpio.conf` (systemd hooks). `findmnt` prints `rootdev`; `cat` resolves
+    /// `/sys/class/block/dm-0/dm/name` to `cryptroot`; `cryptsetup status` fails unless
+    /// `luks_open`.
+    fn run_encrypted_options(name: &str, rootdev: &str, luks_open: bool) -> (bool, String) {
+        let dir = std::env::temp_dir().join(format!("ai-luksopts-{}-{name}", std::process::id()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(
+            dir.join("mkinitcpio.conf"),
+            "HOOKS=(base systemd autodetect block sd-encrypt filesystems)\n",
+        )
+        .unwrap();
+        // The status is printed only in the C locale, the way a translated cryptsetup would
+        // break a parser that does not ask for it.
+        let status = if luks_open {
+            "[ \"$LC_ALL\" = C ] || { echo '  Typ:  LUKS2'; exit 0; }; \
+             [ \"$2\" = cryptroot ] || { echo \"Device $2 not found\" >&2; exit 4; }; \
+             echo '  type:    LUKS2'; echo '  device:  /dev/vda2'"
+        } else {
+            "echo \"Device $2 not found\" >&2; exit 4"
+        };
+        for (cmd, body) in [
+            ("findmnt", format!("echo '{rootdev}'")),
+            (
+                "realpath",
+                "case \"${!#}\" in \
+                   (/dev/mapper/cryptroot|/dev/dm-0|/dev/disk/by-id/dm-name-cryptroot|/dev/disk/by-uuid/root-fs) echo /dev/dm-0;; \
+                   (*) echo \"${!#}\";; esac"
+                    .to_string(),
+            ),
+            (
+                "cat",
+                "[ \"$1\" = /sys/class/block/dm-0/dm/name ] && { echo cryptroot; exit 0; }; \
+                 exit 1"
+                    .to_string(),
+            ),
+            ("cryptsetup", status.to_string()),
+            (
+                "blkid",
+                "[ \"${!#}\" = /dev/vda2 ] && echo LUKS-UUID || exit 2".to_string(),
+            ),
+        ] {
+            // Written by a child process: a descriptor held open here could be inherited by
+            // a sibling test's fork, and executing the stub would then fail with ETXTBSY.
+            let out = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    "printf '%s\\n' \"#!/bin/bash\" \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                ])
+                .arg("sh")
+                .arg(bin.join(cmd))
+                .arg(body)
+                .status()
+                .unwrap();
+            assert!(out.success());
+        }
+        let script = BootloaderService::boot_options_script(true, &Ok(None)).replace(
+            "/etc/mkinitcpio.conf",
+            &dir.join("mkinitcpio.conf").display().to_string(),
+        );
+        let out = std::process::Command::new("bash")
+            .args([
+                "--norc",
+                "--noprofile",
+                "-c",
+                &format!("OPTS=$({script}) || exit 1; echo \"$OPTS\""),
+            ])
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    bin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr),
+        )
+    }
+
+    #[test]
+    fn encrypted_boot_options_resolve_dm_nodes_to_the_mapper() {
+        for (name, rootdev) in [
+            ("mapper", "/dev/mapper/cryptroot[/@]"),
+            ("dm", "/dev/dm-0"),
+            ("by-id", "/dev/disk/by-id/dm-name-cryptroot"),
+            ("by-uuid", "/dev/disk/by-uuid/root-fs[/@]"),
+        ] {
+            let (ok, out) = run_encrypted_options(name, rootdev, true);
+            assert!(ok, "{rootdev}: {out}");
+            assert_eq!(
+                out.trim(),
+                "rd.luks.name=LUKS-UUID=cryptroot root=/dev/mapper/cryptroot rw",
+                "{rootdev}"
+            );
+        }
+    }
+
+    #[test]
+    fn encrypted_boot_options_fail_instead_of_dropping_the_unlock() {
+        // Earlier releases fell back to `root=UUID=` here, and the system could not find its
+        // root at boot (E6).
+        let (ok, out) = run_encrypted_options("closed", "/dev/vda2", false);
+        assert!(!ok, "{out}");
+        assert!(out.contains("is not an open LUKS volume"), "{out}");
+        assert!(!out.contains("root=UUID="), "{out}");
     }
 
     #[test]
