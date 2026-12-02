@@ -411,6 +411,22 @@ fn swap_on_luks_is_refused_and_swap_files_are_not_probed() {
     ));
     assert!(msg.contains("encrypted swap is not supported"), "{msg}");
 
+    let lvm_swap = r#"{"name": "vg-swap", "path": "/dev/mapper/vg-swap", "type": "lvm",
+        "fstype": "swap", "children": [{"name": "p", "path": "/dev/vda4", "type": "part",
+        "fstype": "LVM2_member", "children": [{"name": "d", "path": "/dev/vda", "type": "disk"}]}]}"#;
+    let probe = probe.raw("/dev/mapper/vg-swap", lvm_swap);
+    let msg = refusal(plan(
+        &uefi(),
+        &json,
+        "/dev/mapper/vg-swap partition 2G 0B -2\n",
+        &probe,
+    ));
+    assert!(
+        msg.contains("swap: /dev/mapper/vg-swap is on LVM")
+            && msg.ends_with("; turn that swap off (swapoff) before installing"),
+        "{msg}"
+    );
+
     // The probe knows nothing about /swapfile; probing it would refuse.
     plan(&uefi(), &json, "/swapfile file 2G 0B -2\n", &probe).expect("swap file is fine");
 }

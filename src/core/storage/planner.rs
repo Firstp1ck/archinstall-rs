@@ -1155,14 +1155,11 @@ fn pre_mounted_luks_volumes(
         }
         match classify_pre_mounted_device(device, probe) {
             Ok(vol) => classified.push((mount, vol)),
-            Err(message) => error(format!(
-                "{}: {message}",
-                if mount.is_swap {
-                    "swap".to_string()
-                } else {
-                    mount_label(&mount.target)
-                }
+            // The install only reads the live swap, so switching it off is always a way out.
+            Err(message) if mount.is_swap => error(format!(
+                "swap: {message}; turn that swap off (swapoff) before installing"
             )),
+            Err(message) => error(format!("{}: {message}", mount_label(&mount.target))),
         }
     }
     let root_mapper = classified
