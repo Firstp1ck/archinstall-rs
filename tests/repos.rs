@@ -390,6 +390,10 @@ fn lookups_leave_out_custom_repositories_that_fail_validation() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "the test-binary guard runs only in debug builds"
+)]
 #[should_panic(expected = "set pacman_host_override")]
 fn an_integration_test_without_the_override_fails_instead_of_reading_the_host() {
     let _ = ai::app::AppState::new(true).host_pacman_conf();

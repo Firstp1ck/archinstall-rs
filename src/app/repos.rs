@@ -214,13 +214,16 @@ fn read_host_pacman_conf(path: &std::path::Path, dry_run: bool) -> Result<(Strin
 /// integration, `<target>-<16 hex digit hash>` (in `deps/` or, with the newer build-dir
 /// layout, `build/<package>/<hash>/out/`), while the installer binary is plain
 /// `archinstall-rs`, so the file name tells them apart. A test binary copied and renamed
-/// without the hash would not be caught.
+/// without the hash would not be caught. The file-name check runs only in debug builds: a
+/// release installer that a packager or user names `something-<16 hex>` must never panic,
+/// and `cargo test` builds debug unless asked otherwise.
 fn in_test_binary() -> bool {
     cfg!(test)
-        || std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.file_name()?.to_str().map(is_cargo_test_name))
-            .unwrap_or(false)
+        || (cfg!(debug_assertions)
+            && std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.file_name()?.to_str().map(is_cargo_test_name))
+                .unwrap_or(false))
 }
 
 fn is_cargo_test_name(file_name: &str) -> bool {
