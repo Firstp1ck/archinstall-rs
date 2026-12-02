@@ -520,6 +520,57 @@ fn every_host_package_command_uses_the_effective_configuration() {
 }
 
 #[test]
+fn repository_credentials_never_reach_the_full_step_log() {
+    let mut state = state();
+    let host = state.pacman_host_override.as_mut().unwrap();
+    host.pacman_conf = ARCH_PACMAN_CONF
+        .replace(
+            "[core]\n",
+            "[privaterepo]\nServer = https://alice:livepass@private.example.org/$arch\n\n[core]\n",
+        )
+        .replace(
+            "[extra]\n",
+            "[extra]\nServer = https://bob:extrapass@mirror.example.org/$repo/os/$arch\n",
+        );
+    let mut repo = custom("credrepo", RepoSignature::Never, None);
+    repo.url = "https://carol:custompass@repo.example.org/$repo/$arch".into();
+    state.custom_repos.push(repo);
+
+    let written = state.effective_pacman_conf().unwrap();
+    for (section, secret) in [
+        ("#[privaterepo]", "livepass"),
+        ("[extra]", "extrapass"),
+        ("[credrepo]", "custompass"),
+    ] {
+        assert!(written.contains(section), "{written}");
+        assert!(
+            written.contains(secret),
+            "the file keeps the credentials: {written}"
+        );
+    }
+    let pre_cmds = ai::core::services::system::SystemService::build_pre_install_plan(&state);
+    let log = pre_cmds[0].for_full_log();
+    for secret in [
+        "alice",
+        "livepass",
+        "bob",
+        "extrapass",
+        "carol",
+        "custompass",
+    ] {
+        assert!(!log.contains(secret), "{secret} leaked: {log}");
+    }
+    for masked in [
+        "#Server = https://***@private.example.org/$arch",
+        "Server = https://***@mirror.example.org/$repo/os/$arch",
+        "Server = https://***@repo.example.org/$repo/$arch",
+    ] {
+        assert!(log.contains(masked), "{masked}: {log}");
+    }
+    assert!(log.contains("Include = /etc/pacman.d/mirrorlist"), "{log}");
+}
+
+#[test]
 fn unsigned_custom_repositories_import_no_keys() {
     let mut state = state();
     state

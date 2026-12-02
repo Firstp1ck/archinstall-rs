@@ -63,6 +63,29 @@ fn utils_redact_chpasswd_and_cryptsetup() {
 }
 
 #[test]
+fn utils_redact_masks_url_credentials() {
+    let red = |s: &str| ai::common::utils::redact_command_for_logging(s);
+    assert_eq!(
+        red("Server = https://alice:s3cret@mirror.example.org/$repo/os/$arch"),
+        "Server = https://***@mirror.example.org/$repo/os/$arch"
+    );
+    assert_eq!(
+        red("curl ftp://token@files.example.org:21?x=1 http://a:b@c"),
+        "curl ftp://***@files.example.org:21?x=1 http://***@c"
+    );
+    // An unencoded '@' in the password is masked with the rest of the userinfo.
+    assert_eq!(red("https://u:p@ss@host/x"), "https://***@host/x");
+    // '@' after the authority is not userinfo.
+    for plain in [
+        "Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch",
+        "https://host/~user@example/path",
+        "git clone https://example.org/a.git && echo done",
+    ] {
+        assert_eq!(red(plain), plain);
+    }
+}
+
+#[test]
 fn utils_sanitize_terminal_output_line() {
     let raw = "Downloading...\rDownloading...\x1b[31mERR\x1b[0m\tDone\x07";
     let clean = ai::common::utils::sanitize_terminal_output_line(raw);

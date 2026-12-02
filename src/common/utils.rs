@@ -15,8 +15,9 @@ impl AppState {
 /// - echo 'pass' | cryptsetup ...     -> echo '<REDACTED>' | cryptsetup ...
 /// - printf '%s' 'pass' | cryptsetup  -> printf '%s' '<REDACTED>' | cryptsetup ...
 /// - printf "%s" "pass" | cryptsetup -> printf "%s" "<REDACTED>" | cryptsetup ...
+/// - scheme://user:pass@host, scheme://user@host -> scheme://***@host (anywhere in the text)
 pub fn redact_command_for_logging(command: &str) -> String {
-    let mut redacted = command.to_string();
+    let mut redacted = mask_url_userinfo(command);
 
     // Helper to redact the first quoted string after an `echo ` segment
     fn redact_after_echo_segment(s: &mut String, replacement_fn: impl FnOnce(&str) -> String) {
@@ -67,6 +68,34 @@ pub fn redact_command_for_logging(command: &str) -> String {
     }
 
     redacted
+}
+
+/// Replaces the userinfo of every `scheme://userinfo@host` with `***`. Repository `Server =`
+/// lines from the live pacman.conf (even disabled ones) and custom repository URLs reach the
+/// logs inside the effective-configuration step, and mirror credentials travel in userinfo.
+/// The authority ends at the first `/`, `?`, `#` or whitespace, as in a URL; its last `@`
+/// separates userinfo from the host, so an unencoded `@` in a password is masked as well.
+fn mask_url_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find("://") {
+        let (before, after_scheme) = rest.split_at(idx + 3);
+        out.push_str(before);
+        let authority_len = after_scheme
+            .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace())
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_len];
+        match authority.rfind('@') {
+            Some(at) => {
+                out.push_str("***");
+                out.push_str(&authority[at..]);
+            }
+            None => out.push_str(authority),
+        }
+        rest = &after_scheme[authority_len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Redact the secret argument in `printf '%s' 'SECRET' | cryptsetup` (and `"%s"` / `"…"`).
