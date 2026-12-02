@@ -39,6 +39,9 @@ custom_repos = []
 # signature = "Required"                            # "Never" | "Optional" | "Required"
 # sign_option = "TrustedOnly"                       # optional: "TrustedOnly" | "TrustAll"
 # key_fingerprint = "0123456789ABCDEF0123456789ABCDEF01234567"
+# signature is written as pacman's SigLevel keyword: "Optional" accepts unsigned packages and
+# databases and checks signatures that are present. Releases up to 0.2.3 wrote "Optional" as
+# "PackageRequired DatabaseOptional"; use "Required" if you relied on signed packages.
 # key_fingerprint is required unless signature = "Never" (spaces are allowed). Files from
 # earlier releases load: sign_option "TrustedAll" is read as pacman's "TrustAll" (an unknown
 # sign_option loads as "TrustedOnly" with a warning), and a signed
