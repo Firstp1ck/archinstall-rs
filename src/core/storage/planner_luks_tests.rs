@@ -444,6 +444,22 @@ fn esp_and_early_mountpoints_on_their_own_luks_volume_are_refused() {
         msg.contains("/usr lies on its own LUKS volume cryptusr"),
         "{msg}"
     );
+
+    for at in ["/boot/grub", "/usr/lib"] {
+        let msg = refusal(plan(
+            &uefi(),
+            &findmnt(
+                root,
+                &[ESP, (&format!("/mnt{at}"), "/dev/mapper/cryptusr", "ext4")],
+            ),
+            "",
+            &probe,
+        ));
+        assert!(
+            msg.contains(&format!("{at} lies on its own LUKS volume cryptusr")),
+            "{at}: {msg}"
+        );
+    }
 }
 
 #[test]

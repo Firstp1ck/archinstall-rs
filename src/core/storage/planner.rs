@@ -1274,8 +1274,9 @@ pub(crate) fn manual_encrypted_label(spec: &crate::core::types::DiskPartitionSpe
 
 /// The mapper name an encrypted manual spec gets, `Ok(None)` when it is not encrypted, or why
 /// it cannot be encrypted: the ESP, BIOS boot and swap partitions never are (swap encryption
-/// is not supported), nor a partition at `/boot`, `/efi`, `/usr` or `/etc`. Configurations are
-/// checked here as well as the editor, which offers the choice only for ROOT and OTHER.
+/// is not supported), nor a partition at or below `/boot`, `/efi`, `/usr` or `/etc`.
+/// Configurations are checked here as well as the editor, which offers the choice only for
+/// ROOT and OTHER.
 fn manual_luks_mapper(
     spec: &crate::core::types::DiskPartitionSpec,
     role: &PartitionRole,
@@ -4150,6 +4151,45 @@ mod tests {
 
         state.disk_encryption_password_confirm.clear();
         assert_rejected_for_passphrase(&state);
+    }
+
+    #[test]
+    fn encrypted_manual_partitions_below_early_mountpoints_are_refused() {
+        let with_other_at = |mp: &str| {
+            let mut state = manual_luks_state();
+            state.disks_partitions[1].size = Some("21474836480".into());
+            state
+                .disks_partitions
+                .push(crate::core::types::DiskPartitionSpec {
+                    name: Some("/dev/sda".into()),
+                    role: Some("OTHER".into()),
+                    fs: Some("ext4".into()),
+                    start: Some("22549626880".into()),
+                    size: Some("1073741824".into()),
+                    mountpoint: Some(mp.into()),
+                    encrypt: Some(true),
+                    ..Default::default()
+                });
+            state.disk_encryption_password = "pw".into();
+            state.disk_encryption_password_confirm = "pw".into();
+            state
+        };
+        for mp in ["/boot/grub", "/usr/lib"] {
+            let errors = match StoragePlanner::compile(&with_other_at(mp)) {
+                Ok(_) => panic!("an encrypted partition at {mp} must not compile"),
+                Err(e) => e,
+            };
+            assert!(
+                errors.iter().any(|e| e
+                    .message
+                    .contains(&format!("mounted at {mp} cannot be encrypted"))),
+                "{mp}: {errors:?}"
+            );
+        }
+        for mp in ["/bootstrap", "/usrdata"] {
+            StoragePlanner::compile(&with_other_at(mp))
+                .unwrap_or_else(|e| panic!("{mp} must stay encryptable: {e:?}"));
+        }
     }
 
     #[test]

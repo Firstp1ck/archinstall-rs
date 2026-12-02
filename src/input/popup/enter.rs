@@ -91,7 +91,7 @@ fn finalize_manual_partition(app: &mut AppState) {
     spec.start = Some(format!("{start_b}"));
     spec.size = Some(format!("{final_size}"));
     spec.mountpoint = mountpoint;
-    // The planner refuses a LUKS volume of its own at /boot, /efi, /usr and /etc; the
+    // The planner refuses a LUKS volume of its own at /boot, /efi, /usr, /etc and below; the
     // encryption step comes before the mountpoint, so the choice is dropped here instead of
     // keeping a layout that cannot be installed.
     let refused_mountpoint = spec
@@ -1304,7 +1304,15 @@ mod tests {
 
     #[test]
     fn an_edit_to_a_mountpoint_that_cannot_be_encrypted_drops_the_flag() {
-        for mp in ["/boot", "/efi", "/usr", "/etc", "/usr/"] {
+        for mp in [
+            "/boot",
+            "/efi",
+            "/usr",
+            "/etc",
+            "/usr/",
+            "/boot/grub",
+            "/usr/lib",
+        ] {
             let mut app = editor_with(srv_spec());
             edit_to_mountpoint(&mut app);
             app.custom_input_buffer = mp.into();

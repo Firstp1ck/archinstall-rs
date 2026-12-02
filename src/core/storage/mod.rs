@@ -1203,12 +1203,18 @@ pub fn is_safe_existing_mapper_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
-/// Mountpoints whose filesystem must not be a LUKS volume of its own. The boot loader or
-/// firmware reads `/boot` and `/efi` before anything is unlocked (an encrypted `/boot` is
-/// supported only as part of the root, see `boot_layout_error`); `/usr` and `/etc` are needed
-/// before `/etc/crypttab` can be processed.
+/// Mountpoints whose filesystem must not be a LUKS volume of its own: `/boot`, `/efi`, `/usr`,
+/// `/etc` and anything below them. The boot loader or firmware reads `/boot` and `/efi` before
+/// anything is unlocked (an encrypted `/boot` is supported only as part of the root, see
+/// `boot_layout_error`); `/usr` and `/etc` are needed before `/etc/crypttab` can be processed.
+/// A descendant counts too: GRUB reads `/boot/grub` before unlocking, and the root cannot
+/// switch over without `/usr/lib`, yet neither makes `boot_dir_encrypted` true.
 pub fn mountpoint_refuses_own_luks(mountpoint: &str) -> bool {
-    matches!(mountpoint, "/boot" | "/efi" | "/usr" | "/etc")
+    ["/boot", "/efi", "/usr", "/etc"].iter().any(|early| {
+        mountpoint
+            .strip_prefix(early)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
 }
 
 pub(crate) fn spec_size_is_byte_length(size: &str) -> bool {
@@ -1406,6 +1412,35 @@ mod tests {
             options: Vec::new(),
             is_swap: false,
             subvolume: None,
+        }
+    }
+
+    #[test]
+    fn early_mountpoints_and_everything_below_them_refuse_their_own_luks_volume() {
+        for mp in [
+            "/boot",
+            "/boot/grub",
+            "/efi",
+            "/efi/EFI",
+            "/usr",
+            "/usr/lib",
+            "/usr/",
+            "/etc",
+            "/etc/ssl",
+        ] {
+            assert!(super::mountpoint_refuses_own_luks(mp), "{mp}");
+        }
+        for mp in [
+            "/",
+            "/home",
+            "/bootstrap",
+            "/usrdata",
+            "/etcetera",
+            "/efivars",
+            "/srv/boot",
+            "/var/usr",
+        ] {
+            assert!(!super::mountpoint_refuses_own_luks(mp), "{mp}");
         }
     }
 
