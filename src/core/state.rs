@@ -949,67 +949,6 @@ impl AppState {
             });
     }
 
-    // Helper mutators with debug logging
-    pub fn set_selected_index(&mut self, idx: usize) {
-        if self.selected_index != idx {
-            self.debug_log(&format!(
-                "state: selected_index {} -> {} (screen={:?})",
-                self.selected_index, idx, self.menu_entries[idx].screen
-            ));
-            self.selected_index = idx;
-            self.list_state.select(Some(idx));
-        }
-    }
-
-    pub fn set_focus(&mut self, new_focus: Focus) {
-        if self.focus != new_focus {
-            self.debug_log(&format!("state: focus {:?} -> {:?}", self.focus, new_focus));
-            self.focus = new_focus;
-        }
-    }
-
-    pub fn set_popup_open(&mut self, open: bool) {
-        if self.popup_open != open {
-            self.debug_log(&format!(
-                "state: popup_open {} -> {}",
-                self.popup_open, open
-            ));
-            self.popup_open = open;
-        }
-    }
-
-    pub fn set_popup_kind(&mut self, kind: Option<PopupKind>) {
-        if self.popup_kind != kind {
-            self.debug_log(&format!(
-                "state: popup_kind {:?} -> {:?}",
-                self.popup_kind, kind
-            ));
-            self.popup_kind = kind;
-        }
-    }
-
-    pub fn set_popup_in_search(&mut self, in_search: bool) {
-        if self.popup_in_search != in_search {
-            self.debug_log(&format!(
-                "state: popup_in_search {} -> {}",
-                self.popup_in_search, in_search
-            ));
-            self.popup_in_search = in_search;
-        }
-    }
-
-    pub fn reset_install_progress(&mut self, titles: Vec<String>) {
-        self.install_section_titles = titles.clone();
-        self.install_section_done = vec![false; titles.len()];
-        self.install_current_section = None;
-        let summary = titles.join(", ");
-        self.debug_log(&format!(
-            "state: install_* initialized count={} [{}]",
-            titles.len(),
-            summary
-        ));
-    }
-
     // Open the AUR helper selection popup
     pub fn open_aur_helper_popup(&mut self) {
         self.popup_kind = Some(PopupKind::AurHelperSelect);
