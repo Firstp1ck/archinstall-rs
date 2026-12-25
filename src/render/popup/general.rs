@@ -370,7 +370,6 @@ fn build_items(app: &mut AppState) -> Vec<ListItem<'static>> {
             | Some(PopupKind::DesktopEnvSelect)
             | Some(PopupKind::XorgTypeSelect)
             | Some(PopupKind::KernelSelect)
-            | Some(PopupKind::AdditionalPackageGroupPackages)
     );
 
     app.popup_visible_indices
@@ -386,13 +385,6 @@ fn build_items(app: &mut AppState) -> Vec<ListItem<'static>> {
                     Some(PopupKind::KernelSelect) => {
                         if let Some(name) = app.popup_items.get(i) {
                             app.selected_kernels.contains(name)
-                        } else {
-                            false
-                        }
-                    }
-                    Some(PopupKind::AdditionalPackageGroupPackages) => {
-                        if let Some(name) = app.popup_items.get(i) {
-                            app.addpkgs_group_pkg_selected.contains(name)
                         } else {
                             false
                         }

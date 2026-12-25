@@ -4,13 +4,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
-impl AppState {
-    #[allow(dead_code)]
-    pub fn init_swap_partition(&mut self) {
-        // nothing to initialize for now
-    }
-}
-
 pub fn draw_swap_partition(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
     let title = Span::styled(
         "Swap Partition",

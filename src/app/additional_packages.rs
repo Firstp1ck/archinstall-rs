@@ -28,31 +28,6 @@ impl AppState {
         self.popup_packages_focus = false;
         self.addpkgs_group_pkg_index = 0;
     }
-    pub fn open_additional_package_group_packages(&mut self, group_name: &str) {
-        self.popup_kind = Some(super::PopupKind::AdditionalPackageGroupPackages);
-        self.popup_open = true;
-        let group_list = Self::group_packages_for(group_name);
-        self.popup_items = group_list.into_iter().map(|s| s.to_string()).collect();
-        self.popup_visible_indices = (0..self.popup_items.len()).collect();
-        self.popup_selected_visible = 0;
-        self.popup_in_search = false;
-        self.popup_search_query.clear();
-        // restore persisted selection for this group
-        self.addpkgs_group_pkg_selected = self
-            .addpkgs_group_selected
-            .get(group_name)
-            .cloned()
-            .unwrap_or_default();
-        self.popup_packages_focus = true;
-        self.addpkgs_group_pkg_index = 0;
-        if let Some(idx) = self
-            .addpkgs_group_names
-            .iter()
-            .position(|n| n == group_name)
-        {
-            self.addpkgs_group_index = idx;
-        }
-    }
     pub(crate) fn group_packages_for(group_name: &str) -> Vec<&'static str> {
         match group_name {
             "Terminals" => vec![

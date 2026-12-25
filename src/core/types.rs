@@ -93,7 +93,6 @@ pub enum PopupKind {
     DiskEncryptionType,
     DiskEncryptionPassword,
     DiskEncryptionPasswordConfirm,
-    DiskEncryptionPartitionList,
     HostnameInput,
     RootPassword,
     RootPasswordConfirm,
@@ -133,7 +132,6 @@ pub enum PopupKind {
     ManualPartitionEdit,
     // Additional Packages: groups
     AdditionalPackageGroupSelect,
-    AdditionalPackageGroupPackages,
     // New: AUR helper selection
     AurHelperSelect,
     BtrfsSubvolumePreset,

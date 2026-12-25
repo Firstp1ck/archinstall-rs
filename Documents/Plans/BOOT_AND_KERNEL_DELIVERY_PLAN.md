@@ -84,7 +84,7 @@ UKI: `/etc/kernel/cmdline` and `linux.preset` are configured inside **sysconfig*
 | `system.rs` | `systemd-ukify` in pacstrap when `uki_requested` |
 | `sysconfig.rs` | `/etc/kernel/cmdline`, `/boot/EFI/Linux`, patch `linux.preset`, `mkinitcpio -P` if encrypted or UKI |
 | `bootloader.rs` | `uki_requested()`; systemd-boot `efi` entries; EFISTUB UKI `efibootmgr`; Limine `protocol: efi` + UKI paths |
-| `unified_kernel_images.rs` | Label "UKI"; `init_unified_kernel_images` delegates to visibility sync |
+| `unified_kernel_images.rs` | Label "UKI"; visibility and rules for UKI builds |
 
 ### mkinitcpio behavior
 
@@ -161,7 +161,7 @@ UKI: `/etc/kernel/cmdline` and `linux.preset` are configured inside **sysconfig*
 - [x] Preset `default_uki` / `fallback_uki`, comment `default_image` / `fallback_image`, `mkdir /boot/EFI/Linux`.
 - [x] `mkinitcpio -P` when encrypted **or** UKI.
 - [x] systemd-boot `efi` lines; EFISTUB UKI loaders; Limine `protocol: efi` + UKI paths; GRUB unchanged / UKI hidden.
-- [x] UI "UKI"; `init_unified_kernel_images` → `update_unified_kernel_images_visibility`.
+- [x] UI "UKI"; `update_unified_kernel_images_visibility`.
 - [x] Tests: `uki_systemd_boot_uses_efi_path`, `uki_efistub_points_to_uki_loader`, `uki_sysconfig_*`, `uki_pacstrap_*`, `uki_limine_uses_efi_protocol`.
 
 **Acceptance criteria:** [x] all met.
