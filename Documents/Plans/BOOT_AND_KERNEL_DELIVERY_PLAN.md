@@ -8,9 +8,15 @@ Complete the bootloader matrix (EFISTUB, Limine) and a modern kernel boot pipeli
 
 **Phases 1–3 and Phase 4 (except multi-kernel) are implemented in tree.** EFISTUB, Limine, and UKI (`BootloaderService::uki_requested`, `SysConfigService`, `SystemService::build_pacstrap_plan`) generate real install commands. Remaining follow-up: **multi-kernel** bootloader entries and UKI presets when `selected_kernels` contains more than `linux`. **Secure Boot signing** remains P1/P2 (see [TODO_SUMMARY.md](../../TODO_SUMMARY.md) Workstream 2).
 
+### Open EFISTUB items
+
+- The UKI hook copies the default UKI to `EFI/BOOT/BOOTX64.EFI` and uses the fallback UKI only when the default is missing. A default UKI that exists but does not boot still wins.
+- The LUKS device and UUID come from a runtime lookup of the root's mapper name, so stacked layouts such as LVM-on-LUKS are not derived from `StoragePlan`. Nobody has checked whether they boot.
+- Without a UKI there is no `BOOTX64.EFI` fallback by design. The TUI says so and recommends a UKI.
+
 ## Context (at plan inception)
 
-Workstream 1 ([STORAGE_LAYOUT_PLAN.md](STORAGE_LAYOUT_PLAN.md)) delivered a normalized `StoragePlan`, LUKS-aware cmdline logic in systemd-boot and GRUB, and reliable mount/fstab behavior. This plan addressed the next P0 layer because:
+Workstream 1 (storage layout) delivered a normalized `StoragePlan`, LUKS-aware cmdline logic in systemd-boot and GRUB, and reliable mount/fstab behavior. This plan addressed the next P0 layer because:
 
 - EFISTUB and Limine were TODO placeholders in `BootloaderService::build_plan()`.
 - UKI was togglable in the TUI but produced no chroot commands.
@@ -78,7 +84,7 @@ UKI: `/etc/kernel/cmdline` and `linux.preset` are configured inside **sysconfig*
 | `system.rs` | `systemd-ukify` in pacstrap when `uki_requested` |
 | `sysconfig.rs` | `/etc/kernel/cmdline`, `/boot/EFI/Linux`, patch `linux.preset`, `mkinitcpio -P` if encrypted or UKI |
 | `bootloader.rs` | `uki_requested()`; systemd-boot `efi` entries; EFISTUB UKI `efibootmgr`; Limine `protocol: efi` + UKI paths |
-| `unified_kernel_images.rs` | Label "UKI"; `init_unified_kernel_images` delegates to visibility sync |
+| `unified_kernel_images.rs` | Label "UKI"; visibility and rules for UKI builds |
 
 ### mkinitcpio behavior
 
@@ -155,7 +161,7 @@ UKI: `/etc/kernel/cmdline` and `linux.preset` are configured inside **sysconfig*
 - [x] Preset `default_uki` / `fallback_uki`, comment `default_image` / `fallback_image`, `mkdir /boot/EFI/Linux`.
 - [x] `mkinitcpio -P` when encrypted **or** UKI.
 - [x] systemd-boot `efi` lines; EFISTUB UKI loaders; Limine `protocol: efi` + UKI paths; GRUB unchanged / UKI hidden.
-- [x] UI "UKI"; `init_unified_kernel_images` → `update_unified_kernel_images_visibility`.
+- [x] UI "UKI"; `update_unified_kernel_images_visibility`.
 - [x] Tests: `uki_systemd_boot_uses_efi_path`, `uki_efistub_points_to_uki_loader`, `uki_sysconfig_*`, `uki_pacstrap_*`, `uki_limine_uses_efi_protocol`.
 
 **Acceptance criteria:** [x] all met.

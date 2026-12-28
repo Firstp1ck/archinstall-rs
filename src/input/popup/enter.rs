@@ -510,7 +510,6 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                 app.addpkgs_group_pkg_index = 0;
             }
         }
-        Some(PopupKind::AdditionalPackageGroupPackages) => {}
         Some(PopupKind::MirrorsRegions) => {
             app.close_popup();
         }
@@ -907,20 +906,6 @@ pub(crate) fn handle_enter(app: &mut AppState) -> bool {
                         Some("Root partition (automatic)".into());
                 }
             }
-        }
-        Some(PopupKind::DiskEncryptionPartitionList) => {
-            if let Some(&global_idx) = app.popup_visible_indices.get(app.popup_selected_visible)
-                && let Some(line) = app.popup_items.get(global_idx)
-            {
-                let parts: Vec<&str> = line.split("|").map(|s| s.trim()).collect();
-                if parts.len() >= 2 {
-                    let path_col = parts[1];
-                    if !path_col.is_empty() {
-                        app.disk_encryption_selected_partition = Some(path_col.to_string());
-                    }
-                }
-            }
-            app.close_popup();
         }
         Some(PopupKind::AbortConfirm) => {
             if let Some(&global_idx) = app.popup_visible_indices.get(app.popup_selected_visible) {

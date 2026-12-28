@@ -5,11 +5,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 impl AppState {
-    /// Delegates to `update_unified_kernel_images_visibility` so the UKI menu matches the bootloader.
-    pub fn init_unified_kernel_images(&mut self) {
-        self.update_unified_kernel_images_visibility();
-    }
-
     /// Whether a UKI can be used with the current firmware and bootloader: UEFI and a loader
     /// other than GRUB (systemd-boot, EFISTUB, Limine). A UKI is an EFI executable, so BIOS
     /// cannot run it, and GRUB here boots plain kernels only.

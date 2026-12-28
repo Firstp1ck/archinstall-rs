@@ -107,8 +107,7 @@ impl AppState {
                 Some(PopupKind::MirrorsRegions) => {}
                 Some(PopupKind::OptionalRepos) => {}
                 Some(PopupKind::KernelSelect) => {}
-                Some(PopupKind::AdditionalPackageGroupSelect)
-                | Some(PopupKind::AdditionalPackageGroupPackages) => {}
+                Some(PopupKind::AdditionalPackageGroupSelect) => {}
                 Some(PopupKind::MirrorsCustomServerInput) => {}
                 Some(PopupKind::MirrorsCustomRepoName)
                 | Some(PopupKind::MirrorsCustomRepoUrl)
@@ -119,7 +118,6 @@ impl AppState {
                 Some(PopupKind::DiskEncryptionType)
                 | Some(PopupKind::DiskEncryptionPassword)
                 | Some(PopupKind::DiskEncryptionPasswordConfirm)
-                | Some(PopupKind::DiskEncryptionPartitionList)
                 | Some(PopupKind::AbortConfirm)
                 | Some(PopupKind::Info)
                 | Some(PopupKind::HostnameInput)

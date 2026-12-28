@@ -1,11 +1,3 @@
-use crate::app::AppState;
-
-impl AppState {
-    pub fn is_ascii_only(input: &str) -> bool {
-        input.is_ascii()
-    }
-}
-
 /// Redact sensitive data (passwords) from shell command strings before logging/printing.
 ///
 /// Currently handles:

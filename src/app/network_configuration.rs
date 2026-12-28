@@ -5,11 +5,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 impl AppState {
-    #[allow(dead_code)]
-    pub fn init_network_configuration(&mut self) {
-        // nothing to init for now
-    }
-
     pub fn current_network_label(&self) -> &'static str {
         match self.network_mode_index {
             0 => "Copy ISO network configuration",

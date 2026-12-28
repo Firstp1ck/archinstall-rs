@@ -272,18 +272,6 @@ pub(crate) fn handle_space(app: &mut AppState) -> bool {
                 }
             }
         }
-        Some(PopupKind::AdditionalPackageGroupPackages) => {
-            if let Some(&global_idx) = app.popup_visible_indices.get(app.popup_selected_visible)
-                && let Some(name) = app.popup_items.get(global_idx)
-            {
-                if app.addpkgs_group_pkg_selected.contains(name) {
-                    app.addpkgs_group_pkg_selected.remove(name);
-                } else {
-                    app.addpkgs_group_pkg_selected.insert(name.clone());
-                }
-            }
-            return false;
-        }
         Some(PopupKind::AdditionalPackageGroupSelect) => {
             if !app.popup_packages_focus {
                 return false;
